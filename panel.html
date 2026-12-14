@@ -41,12 +41,12 @@
       </div>
     </div>
 
-    <nav class="nav" id="nav">
-      <a class="nav-item active" href="#objects" data-view="objects"><svg class="ico"><use href="#i-window"/></svg><span class="txt">代理对象</span></a>
-      <a class="nav-item" href="#kernels" data-view="kernels"><svg class="ico"><use href="#i-cpu"/></svg><span class="txt">原有内核</span></a>
-      <a class="nav-item" href="#nodes" data-view="nodes"><svg class="ico"><use href="#i-globe"/></svg><span class="txt">节点管理</span></a>
-      <a class="nav-item" href="#logs" data-view="logs"><svg class="ico"><use href="#i-terminal"/></svg><span class="txt">实时日志</span></a>
-      <a class="nav-item" href="#service" data-view="service"><svg class="ico"><use href="#i-shield"/></svg><span class="txt">服务参数</span></a>
+    <nav class="nav" id="nav" aria-label="主导航">
+      <a class="nav-item active" href="#objects" data-view="objects" title="代理对象：选浏览器只代理它，或 TUN 接管全机" aria-label="代理对象"><svg class="ico" aria-hidden="true"><use href="#i-window"/></svg><span class="txt">代理对象</span></a>
+      <a class="nav-item" href="#kernels" data-view="kernels" title="出口内核：真正把流量送出去的那个内核" aria-label="出口内核"><svg class="ico" aria-hidden="true"><use href="#i-cpu"/></svg><span class="txt">出口内核</span></a>
+      <a class="nav-item" href="#nodes" data-view="nodes" title="节点管理：本地节点池与订阅" aria-label="节点管理"><svg class="ico" aria-hidden="true"><use href="#i-globe"/></svg><span class="txt">节点管理</span></a>
+      <a class="nav-item" href="#logs" data-view="logs" title="运行日志：打开本页时自动刷新" aria-label="运行日志"><svg class="ico" aria-hidden="true"><use href="#i-terminal"/></svg><span class="txt">运行日志</span></a>
+      <a class="nav-item" href="#service" data-view="service" title="服务参数：面板自身的绑定与认证" aria-label="服务参数"><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg><span class="txt">服务参数</span></a>
     </nav>
 
     <div class="side-foot">
@@ -70,10 +70,18 @@
 
     <main>
 
+      <!-- 长操作进行中：常驻显示，不用会消失的 toast 顶替 -->
+      <div class="op-bar" id="op-bar" role="status" aria-live="polite" hidden>
+        <span class="op-spin" aria-hidden="true"></span>
+        <span class="op-name" id="op-name">正在处理</span>
+        <span class="op-detail" id="op-detail"></span>
+        <span class="op-time" id="op-time">0s</span>
+      </div>
+
       <!-- ============ 内核 ============ -->
       <section class="view" id="sec-kernels">
         <div class="page-head">
-          <div><h1 class="page-title">原有内核</h1><p class="page-desc">选哪个内核 + 这个内核的更新。点卡片即切换：停掉另一条线的内核后启动这一条（两条线共用统一端口17890，不能同时运行）；启停也由「代理对象」页负责。</p></div>
+          <div><h1 class="page-title">出口内核</h1><p class="page-desc">出口内核＝真正把流量转发出去的那个程序。点卡片只切换内核：先停当前内核再起新的（都占统一端口17890，不能同时运行）；启停由「代理对象」页负责。不可用的内核会置灰并写明原因。</p></div>
         </div>
 
         <div class="card pick-box">
@@ -84,7 +92,7 @@
 
         <div class="card">
           <h2>当前内核的更新方式</h2>
-          <div class="btns"><button onclick="loadMatrix()"><svg class="ico"><use href="#i-refresh"/></svg>刷新矩阵</button></div>
+          <div class="btns"><button data-lock="kernel" onclick="loadMatrix()"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>刷新矩阵</button></div>
           <div class="table-wrap"><table id="kernel-update-matrix" class="matrix-table"></table></div>
           <p class="hint">只显示当前内核可用的更新方式；切换内核即看对应的方式。点「测试」只联网校验，点「拉取」下载到暂存并在下方确认框显示新旧diff，必须点「确认落盘」才写入runtime\active\。</p>
         </div>
@@ -122,78 +130,136 @@
       <!-- ============ 节点管理 ============ -->
       <section class="view" id="sec-nodes">
         <div class="page-head">
-          <div><h1 class="page-title">节点管理</h1><p class="page-desc">本地节点池：文件 <code>runtime\pools\nodes.json</code> + <code>pool.json</code>，由nodes.py生成。它与「原有内核」互斥，同一时间只运行一个（两者共用统一端口127.0.0.1:17890）。</p></div>
+          <div><h1 class="page-title">节点管理</h1><p class="page-desc">这里管的是本地「节点池」（由 <code>runtime\pools\nodes.json</code> + <code>pool.json</code> 编成的一份配置），它是可选的一种出口，与「出口内核」页的预设互斥：同一时间只跑一个，都占统一端口 127.0.0.1:17890。进本页不会自己启停任何东西。</p></div>
         </div>
 
         <div class="card">
-          <h2>节点池 <span class="pick-hint">延迟取最近一次clash_api实测，毫秒</span></h2>
-          <div class="btns">
-            <button id="node-power" onclick="togglePool()">启动节点池</button>
-            <button onclick="updateSubs()"><svg class="ico"><use href="#i-refresh"/></svg>更新订阅</button>
-            <button onclick="testNodes()">全量测速</button>
-            <button id="node-auto" onclick="useNode('')">自动（最快）</button>
-            <button class="btn-primary" onclick="applyPool()">一键生成并应用</button>
-            <button onclick="buildOnly()">仅生成配置</button>
-            <button onclick="addNodeForm()"><svg class="ico"><use href="#i-plus"/></svg>添加节点</button>
+          <h2>节点池 <span class="pick-hint">延迟取最近一次 clash_api 实测，毫秒</span></h2>
+
+          <h3 class="op-group">运行控制</h3>
+          <div class="btns op-row">
+            <button id="node-power" data-lock="nodes" onclick="togglePool()">启动节点池</button>
+            <span class="hint" id="nodes-meta">读取中…</span>
           </div>
-          <p class="hint" id="nodes-meta">读取中…</p>
+
+          <h3 class="op-group">节点维护</h3>
+          <div class="btns op-row">
+            <button data-lock="nodes" onclick="updateSubs()"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>更新订阅（会联网）</button>
+            <button data-lock="nodes" onclick="addNodeForm()"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>添加节点</button>
+            <span class="hint op-row-note">删除节点在表格行尾的「删除」</span>
+          </div>
+
+          <h3 class="op-group">节点选择</h3>
+          <div class="btns op-row">
+            <button id="node-auto" data-lock="nodes" onclick="useNode('')">自动（最快）</button>
+            <button data-lock="nodes" onclick="testNodes()">全量测速（需节点池运行）</button>
+            <span class="hint op-row-note">在表格行尾点「使用」可固定某个节点</span>
+          </div>
+
+          <h3 class="op-group">配置操作</h3>
+          <div class="btns op-row">
+            <button data-lock="nodes" onclick="buildOnly()">仅生成配置（不启停）</button>
+            <button class="btn-primary" data-lock="nodes" onclick="applyPool()">重建并应用到节点池</button>
+            <span class="hint op-row-note">名称就是全部动作：重抓订阅 → 重建配置 → 停当前内核 → 起节点池</span>
+          </div>
+
           <div class="table-wrap"><table id="tbl-nodes"></table></div>
-          <p class="hint">「启动节点池 / 停止节点池」只启停内核、不重建配置（秒起）；「一键生成并应用」会先重建pool.json再停掉在跑的内核、起节点池（断网十几秒）；「仅生成配置」只重建pool.json，不启停。</p>
+          <p class="hint">「启动 / 停止节点池」只启停引擎、不重建配置（秒起）；「仅生成配置」只重建 pool.json，不启停；「重建并应用」三件事一次做完（会断网十几秒），按钮已按这个长度命名。</p>
         </div>
 
         <div class="card card-tip">
           <h2>池与内核的关系</h2>
-          <p class="hint">节点池把nodes.json里启用的节点编译成一份sing-box配置：每个节点1条outbound，外加selector <code>proxy</code>、urltest <code>auto</code>（5分钟一轮）、<code>direct</code>、<code>block</code>，<code>route.final=proxy</code>。它在「原有内核」页表现为 <code>pool</code> 预设，因此与原有的远端模板内核不能同时运行。</p>
+          <p class="hint">节点池把 nodes.json 里启用的节点编译成一份 sing-box 配置：每个节点 1 条 outbound，外加 selector <code>proxy</code>、urltest <code>auto</code>（5 分钟一轮）、<code>direct</code>、<code>block</code>，<code>route.final=proxy</code>。它在「出口内核」页表现为 <code>pool</code> 预设，所以与其它预设不能同时运行。</p>
         </div>
 
         <details class="raw-fold fold-card">
-          <summary>内部：pool.json路径 / 上次生成时间 / clash_api</summary>
+          <summary>内部：pool.json 路径 / 上次生成时间 / clash_api</summary>
           <div class="card">
             <div class="status-grid" id="nodes-raw"></div>
-            <p class="hint">测速与自动选择依赖内核自带的clash_api；内核没跑时测速会直接报错，属正常。</p>
+            <p class="hint">测速与自动选择依赖内核自带的 clash_api；节点池没在跑时不会发请求，会先提示你启动。</p>
           </div>
         </details>
       </section>
 
-      <!-- ============ 代理对象 ============ -->
       <section class="view active" id="sec-objects">
         <div class="page-head">
-          <div><h1 class="page-title">代理对象</h1><p class="page-desc">点「关闭」关掉代理（停内核与TUN、还原系统代理）；点「TUN全局接管」把整个系统的流量交给TUN分流；点浏览器对象（可多选）则只代理那几个浏览器。</p></div>
-          <div class="page-actions"><button onclick="scanBrowsers()"><svg class="ico"><use href="#i-refresh"/></svg>扫描浏览器</button></div>
+          <div><h1 class="page-title">代理对象</h1><p class="page-desc">两种接管方式：「浏览器对象」只代理点中的那几个浏览器（可多选）；「TUN 全局接管」接管整台机器的流量（需管理员权限）。「关闭」则停掉内核与 TUN、系统代理还原成你原来的设置。</p></div>
+          <div class="page-actions"><button data-lock="objects" onclick="scanBrowsers()"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>扫描浏览器</button></div>
         </div>
 
         <div class="card">
-          <h2>代理对象 <span class="pick-hint">点方块即生效，可多选；浏览器方块可编辑 / 删除</span></h2>
-          <div class="btns">
-            <span class="hint" id="objects-note">读取中…</span>
-          </div>
+          <h2>代理对象 <span class="pick-hint">点方块即生效；浏览器可多选，编辑/删除在卡片下方</span></h2>
+          <p class="hint" id="objects-note" aria-live="polite">读取中…</p>
           <div class="pick-grid" id="objects-grid"></div>
+          <p class="hint">同时选中多个浏览器＝它们各自独立 profile，走统一端口；TUN 可与浏览器同时选中：TUN 接管全机，浏览器对象仍按自己的启动参数走（不冲突，但一般只需一种）。</p>
         </div>
 
         <div class="card" id="pipeline-card">
           <h2>当前运行链路 <span class="chain-live">每3秒刷新</span></h2>
           <div id="pipeline-chain" class="chain-text">读取中…</div>
-          <div id="pipeline-steps" class="chain-steps"></div>
-          <div id="pipeline-detail" class="chain-detail"></div>
-          <p class="hint" id="pipeline-next"></p>
+          <details class="raw-fold inline-fold">
+            <summary>展开分步明细（第1～5步怎么走的）</summary>
+            <div id="pipeline-steps" class="chain-steps"></div>
+            <div id="pipeline-detail" class="chain-detail"></div>
+            <p class="hint" id="pipeline-next"></p>
+          </details>
         </div>
 
         <div class="card">
           <h2>运行状态与出口</h2>
           <div class="status-grid" id="status-extra"></div>
+          <details class="raw-fold inline-fold">
+            <summary>技术细节（系统代理注册表值 / PID / 配置 hash）</summary>
+            <div class="status-grid" id="status-tech"></div>
+          </details>
           <div class="btns">
-            <button class="btn-primary" onclick="probeOutlet()"><svg class="ico"><use href="#i-globe"/></svg>测出口（会联网）</button>
-            <label>探测地址 <input id="probe-url" size="42" placeholder="留空=gstatic 204；填https://api.ipify.org?format=json看出口IP"></label>
+            <button class="btn-primary" data-lock="probe" onclick="probeOutlet()"><svg class="ico" aria-hidden="true"><use href="#i-globe"/></svg>测出口（会联网）</button>
+            <label>探测地址 <input id="probe-url" size="42" placeholder="留空=gstatic 204；填 https://api.ipify.org?format=json 看出口IP"></label>
             <span class="probe-note" id="outlet-result">尚未探测</span>
           </div>
-          <p class="hint">出口探测只在点击时联网一次；用Python TLS栈判定（curl在此链路会假阴性）。系统代理当前值直接读HKCU注册表。</p>
+          <p class="hint">出口探测只在点击时联网一次；用 Python TLS 栈判定（curl 在此链路会假阴性）。</p>
         </div>
+
+        <!-- TUN 诊断：默认折叠，但状态与三个维护入口都真实可用 -->
+        <details class="card card-debug" id="tun-diag">
+          <summary>TUN 全局接管与诊断（预检 / 兼容性 / 清理残留）</summary>
+          <div class="tun-head">
+            <span id="tun-badge"></span>
+            <span class="hint" id="tun-note"></span>
+          </div>
+          <div class="tun-status" id="tun-status"></div>
+          <div class="btns">
+            <button class="btn-primary" id="tun-toggle" data-lock="tun" onclick="tunCardFlow(true)">启用 / 关闭 TUN</button>
+            <button data-lock="tun" onclick="tunPreflight(true)">预检（只读，不启进程）</button>
+            <button data-lock="tun" onclick="tunAdapters()">兼容性矩阵</button>
+            <button data-lock="tun" onclick="tunRecover()">清理残留</button>
+          </div>
+          <div class="table-wrap"><table id="tun-matrix"></table></div>
+          <pre id="tun-out" class="raw" style="display:none"></pre>
+        </details>
 
         <div class="card card-tip">
           <h2>三种接管方式怎么选</h2>
-          <p class="hint"><b>TUN全局接管</b>：系统全部流量进虚拟网卡，按统一规则分DIRECT / PROXY / BLOCK，能覆盖不读系统代理的程序（游戏、命令行、WSL）；需要管理员权限与<code>wintun.dll</code>，出口仍是当前内核，换内核不重建网卡。<b>浏览器对象</b>：只代理点中的那几个浏览器，各自独立profile，走<code>127.0.0.1:17890</code>或PAC；改动最小。<b>关闭</b>：停内核与TUN，系统代理还原成你原本的设置。切换对象时未变化的浏览器不会重启，只有新增 / 移除的才动。</p>
+          <p class="hint"><b>TUN 全局接管</b>：系统全部流量进虚拟网卡，按统一规则分 DIRECT / PROXY / BLOCK，能覆盖不读系统代理的程序（游戏、命令行、WSL）；需要管理员权限与 <code>wintun.dll</code>，出口仍是当前内核，换内核不重建网卡。<b>浏览器对象</b>：只代理点中的那几个浏览器，各自独立 profile，走 <code>127.0.0.1:17890</code> 或 PAC；改动最小。<b>关闭</b>：停内核与 TUN，系统代理还原成你原本的设置。</p>
         </div>
       </section>
+
+      <!-- TUN 启用 / 关闭确认：预检结果先给人看，不通过就不发启用请求 -->
+      <div class="modal-backdrop" id="tun-backdrop" onclick="if(event.target===this)closeTunModal()">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tun-modal-title">
+          <div class="modal-head">
+            <h2 id="tun-modal-title">TUN 全局接管</h2>
+            <button class="modal-x" onclick="closeTunModal()" aria-label="关闭">×</button>
+          </div>
+          <p class="hint" id="tun-modal-lead"></p>
+          <div class="tun-status" id="tun-modal-checks"></div>
+          <p class="hint" id="tun-modal-note"></p>
+          <div class="btns">
+            <button class="btn-primary" id="tun-modal-ok" onclick="tunModalConfirm()">确认启用（全局接管）</button>
+            <button onclick="closeTunModal()">取消</button>
+          </div>
+        </div>
+      </div>
 
       <!-- 代理对象：新建 / 编辑 弹窗 -->
       <div class="modal-backdrop" id="obj-backdrop" onclick="if(event.target===this)closeObjModal()">
@@ -246,15 +312,15 @@
         </div>
       </section>
 
-      <!-- ============ 实时日志 ============ -->
+      <!-- ============ 运行日志 ============ -->
       <section class="view" id="sec-logs">
         <div class="page-head">
-          <div><h1 class="page-title">实时日志</h1><p class="page-desc">面板动作与内核输出，只记录动作与来源标识，不写入节点内容或凭据。</p></div>
+          <div><h1 class="page-title">运行日志</h1><p class="page-desc">面板动作与内核输出，只记录动作与来源标识，不写入节点内容或凭据。打开本页时每 3 秒自动刷新，离开本页即停。</p></div>
         </div>
         <div class="card">
-          <h2>最近记录</h2>
-          <div class="btns"><button onclick="loadLogs()">刷新日志</button></div>
-          <pre id="pre-logs" class="raw"></pre>
+          <h2>最近记录 <span class="pick-hint" id="log-meta">离开本页即停止刷新</span></h2>
+          <div class="btns"><button data-lock="logs" onclick="loadLogs(true)">立即刷新</button><span class="hint" id="log-updated"></span></div>
+          <pre id="pre-logs" class="raw log-raw"></pre>
         </div>
 
         <details class="card card-debug">

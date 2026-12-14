@@ -53,7 +53,8 @@
     for (var j = 0; j < items.length; j++) {
       var on = items[j].getAttribute("data-view") === name;
       items[j].classList.toggle("active", on);
-      if (on) item = items[j];
+      if (on) { items[j].setAttribute("aria-current", "page"); item = items[j]; }
+      else items[j].removeAttribute("aria-current");
     }
     if (item) {
       var txt = item.querySelector(".txt");
@@ -61,6 +62,10 @@
     }
     if (push) { try { history.pushState({ view: name }, "", "#" + name); } catch (e) { /* 忽略 */ } }
     $("sidebar").classList.remove("open");
+    /* 切页只广播事件：业务脚本自己决定要不要做只读刷新，切页本身不启停任何东西 */
+    try {
+      document.dispatchEvent(new CustomEvent("viewchange", { detail: { view: name } }));
+    } catch (e) { /* 老浏览器忽略 */ }
     try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch (e) { window.scrollTo(0, 0); }
   }
 
