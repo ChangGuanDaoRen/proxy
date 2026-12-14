@@ -84,6 +84,7 @@ def dispatch(name, params):
         "tun.stop": lambda: C.tun_stop(p.get("reason") or "用户关闭TUN"),
         "tun.enable": lambda: C.tun_set_enabled(p.get("on", True), p.get("preset_id")),
         "tun.outlet": lambda: C.tun_outlet_sync(p.get("preset_id")),
+        "tun.recover": lambda: C.tun_recover(),
         "tun.explain": lambda: C.tun_explain(p.get("conn") or {}),
         "tun.adapters": lambda: C.adapters_matrix(),
     }

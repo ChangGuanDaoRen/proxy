@@ -3241,6 +3241,15 @@ class Core:
             self.log("TUN已关闭，系统代理仍是你原本的设置（未自动重挂PAC）")
         return r
 
+    def tun_recover(self):
+        """把「上次没退干净」的现场收拾掉：停残留引擎、禁残留网卡、核对路由、回到 off。"""
+        if self.tun is None:
+            return {"ok": False, "error": f"TUN 模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
+        with self.lock:
+            r = self.tun.recover()
+        self.log(f"TUN 复位：{r.get('detail') or r.get('state')}")
+        return r
+
     def tun_set_enabled(self, on, preset_id=None):
         """面板开关：启停TUN并记住意图（只改tun.enabled，不碰代理对象选择）。"""
         if self.tun is None:

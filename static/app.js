@@ -718,6 +718,16 @@ async function tunEnable(on) {
   refreshState();
 }
 
+async function tunRecover() {
+  toast("正在收拾上次没退干净的现场…");
+  const r = await api("tun.recover", {});
+  tunOut(r);
+  const st = r.reset || r;
+  if (st.ok) toast("已复位：" + (st.state || "off"));
+  else toast("仍未清干净：" + ((st.problems || []).join("；") || r.detail || "未知"));
+  refreshState();
+}
+
 async function tunAdapters() {
   const r = await api("tun.adapters", {});
   const t = document.getElementById("tun-matrix");

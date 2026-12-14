@@ -180,8 +180,12 @@ class TunManager:
             f"出口127.0.0.1:{outlet.get('port', '?')} 在听" if outlet_ok
             else f"出口127.0.0.1:{outlet.get('port', '?')} 没有监听：先启动一个出口内核")
         left = self.probe.adapter_exists(iface)
-        add("adapter_clean", not left,
-            "无残留网卡" if not left else f"网卡 {iface} 已存在：可能是上次异常退出残留，先停一次再启用")
+        if left and not _proc_alive(self.st.get("pid")):
+            gone, detail = self._disable_stale_adapter(iface)
+            add("adapter_clean", gone, detail if gone else f"网卡 {iface} 残留且禁用失败：{detail}")
+        else:
+            add("adapter_clean", not left,
+                "无残留网卡" if not left else f"网卡 {iface} 正被本项目的引擎使用")
         add("address", bool(addr), addr)
         failed = [c for c in checks if c["required"] and not c["ok"]]
         return {"ok": not failed, "checks": checks,
@@ -212,6 +216,12 @@ class TunManager:
         """启动TUN接管引擎。失败时保证把半成品清干净（进程杀掉、状态写error）。"""
         if self.st.get("state") in ("starting", "running") and _proc_alive(self.st.get("pid")):
             return {"ok": False, "error": "TUN已在运行；请先停止再启动", "state": self.st}
+        if self.st.get("state") in ("degraded", "error", "stopping") and not _proc_alive(self.st.get("pid")):
+            # 上次没退干净：先收拾现场（含禁用残留网卡），别让用户卡在「点启用就失败」
+            r = self.reset_state("启用前清理")
+            if not r["ok"]:
+                return {"ok": False, "error": "上次残留没清干净：" + "；".join(r["problems"]),
+                        "reset": r}
         tun = ctx.get("tun") or {}
         engine = ctx.get("engine") or {}
         exe = str(engine.get("exe") or "")
@@ -372,6 +382,9 @@ class TunManager:
         killed = self._stop_proc()
         self._step("kill_engine", killed.get("ok", False), json.dumps(killed, ensure_ascii=False))
         gone, secs, last = self.probe.wait_adapter(iface, False, timeout=12)
+        if not gone:
+            gone, detail = self._disable_stale_adapter(iface)
+            self._step("adapter_disable", gone, detail)
         self._step("adapter_gone", gone, f"{secs}s status={last or '无'}")
         routes_now = self.probe.default_v4_routes()
         before = self.st.get("routes_before") or []
@@ -510,6 +523,52 @@ class TunManager:
             "history": (self.st.get("history") or [])[-6:],
         }
 
+    def _disable_stale_adapter(self, iface):
+        """尝试把残留网卡禁掉；返回 (是否已消失, 说明)。"""
+        if not self.probe.adapter_exists(iface):
+            return True, "网卡不存在"
+        fn = getattr(self.probe, "disable_adapter", None)
+        if not fn:
+            return False, "当前环境不支持禁用网卡"
+        ok, detail = fn(iface)
+        gone, _secs, _last = self.probe.wait_adapter(iface, False, timeout=8)
+        if gone:
+            return True, f"已禁用残留网卡 {iface}（{detail}）"
+        return False, (f"禁用残留网卡失败（{detail}）；请手动执行 "
+                       f"netsh interface set interface name={iface} admin=disable")
+
+    def reset_state(self, reason="复位"):
+        """把「上次没退干净」的现场收拾成可再次启用的 off。
+
+        做三件事：杀掉还在的引擎（若有）、禁掉残留网卡（若有）、按启用前的快照核对
+        默认路由。任何一步没收干净就如实留 degraded，并把该执行的命令写进 last_error。
+        """
+        iface = self.st.get("interface") or cb.DEFAULT_IFACE
+        pid = self.st.get("pid")
+        if pid and _proc_alive(pid):
+            self._stop_proc()
+        gone, detail = self._disable_stale_adapter(iface)
+        self._step("reset_adapter", gone, detail)
+        routes = self.probe.default_v4_routes()
+        before = self.st.get("routes_before") or []
+        problems = []
+        if not gone:
+            problems.append(detail)
+        if not routes:
+            problems.append("读不到 IPv4 默认路由")
+        elif before and sorted(r["interface"] for r in before) != sorted(r["interface"] for r in routes):
+            problems.append("默认路由接口与启用前不同（启用前 "
+                            f"{[r['interface'] for r in before]}，现在 {[r['interface'] for r in routes]}）")
+        ok = not problems
+        self.st.update({"state": "off" if ok else "degraded", "pid": None,
+                        "ended_at": self.st.get("ended_at") or _now(),
+                        "clean_exit": bool(ok), "routes_after": routes,
+                        "last_error": "" if ok else "；".join(problems)})
+        self._save()
+        self.log(f"复位（{reason}）：{'已回到 off' if ok else '仍不干净：' + self.st['last_error']}")
+        return {"ok": ok, "state": self.st["state"], "problems": problems,
+                "adapter": detail, "routes_now": routes}
+
     def recover(self):
         """面板启动时调用：判断上次是不是「引擎还在但面板没了」/「引擎死了但网卡还在」。
 
@@ -525,22 +584,16 @@ class TunManager:
             self.log(f"上次会话留下仍在运行的TUN引擎pid={pid}，面板接管其状态")
             return {"state": st, "adopted": True, "pid": pid}
         if st in ("starting", "running", "stopping") and not alive:
-            problems = []
-            if adapter:
-                problems.append(f"网卡 {iface} 残留")
-            routes = self.probe.default_v4_routes()
-            before = self.st.get("routes_before") or []
-            if not routes:
-                problems.append("读不到默认路由")
-            elif before and sorted(r["interface"] for r in before) != sorted(r["interface"] for r in routes):
-                problems.append("默认路由接口与启用前不同")
-            self.st.update({"state": "degraded" if problems else "off", "pid": None,
-                            "ended_at": self.st.get("ended_at") or _now(),
-                            "last_error": "；".join(problems) or "引擎已退出，网卡与路由均已回收",
-                            "clean_exit": not problems})
-            self._save()
-            self.log("上次TUN未正常关闭：" + self.st["last_error"])
-            return {"state": self.st["state"], "adopted": False,
-                    "problems": problems, "detail": self.st["last_error"]}
+            # 不再只判定：直接自动收拾（禁掉残留网卡、核对路由、回到 off），
+            # 收拾不干净才留 degraded，并把要执行的命令写进 last_error。
+            r = self.reset_state("上次未完整退出")
+            return {"state": r["state"], "adopted": False, "problems": r["problems"],
+                    "detail": "；".join(r["problems"]) if r["problems"] else "已自动复位为 off",
+                    "reset": r}
+        if st in ("degraded", "error") and not alive:
+            r = self.reset_state("上次失败或残留")
+            return {"state": r["state"], "adopted": False, "problems": r["problems"],
+                    "detail": "；".join(r["problems"]) if r["problems"] else "已自动复位为 off",
+                    "reset": r}
         return {"state": st, "adopted": False, "problems": [],
                 "detail": "无运行中的TUN"}

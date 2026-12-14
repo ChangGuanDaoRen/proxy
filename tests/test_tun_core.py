@@ -19,6 +19,9 @@ sys.path.insert(0, str(ROOT))
 
 import core  # noqa: E402
 
+# 在 setUp 打桩之前抓住真实实现：个别用例要验证「等端口」的真实循环
+_REAL_WAIT_PORT_OPEN = core.Core._wait_port_open
+
 MINIMAL = {
     "version": 1,
     "service": {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
@@ -67,8 +70,10 @@ class CoreTunCase(unittest.TestCase):
                               return_value={"ok": True, "pid": 999, "port": 17890}),
             mock.patch.object(core.Core, "stop", return_value={"ok": True}),
             mock.patch.object(core.Core, "stop_kernel_only", return_value={"ok": True}),
-            # 端口探针也打桩：否则 _wait_port_open 会真等满 12 秒（测试会慢到 20 秒以上）
-            mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)),
+            # 端口探针打桩：port_open 一律 False（避免撞上本机真在跑的内核、也避免走「接管孤儿」分支），
+            # _wait_port_open 一律 True（否则每条用例真等 12 秒）。需要这两个真实行为的用例会自己再打桩。
+            mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)),
+            mock.patch.object(core.Core, "_wait_port_open", staticmethod(lambda port, timeout=12.0: True)),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -312,6 +317,7 @@ class TestOutletPortWait(CoreTunCase):
             return calls["n"] > 2          # 前两次说没通，之后通
 
         with mock.patch.object(core.Core, "port_open", staticmethod(fake_open)), \
+                mock.patch.object(core.Core, "_wait_port_open", _REAL_WAIT_PORT_OPEN), \
                 mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 111}):
             ctx = c.tun_ctx(ensure_kernel=True)
         self.assertTrue(ctx.get("ok"), ctx.get("error"))
@@ -354,8 +360,9 @@ class TestOrphanAndDesired(CoreTunCase):
     def test_adopts_orphan_kernel_on_the_port(self):
         c = self.make()
         preset_exe = str((ROOT / "kernels" / "singbox" / "sing-box.exe").resolve())
-        with mock.patch.object(core.Core, "port_owner",
-                               staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})):
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(core.Core, "port_owner",
+                                  staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})):
             ctx = c.tun_ctx(ensure_kernel=True)
         self.assertTrue(ctx.get("ok"), ctx.get("error"))
         self.assertEqual(c.st.get("kernel_pid"), 4321)      # 接管，便于之后 stop 能收掉
@@ -364,9 +371,10 @@ class TestOrphanAndDesired(CoreTunCase):
 
     def test_refuses_foreign_process_on_the_port(self):
         c = self.make()
-        with mock.patch.object(core.Core, "port_owner",
-                               staticmethod(lambda port: {"pid": 1,
-                                                          "exe": r"C:\Windows\System32\svchost.exe"})):
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(core.Core, "port_owner",
+                                  staticmethod(lambda port: {"pid": 1,
+                                                             "exe": r"C:\Windows\System32\svchost.exe"})):
             ctx = c.tun_ctx(ensure_kernel=True)
         self.assertFalse(ctx.get("ok"))
         self.assertIn("不是本预设的内核", ctx["error"])

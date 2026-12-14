@@ -55,6 +55,13 @@ class FakeProbe:
         ok = self.adapter if want_up else not self.adapter
         return ok, 0.1, ("up" if self.adapter else "")
 
+    def disable_adapter(self, name):
+        self.disabled = getattr(self, "disabled", []) + [name]
+        if not getattr(self, "disable_fails", False):
+            self.adapter = False
+            return True, "ok"
+        return False, "拒绝访问"
+
     def default_v4_routes(self):
         return list(self.routes)
 
@@ -168,11 +175,21 @@ class TestPreflight(TunCase):
         self.assertIn("outlet", pre["failed"])
 
     def test_leftover_adapter_blocks(self):
+        """2026-12-14 起：残留网卡先尝试禁用，禁不掉才算预检失败。"""
         self.probe.adapter = True
+        self.m.st.update({"state": "off", "pid": None})
+        pre = self.m.preflight(ctx())
+        self.assertTrue(pre["ok"], pre["failed"])
+        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
+
+    def test_leftover_adapter_blocks_when_disable_fails(self):
+        self.probe.adapter = True
+        self.probe.sticky = True          # 禁不掉，也不会自己消失
+        self.probe.disable_fails = True
+        self.m.st.update({"state": "off", "pid": None})
         pre = self.m.preflight(ctx())
         self.assertFalse(pre["ok"])
         self.assertIn("adapter_clean", pre["failed"])
-
     def test_all_good(self):
         pre = self.m.preflight(ctx())
         self.assertTrue(pre["ok"], pre["failed"])
@@ -223,14 +240,19 @@ class TestStartStop(TunCase):
         self.assertTrue(self.m.st["clean_exit"])
 
     def test_stop_reports_degrated_when_adapter_remains(self):
-        self.probe.sticky = True     # 模拟wintun没卸载：网卡一直留着
+        self.probe.sticky = True     # 模拟 wintun 没卸载：网卡不自己消失
         self.m.start(ctx())
-        # 引擎杀掉了，但网卡还在（异常退出残留）
+        r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
+
+    def test_stop_reports_degrated_when_disable_also_fails(self):
+        self.probe.sticky = True
+        self.probe.disable_fails = True
+        self.m.start(ctx())
         r = self.m.stop()
         self.assertFalse(r["ok"])
         self.assertEqual(self.m.st["state"], "degraded")
-        self.assertTrue(any("残留" in p or "仍在" in p for p in r["problems"]))
-
     def test_stop_reports_route_change(self):
         self.m.start(ctx())
         self.probe.adapter = False
@@ -316,9 +338,18 @@ class TestSwitchAndRecover(TunCase):
         self.spawned.clear()        # 进程没了，但网卡还在
         m2 = self.make()
         r = m2.recover()
-        self.assertEqual(r["state"], "degraded")
-        self.assertTrue(any("残留" in p for p in r["problems"]))
+        self.assertEqual(r["state"], "off")          # 自动收拾，而不是只报 degraded
+        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
 
+    def test_recover_stays_degrated_when_disable_fails(self):
+        self.m.start(ctx())
+        self.spawned.clear()
+        self.probe.disable_fails = True
+        self.probe.wait_adapter = lambda *a, **k: (False, 8.0, "exists")
+        m2 = self.make()
+        r = m2.recover()
+        self.assertEqual(r["state"], "degraded")
+        self.assertTrue(r["problems"])
     def test_recover_adopts_running_engine(self):
         self.m.start(ctx())
         m2 = self.make()
@@ -378,6 +409,66 @@ class TestAdapterRetry(TunCase):
             r = m.start(ctx())
         self.assertFalse(r["ok"])
         self.assertEqual(m.st["state"], "error")
+
+
+class TestAutoRepair(TunCase):
+    """「上次没退干净」必须能自动收拾，而不是只报 degraded 让人手动处理。"""
+
+    def _dirty(self):
+        """伪造一个「状态说 running、进程没了、网卡还残留」的现场。"""
+        self.m.st.update({"state": "running", "pid": 999999,
+                          "interface": "proxy-tun",
+                          "routes_before": [{"gateway": "10.23.0.1",
+                                             "interface": "10.23.2.143", "metric": 45}]})
+        self.m._save()
+        self.probe.adapter = True
+
+    def test_reset_state_disables_leftover_adapter(self):
+        self._dirty()
+        r = self.m.reset_state("单测")
+        self.assertTrue(r["ok"], r["problems"])
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
+        self.assertFalse(self.probe.adapter)
+
+    def test_reset_state_reports_when_disable_fails(self):
+        self._dirty()
+        self.probe.disable_fails = True
+        self.probe.wait_adapter = lambda *a, **k: (False, 8.0, "exists")
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertIn("netsh interface set interface", self.m.st["last_error"])
+
+    def test_recover_auto_repairs_dirty_state(self):
+        self._dirty()
+        r = self.m.recover()
+        self.assertEqual(r["state"], "off")
+        self.assertFalse(r["adopted"])
+        self.assertFalse(self.probe.adapter)
+
+    def test_start_cleans_dirty_state_first(self):
+        self._dirty()
+        r = self.m.start(ctx())
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(self.m.st["state"], "running")
+        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
+
+    def test_preflight_disables_leftover_instead_of_failing(self):
+        self.probe.adapter = True
+        self.m.st.update({"state": "off", "pid": None})
+        pre = self.m.preflight(ctx())
+        keys = {c["key"]: c["ok"] for c in pre["checks"]}
+        self.assertTrue(keys["adapter_clean"], pre["failed"])
+
+    def test_stop_tries_disable_when_adapter_stays(self):
+        self.probe.adapter = True
+        self.probe.sticky = True      # 进程退了但网卡不消失
+        self.m.start(ctx())
+        self.probe.adapter = True
+        r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
 
 
 class TestStatus(TunCase):

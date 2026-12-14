@@ -117,6 +117,18 @@ def adapter_status(name):
     return "exists" if adapter_exists(name) else ""
 
 
+def disable_adapter(name):
+    """把残留的 TUN 网卡禁用掉（需要管理员）。
+
+    为什么不禁用之外还做别的：Wintun 的网卡随会话销毁，正常退出根本不会残留；
+    真残留时最温和的补救是 admin=disable（可逆、不动驱动、不删设备），
+    重启或下次启用时 Wintun 会重新接管同名网卡。
+    """
+    rc, out = run(["netsh", "interface", "set", "interface", f"name={name}",
+                   "admin=disable"], timeout=10)
+    return rc == 0, (out.strip() or f"rc={rc}")
+
+
 def tun_adapters():
     """列出名字像TUN的网卡（用于残留检查，只读）。"""
     rc, out = powershell(
