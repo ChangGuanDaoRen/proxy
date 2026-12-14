@@ -265,6 +265,35 @@ class TestCardSwap(CoreTunCase):
         self.assertEqual(c.stop().get("ok"), True)
 
 
+class TestOutletPortWait(CoreTunCase):
+    """TUN 启动前必须等出口端口真的监听（2026-12-14 实测踩到：内核刚起来就点了 TUN 卡）。"""
+
+    def test_waits_until_port_opens(self):
+        c = self.make()
+        calls = {"n": 0}
+
+        def fake_open(port, timeout=0.5):
+            calls["n"] += 1
+            return calls["n"] > 2          # 前两次说没通，之后通
+
+        with mock.patch.object(core.Core, "port_open", staticmethod(fake_open)), \
+                mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 111}):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertTrue(ctx.get("ok"), ctx.get("error"))
+        self.assertGreaterEqual(calls["n"], 3)
+
+    def test_fails_with_actionable_message_when_port_never_opens(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "port_open",
+                               staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 111}), \
+                mock.patch.object(core.Core, "_wait_port_open", return_value=False):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertFalse(ctx.get("ok"))
+        self.assertIn("仍未监听", ctx.get("error", ""))
+        self.assertIn("内核日志", ctx.get("error", ""))
+
+
 class TestTunPreflight(CoreTunCase):
     def test_preflight_reports_real_blockers(self):
         c = self.make()

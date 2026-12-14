@@ -2855,6 +2855,19 @@ class Core:
         self.log(f"节点池重建pool.json outbounds={len(pool['outbounds'])} bytes={st.st_size}")
         return {"ok": True, "outbounds": len(pool["outbounds"]), "enabled": enabled, "gen": gen}
 
+    def _wait_port_open(self, port, timeout=12.0):
+        """等出口端口真的开始监听。
+
+        core.start() 只负责 Popen，内核进程起来到 bind 成功之间还有一小段时间；
+        TUN 在端口没通时启动就是「接管了却无处转发」，所以这里必须等，不能一看没通就判失败。
+        """
+        end = time.time() + float(timeout)
+        while time.time() < end:
+            if self.port_open(int(port)):
+                return True
+            time.sleep(0.2)
+        return self.port_open(int(port))
+
     def _wait_port_free(self, port, timeout=8.0):
         """stop() 之后监听套接字不一定立刻释放：起新内核前先等端口真空出来，否则start() 会拒绝。"""
         end = time.time() + float(timeout)
@@ -3011,8 +3024,13 @@ class Core:
                     return {"ok": False, "error": f"出口内核启动失败：{r.get('error')}",
                             "preset": adapter.id}
                 self.log(f"为TUN启动了出口内核 {adapter.id}（不改系统代理）")
-            if not self.port_open(port):
-                return {"ok": False, "error": f"出口端口 {port} 还没监听，TUN不启动（避免接管后无处转发）",
+            if not self._wait_port_open(port):
+                owner = self.port_owner(port) if self.port_open(port) else {}
+                return {"ok": False,
+                        "error": f"出口端口{port}等了12秒仍未监听，TUN不启动（避免接管后无处转发）。"
+                                 f"先看内核日志：{Path(self.st.get('run_copy') or '').name or '未生成副本'}"
+                                 + (f"；端口现被{owner.get('exe')}(pid={owner.get('pid')})占着"
+                                    if owner else ""),
                         "preset": adapter.id}
         # TUN接管全局流量时，系统代理不应再挂PAC：先把HKCU还原成用户原值
         if self.st.get("system_proxy_modified"):
