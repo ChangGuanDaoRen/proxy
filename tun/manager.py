@@ -18,6 +18,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -92,6 +93,8 @@ class TunManager:
         self.spawn = spawn or self._spawn_default
         self.external_log = log      # core的日志回调（可选）
         self._proc = None
+        self._reset_lock = threading.Lock()
+        self._resetting = False
         self.st = self._load()
 
     # ---------------------------------------------------------------- 状态文件
@@ -505,8 +508,11 @@ class TunManager:
         adapter = self.probe.adapter_exists(iface) if iface else False
         routes_now = self.probe.default_v4_routes()
         st = self.st.get("state")
-        if st in ("starting", "running") and not alive:
-            st = "degraded"   # 进程没了就别再显示「运行中」
+        if st in ("starting", "running", "stopping") and not alive:
+            # 引擎进程已经不在，接管事实上结束了。这里不要把它显示成「上次未完整退出」
+            # （那会让人以为要手动收拾），而是如实报 off，并在后台把残留收拾掉。
+            self._schedule_reset("引擎进程已退出")
+            st = "off"
         warnings = list(self.st.get("warnings") or [])
         if st == "degraded":
             warnings.append("上次未正常退出：" + (self.st.get("last_error") or "引擎进程已不存在"))
@@ -538,6 +544,24 @@ class TunManager:
             "active_adapter": self.st.get("active_adapter") or "",
             "history": (self.st.get("history") or [])[-6:],
         }
+
+    def _schedule_reset(self, reason):
+        """后台收拾残留（去重，避免每 3 秒轮询都启一次）。"""
+        with self._reset_lock:
+            if self._resetting:
+                return
+            self._resetting = True
+
+        def run():
+            try:
+                self.reset_state(reason)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"自动复位失败：{type(e).__name__}: {e}")
+            finally:
+                with self._reset_lock:
+                    self._resetting = False
+
+        threading.Thread(target=run, name="tun-reset", daemon=True).start()
 
     def _disable_stale_adapter(self, iface):
         """尝试把残留网卡禁掉；返回 (是否已消失, 说明)。"""

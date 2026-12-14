@@ -1522,6 +1522,7 @@ class Core:
              "interface": tun.get("interface") or "",
              "address": tun.get("address") or "",
              "tun_state": tun.get("state") or "off",
+             "last_error": tun.get("last_error") or "",
              "adapter_present": bool(tun.get("adapter_present")),
              "elevated": tun.get("elevated"),
              "udp": kern.get("udp"),
@@ -3258,6 +3259,16 @@ class Core:
         if self.tun is None:
             return {"ok": False, "error": f"TUN模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
         on = bool(on)
+        if on and self.tun is not None and self.tun.st.get("state") == "running":
+            # 已经在跑：幂等返回成功。否则连点两次会弹「TUN已在运行」的失败，白吓一跳。
+            pid = self.tun.st.get("pid")
+            if pid and proc_info(pid)[1]:
+                with self.lock:
+                    cfg = json.loads(json.dumps(self.config))
+                    cfg.setdefault("tun", {})["enabled"] = True
+                    cfg["tun_enabled"] = True
+                    self.save_config(cfg)
+                return {"ok": True, "state": "running", "pid": pid, "already": True}
         r = self.tun_start(preset_id) if on else self.tun_stop("关闭TUN模式")
         if not r.get("ok"):
             if on and r.get("retryable"):

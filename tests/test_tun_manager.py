@@ -475,13 +475,20 @@ class TestAutoRepair(TunCase):
 
 
 class TestStatus(TunCase):
-    def test_status_shows_degraded_when_process_gone(self):
+    def test_status_reports_off_when_process_gone(self):
+        """引擎进程没了 = 接管已经结束：如实报 off，并在后台收拾残留（不再显示「上次未完整退出」）。"""
         self.m.start(ctx())
         self.spawned.clear()
         s = self.m.status()
-        self.assertEqual(s["state"], "degraded")
+        self.assertEqual(s["state"], "off")
         self.assertFalse(s["running"])
-        self.assertTrue(any("未正常退出" in w for w in s["warnings"]))
+        # 后台复位会写一条日志
+        import time as _t
+        for _ in range(20):
+            if "复位" in (self.tmp / "tun" / "manager.log").read_text(encoding="utf-8"):
+                break
+            _t.sleep(0.1)
+        self.assertIn("复位", (self.tmp / "tun" / "manager.log").read_text(encoding="utf-8"))
 
     def test_status_off_shape(self):
         s = self.m.status()

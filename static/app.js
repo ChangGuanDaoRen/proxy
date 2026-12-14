@@ -432,7 +432,8 @@ function renderObjects() {
         ? ("网卡" + (x.interface || "—") + " · " + (x.address || "") + " · 引擎" + (x.engine || "未知版本"))
         : (x.elevated === false
             ? "面板未提权：以管理员重开面板后才能启用"
-            : (x.exists === false ? "TUN模块未加载" : "点此把系统全部流量交给TUN分流"));
+            : (x.exists === false ? "TUN模块未加载"
+                : (x.last_error ? ("上次没成功：" + String(x.last_error).slice(0, 60)) : "点此把系统全部流量交给TUN分流")));
       return '<div class="pick-card obj-tun' + (on ? " is-on" : "") + '" data-obj-id="' + esc(x.id) +
         '" onclick="toggleObjectCard(\'' + esc(x.id) + '\')" title="' + esc(x.desc || "") + '">' +
         '<span class="pick-top"><span class="pick-name">' + esc(x.label || "TUN全局接管") + "</span>" +
@@ -641,7 +642,7 @@ function renderKernelUpdates() {
    只管展示与发动作：状态全部来自core.tun_status()，前端不自己推断「是否接管」。 */
 const TUN_STATE_CN = {
   off: "未启用", starting: "启动中", running: "接管中", stopping: "停止中",
-  degraded: "上次未完整退出", error: "启动失败", unavailable: "模块未加载"
+  degraded: "有残留待清理", error: "启动失败", unavailable: "模块未加载"
 };
 const TUN_STATE_KIND = { running: "badge-ok", starting: "badge-dim", stopping: "badge-dim",
   off: "badge-dim", degraded: "badge-bad", error: "badge-bad", unavailable: "badge-bad" };
