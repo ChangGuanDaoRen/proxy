@@ -1,4 +1,4 @@
-' browser-go 代理自恢复（无窗口启动）
+' proxy 代理自恢复（无窗口启动）
 ' 由「登录时」计划任务调用：只做一件事——用 pythonw 隐藏运行 recover.py。
 ' 路径全部按本文件位置推导，整个项目搬目录后无需修改（不再写死盘符）。
 Option Explicit
@@ -11,11 +11,11 @@ script = here & "\recover.py"
 py = FindPython("pythonw.exe", here)
 
 If py = "" Then
-  sh.LogEvent 1, "browser-go recover: 找不到 pythonw.exe（PATH 与本目录都没有）"
+  sh.LogEvent 1, "proxy recover: 找不到 pythonw.exe（PATH 与本目录都没有）"
   WScript.Quit 1
 End If
 If Not fso.FileExists(script) Then
-  sh.LogEvent 1, "browser-go recover: 找不到 " & script
+  sh.LogEvent 1, "proxy recover: 找不到 " & script
   WScript.Quit 1
 End If
 

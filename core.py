@@ -51,7 +51,7 @@ def pythonw():
 # 历史路径：项目改名前曾放在 d:\browser\browser-go。这里必须保留旧名字，
 # 它只用来把旧 state.json 里的绝对路径重定位到当前位置，不参与「当前叫什么」。
 _LEGACY_ROOTS = (
-    ("d:\\browser\\browser-go", HERE),
+    ("d:\\browser\\proxy", HERE),
 )
 
 
@@ -97,7 +97,7 @@ STILL_ACTIVE = 259
 PROXY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
 # 客户端分流PAC：所有走系统代理 / 面板启动的浏览器都加载它，国内直连、国外→统一端口。
-# 指向browser-go统一端口17890，与具体内核无关；换内核无需改任何浏览器配置，也不用实时开关。
+# 指向proxy统一端口17890，与具体内核无关；换内核无需改任何浏览器配置，也不用实时开关。
 PAC_URL = "http://127.0.0.1:8767/proxy.pac"
 PAC_SERVE = [pythonw(), str(HERE / "pac.py")]
 PAC_CWD = str(HERE)

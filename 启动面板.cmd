@@ -13,14 +13,14 @@ rem fltmc requires an elevated token; it is the cheapest reliable admin probe.
 fltmc >nul 2>&1
 if not errorlevel 1 goto run
 
-echo [browser-go] requesting administrator rights (one UAC prompt)...
+echo [proxy] requesting administrator rights (one UAC prompt)...
 set "SELF=%~f0"
 rem Pass the path through an environment variable: env vars cross process boundaries as
 rem Unicode, so a Chinese folder name cannot be mangled by the console codepage.
 powershell -NoProfile -NonInteractive -Command "Start-Process -FilePath $env:SELF -Verb RunAs"
 if errorlevel 1 (
-  echo [browser-go] elevation was cancelled or failed. The panel was NOT started.
-  echo [browser-go] Nothing was changed: system proxy / PAC are exactly as before.
+  echo [proxy] elevation was cancelled or failed. The panel was NOT started.
+  echo [proxy] Nothing was changed: system proxy / PAC are exactly as before.
   echo.
   pause
   exit /b 1
@@ -28,21 +28,21 @@ if errorlevel 1 (
 exit /b 0
 
 :run
-title browser-go panel [administrator]
-echo [browser-go] running elevated - TUN preflight can pass if wintun.dll is in place.
+title proxy panel [administrator]
+echo [proxy] running elevated - TUN preflight can pass if wintun.dll is in place.
 if not exist "kernels\singbox\wintun.dll" (
-  echo [browser-go] note: kernels\singbox\wintun.dll not found - TUN will refuse to start
-  echo [browser-go]       ^(get the 386 build from wintun.net; sing-box.exe here is 386^).
+  echo [proxy] note: kernels\singbox\wintun.dll not found - TUN will refuse to start
+  echo [proxy]       ^(get the 386 build from wintun.net; sing-box.exe here is 386^).
 )
 echo.
 where python >nul 2>nul
 if errorlevel 1 (
-  echo [browser-go] python.exe not found in PATH, trying the py launcher...
+  echo [proxy] python.exe not found in PATH, trying the py launcher...
   py -3 server.py
 ) else (
   python server.py
 )
 echo.
-echo [browser-go] panel exited (code %errorlevel%).
-echo [browser-go] system proxy restored, TUN stopped (if it was running).
+echo [proxy] panel exited (code %errorlevel%).
+echo [proxy] system proxy restored, TUN stopped (if it was running).
 pause

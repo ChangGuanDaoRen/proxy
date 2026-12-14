@@ -1,4 +1,4 @@
-"""browser-go 节点池（阶段 1，无 UI）：抓订阅 -> 解析 -> 生成 sing-box 配置；凭据只允许落 nodes.json。"""
+"""proxy 节点池（阶段 1，无 UI）：抓订阅 -> 解析 -> 生成 sing-box 配置；凭据只允许落 nodes.json。"""
 import base64
 import binascii
 import collections
@@ -37,7 +37,7 @@ SRC_ABBR = {"pawdroid": "pd", "v2rayfree": "vf", "snakem982": "sk", "free18": "f
 def _raw(url, timeout=8, proxy=None):
     """取字节。显式给空 ProxyHandler，避免环境 HTTP_PROXY 污染回环请求。"""
     op = ur.build_opener(ur.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}))
-    req = ur.Request(url, headers={"User-Agent": "browser-go-nodes/1.0"})
+    req = ur.Request(url, headers={"User-Agent": "proxy-nodes/1.0"})
     with op.open(req, timeout=timeout) as resp:
         return resp.read()
 

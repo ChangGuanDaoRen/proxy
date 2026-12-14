@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pac.py — 分流 PAC 服务（browser-go 自带，不再依赖调试浏览器）
+"""pac.py — 分流 PAC 服务（proxy 自带，不再依赖调试浏览器）
 
 从 `pac.template.js` 读模板，把 `__PROXY__` 换成 `127.0.0.1:<统一端口>`，
 在 127.0.0.1:8767 提供 `/proxy.pac`。
@@ -39,7 +39,7 @@ def render(proxy_port: int) -> bytes:
 
 class Handler(BaseHTTPRequestHandler):
     body = b""
-    server_version = "browser-go-pac"
+    server_version = "proxy-pac"
 
     def do_GET(self):  # noqa: N802
         if self.path.split("?")[0] not in ("/proxy.pac", "/"):
@@ -57,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="browser-go PAC server")
+    ap = argparse.ArgumentParser(description="proxy PAC server")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--proxy-port", type=int, default=None)
     args = ap.parse_args(argv)

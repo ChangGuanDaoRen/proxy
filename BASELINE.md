@@ -1,4 +1,4 @@
-# BASELINE — browser-go 重构前基线
+# BASELINE — proxy 重构前基线
 
 > 记录时间：2026-11-26 20:10
 > 用途：重构时对照，任何一步改完都要能通过 `python smoke.py`。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""browser-go 代理链路开机自恢复（幂等）。
+"""proxy 代理链路开机自恢复（幂等）。
 
 做四件事，任何一步已就绪就跳过：
   1. 8767 PAC 服务没在听 → 用 pythonw 拉起 browser-agent\\debug_browser.py serve-pac
@@ -22,7 +22,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent          # 本文件所在目录（browser-go）
+ROOT = Path(__file__).resolve().parent          # 本文件所在目录（proxy）
 PAC_SCRIPT = ROOT / "pac.py"                     # PAC 服务脚本（本仓库自带）
 PANEL_PORT = 8801
 PAC_PORT = 8767
