@@ -56,7 +56,12 @@ function FindProxyForURL(url, host) {
         "icourse163.org": 1, "thepaper.cn": 1, "jiemian.com": 1, "yicai.com": 1, "caixin.com": 1, "stcn.com": 1,
         "bdstatic.com": 1, "baidustatic.com": 1, "qhimg.com": 1, "qhres.com": 1, "qhstat.com": 1,
         "alicdn.com": 1, "tbcdn.cn": 1, "tbcache.com": 1, "qlogo.cn": 1, "qpic.cn": 1,
-        "gtimg.com": 1, "gtimg.cn": 1, "sinaimg.cn": 1, "sinajs.cn": 1, "pstatp.com": 1, "bytecdn.com": 1
+        "gtimg.com": 1, "gtimg.cn": 1, "sinaimg.cn": 1, "sinajs.cn": 1, "pstatp.com": 1, "bytecdn.com": 1,
+        // WorkBuddy / CodeBuddy 网关的上游（2026-12-14 加）：这些请求必须直连。
+        // 走代理节点会被上游看到境外机房 IP，账号侧按风险判定直接熔断（现场发生过）。
+        "workbuddy.ai": 1, "workbuddy.cn": 1, "codebuddy.cn": 1, "codebuddy.ai": 1,
+        "copilot.tencent.com": 1, "tencent.com": 1,
+        "huaweicloud.com": 1, "myhuaweicloud.com": 1
     };
     var parts = host.split(".");
     for (var i = 0; i < parts.length - 1; i++) {
