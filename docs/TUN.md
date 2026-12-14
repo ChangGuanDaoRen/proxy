@@ -1,0 +1,247 @@
+# TUN全局接管（独立分流引擎）
+
+> 适用版本：本仓库`tun/`包 + `rules.py` + `adapters.py`（2026-12-14实施）
+> 引擎：`kernels\singbox\sing-box.exe`（实测1.13.13，`with_gvisor`）
+> 审计与实测依据见 [`docs/AUDIT-TUN.md`](AUDIT-TUN.md)
+
+## 1. 它是什么，不是什么
+
+```
+应用流量 → Windows 路由表 → TUN 虚拟网卡（172.19.0.1/30）
+                                   ↓
+                          分流引擎 sing-box（独立实例）
+                                   ↓ 统一规则
+                   ┌───────────────┼───────────────┐
+                DIRECT           PROXY            BLOCK
+                   │               │               │
+                物理网卡    127.0.0.1:17890      直接拒绝
+                                   ↓
+                         当前出口内核（你自己选的那个）
+                                   ↓
+                              远端节点
+```
+
+- **是**：一个与「出口内核」解耦的接管层。出口内核换了，只要端点还是`127.0.0.1:17890`，
+  TUN网卡、路由、规则都不用动。
+- **不是**：不是给某个内核加`tun:`配置，也不要求你把出口内核换成sing-box。
+  如果你把sing-box选成出口内核，那就有**两个独立sing-box实例**：
+  一个负责接管（配置`runtime\tun\engine.json`，clash_api 9091），
+  一个负责出网（`runtime\run\*.json`或`runtime\active\*.json`，端口17890）。
+  两者进程、配置、端口互不相同。
+
+## 2. 启用前必须满足（缺一不可，缺了会明确报错而不是「假装启动」）
+
+| 条件 | 为什么 | 怎么确认 |
+|---|---|---|
+| 管理员权限 | 建TUN网卡需要令牌 | 启动器`启动面板.cmd`（Win+R`go`）已自动请求UAC提权；`tun.preflight`的`admin`项与面板「面板权限」一栏可确认 |
+| `wintun.dll` | sing-box、mihomo、xray的Windows TUN都靠它建网卡，二进制里只有动态加载引用 | dll放在`kernels\singbox\`（与exe同目录）；架构要与exe一致（本机`sing-box.exe`是 **386**） |
+| 引擎≥1.12 | 配置用了`action=sniff`与`default_domain_resolver` | `sing-box.exe version` |
+| 出口内核在跑 | TUN只是把流量交给`127.0.0.1:17890` | 面板「代理对象」页或`tun.preflight`的`outlet`项 |
+| clash_api端口空闲 | 默认9091（**不用9090**，那是节点池的） | `tun.preflight`的`api_port`项 |
+
+预检命令（面板里点「预检」，或直接调API）：
+
+```
+POST /api/action  {"action":"tun.preflight"}
+```
+
+返回里`checks[]`每项都有`ok`、`detail`、`required`；`failed[]`是必须解决的那几项。
+
+## 3. 启动与提权
+
+- Win+R输入`go`回车，或双击`启动面板.cmd`：脚本先用`fltmc`探测令牌，未提权就以
+  `Start-Process -Verb RunAs`重新拉起自己（一次UAC确认），再前台跑面板；
+- 点UAC的「否」不会留下半成品：面板未启动，系统代理与PAC保持原样；
+- 面板窗口标题会带`[administrator]`，卡片里「面板权限」一栏也会显示是否已提权；
+- 已有一个面板在跑时（8801被占），新实例会直接拒绝启动并提示，不会与旧面板抢`state.json`。
+
+## 4. 面板操作
+
+「原有内核」页 → **TUN全局接管** 卡片：
+
+- **预检**：只读检查，不启任何进程；
+- **启用TUN**：会先还原系统代理（HKCU回到你原本的值），再启动出口内核（如果不满足）
+  与接管引擎，最后校验网卡与默认路由；
+- **关闭TUN**：停引擎 → 等网卡消失 → 比对默认路由是否回到启用前 → 只有确实回落到`off`
+  才算成功，否则状态写成`degraded`并列出问题；
+- **适配器矩阵**：每个内核的TCP、SOCKS5、HTTP、SOCKS5 UDP、IPv4、IPv6状态与依据。
+
+API动作（`POST /api/action`）：
+
+| action | 参数 | 说明 |
+|---|---|---|
+| `tun.status` | — | 运行态（含探针结果，2.5秒缓存） |
+| `tun.preflight` | `preset_id?` | 逐项预检 |
+| `tun.enable` | `on: bool` | 启停并记住意图（只改`tun.enabled`，不动代理对象选择） |
+| `tun.start`、`tun.stop` | `preset_id?`、`reason?` | 只切运行时，不写配置 |
+| `tun.outlet` | `preset_id?` | 出口内核换了以后同步（端点不变则什么都不做） |
+| `tun.explain` | `conn: {domain,ip,port,network,process_name}` | 解释一条连接会被分到哪 |
+| `tun.adapters` | — | 兼容性矩阵 |
+
+`GET /api/tun`是状态 + 矩阵的合并视图。
+
+## 5. 配置（`config.json`的`tun`段）
+
+未启用（`enabled=false`）时**行为与旧版完全一致**：不建网卡、不改路由、不碰系统代理。
+
+```json
+"tun": {
+  "enabled": false,
+  "engine": "sing-box",
+  "exe": "kernels\\singbox\\sing-box.exe",
+  "work_dir": "kernels\\singbox",
+  "address": "172.19.0.1/30",
+  "interface_name": "proxy-tun",
+  "mtu": 1500,
+  "stack": "mixed",
+  "auto_route": true,
+  "strict_route": false,
+  "dns_hijack": true,
+  "ipv6": false,
+  "exclude_private_networks": true,
+  "udp": "auto",
+  "dns_local": "223.5.5.5",
+  "dns_remote": "8.8.8.8",
+  "api_port": 9091,
+  "default_policy": "proxy",
+  "use_builtin_rules": true,
+  "recover_on_start": true,
+  "rules": []
+}
+```
+
+| 字段 | 含义 | 注意 |
+|---|---|---|
+| `address` | TUN网卡地址（`/30`以内） | 与现有网段冲突时改这里，例如`172.23.0.1/30` |
+| `interface_name` | 网卡名 | 改成中文名也能用，但排错时命令要带引号 |
+| `stack` | `mixed`、`system`、`gvisor` | `sing-box check` **不校验**这个值，写错由本项目`validate()`拦 |
+| `auto_route` | 自动加路由 | 关掉后TUN不再接管默认流量，需要你自己写路由 |
+| `strict_route` | 更严格的防泄漏 | 需要时再开，开错会导致本机回环/内网异常 |
+| `dns_hijack` | 劫持53端口并走规则选DNS | 关掉后应用自带DNS的解析不会按规则走 |
+| `ipv6` | 是否接管IPv6 | 关着时IPv6仍走物理网卡（面板会说明） |
+| `udp` | `auto`、`block` | 出口内核UDP不支持或未验证时，`block`会显式拒绝而不是让UDP悄悄丢包 |
+| `api_port` | 引擎clash_api端口 | 默认9091；**不要设成9090**（节点池占用） |
+| `default_policy` | 都不命中时 | `proxy`、`direct`、`block` |
+| `use_builtin_rules` | 是否用PAC域名表作内置规则 | 关掉后只剩强制排除层 + 你的规则 |
+| `rules` | 用户规则（见下） | 字段写错会**拒绝保存**，不会静默丢掉 |
+
+### 4.1规则格式
+
+```json
+{"id": "my-1", "enabled": true, "action": "direct", "tier": "user",
+ "domain": ["exact.example.com"],
+ "domain_suffix": [".example.org"],
+ "domain_keyword": ["ads"],
+ "ip_cidr": ["1.2.3.0/24", "2001:db8::/32"],
+ "port": [8080], "port_range": ["1000:2000"],
+ "network": ["tcp", "udp"],
+ "process_name": ["steam.exe"], "process_path": ["C:\\Games\\x.exe"],
+ "note": "注释"}
+```
+
+- 同一规则里**多个字段是「且」**，字段内多个值是「或」（与sing-box语义一致）；
+- 优先级：`exclude`（代码内置，不可覆盖）> `user`（`tun.rules`按顺序）> `builtin`（PAC拆出来的域名表）> `default_policy`；
+- `tier`一般不用手写，用户规则一律按`user`处理。
+
+### 4.2内置的强制排除层（不可关闭）
+
+| 规则 | 内容 | 目的 |
+|---|---|---|
+| `exclude-loopback` | `127.0.0.0/8`、`::1/128`、`169.254.0.0/16`、`fe80::/10`、`224.0.0.0/4`、`ff00::/8`、`255.255.255.255/32` | 回环与链路本地不进TUN |
+| `exclude-private` | `10/8`、`172.16/12`、`192.168/16`、`100.64/10`、`fc00::/7` | 局域网与内网服务继续可达 |
+| `exclude-outlet` | 当前出口内核exe的进程名 | **防路由循环**：内核连远端节点那条连接不能回进TUN |
+
+## 6. 各内核兼容性（结论 + 依据）
+
+| 内核 | 本地入站 | TCP | HTTP | SOCKS5 UDP | 能不能当TUN出口 |
+|---|---|---|---|---|---|
+| sing-box | mixed 17890 | 实测 ✅ | 实测 ✅ | 实测 ✅ | 可以（完整兼容） |
+| 节点池 | mixed 17890 | 有依据 | 有依据 | 同引擎未单独实测 | 可以（UDP标未单独实测） |
+| clash-meta | mixed-port | 有依据 | 有依据 | 未实测 | 可以，UDP未验证 |
+| xray | socks 1080 + http 1081 | 有依据 | 有依据 | 配置显式`udp:true` | 可以，UDP未实测 |
+| hysteria v1 | socks5 1080 | 有依据 | 不支持 | 配置`disable_udp:false` | 可以，仅SOCKS5 |
+| hysteria2 | socks5 1080 | 有依据 | 不支持 | 未验证 | 可以，UDP存疑 |
+| naiveproxy | `socks://` | 有依据 | 未验证 | **不支持**（协议只带TCP） | 可以，但UDP必然失败 |
+| juicity | `listen` | 有依据 | 未验证 | 未验证 | 可以，属最低证据档 |
+| mieru | `socks5Port` | 有依据 | 不支持 | 未验证 | 可以，UDP存疑 |
+| shadowquic | `inbound.type=socks` | 有依据 | 不支持 | 未验证 | 可以，UDP存疑 |
+| psiphon | 端口由程序内部决定 | 不支持 | 不支持 | 不支持 | **不行**（保持原样单独用） |
+
+「有依据」= 仓库里的配置文件或官方文档明确写了，但本机没跑过；「实测」= 2026-12-14本机跑过并留有读数。
+面板的适配器矩阵会把每一项的依据原文显示在鼠标悬停里。
+
+## 7. 启用后怎么验（按顺序，每步都要有读数）
+
+1. **网卡**：`netsh interface show interface name=proxy-tun`返回0，
+   `netsh interface ipv4 show addresses name=proxy-tun`里能看到`172.19.0.1`；
+2. **路由**：`route print -4` → `0.0.0.0/1`、`128.0.0.0/1`指向TUN网卡的接口号，
+   原来的`0.0.0.0/0`仍然指向物理网关（默认路由**不该**被删）；
+3. **直连规则**：`curl -s --noproxy '*' http://www.baidu.com`应能通，且该请求不出现在引擎日志里；
+4. **代理规则**：`curl -s https://www.google.com`应经出口内核出网（引擎日志有connection记录）；
+5. **拦截规则**：加一条`{"action":"block","domain_keyword":["example-block"]}`，请求应立即失败而不是超时；
+6. **DNS**：`nslookup www.google.com`得到的是经代理解析的结果；`nslookup www.baidu.com`走本地DNS；
+7. **局域网**：`ping 192.168.x.x`与`ping 10.23.0.1`仍通；
+8. **热切换**：在「原有内核」页点另一个内核 → TUN状态仍是`running`、`switches`计数 +1（协议变化时）、网卡名与地址不变；
+9. **异常恢复**：任务管理器结束`sing-box.exe` → 面板`tun.status`变`degraded`并给出原因；
+10. **关闭**：点「关闭TUN」→ 状态`off`、`adapter_present=false`、
+    `route print -4`的默认路由与启用前的`routes_before`一致。
+
+## 8. 故障排查
+
+| 现象 | 先看哪里 | 常见原因 |
+|---|---|---|
+| 预检`admin=false` | 面板是用普通权限启动的 | 用「以管理员身份运行」重开面板；TUN不能降权限跑 |
+| 预检`wintun=false` | `kernels\singbox\`里没有dll | 从wintun.net取对应架构（本机386）放进去 |
+| 预检`outlet`不过 | 17890没在听 | 先在「代理对象」页选一个对象或手动启动内核 |
+| 预检`adapter_clean`不过 | 上次异常退出的残留网卡 | 先跑一次`tun.stop`，仍不行看第9节 |
+| 启动后立刻`error` | `runtime\tun\engine.log`最后15行会直接写进`last_error` | 常见：dll架构不匹配、地址冲突、配置被`check`拒 |
+| 启用后无法上网 | `tun.status`的`warnings`、`routes_now` | 出口内核端口没通；UDP未验证；规则把目标判成block |
+| 关闭后没网 | `tun.status.last_error`、`routes_now` | 网卡残留或默认路由未回落（状态会是`degraded`，不会谎报`off`） |
+| 切内核后TUN断了 | `switch_kernel`返回里的`tun`字段 | 新内核没有本地入站（如psiphon）→ 会自动保留原出口，不会静默替换 |
+
+日志位置：`runtime\tun\manager.log`（管理动作）、`runtime\tun\engine.log`（引擎输出）、
+`runtime\panel.log`（所有动作都会带`TUN:`前缀转一份）。
+
+## 9. 异常与恢复语义（不假装成功）
+
+| 场景 | 现在的行为 |
+|---|---|
+| 正常关闭 | 停引擎 → 等网卡消失（最多12s）→ 比对默认路由 → 一致才写`off` |
+| 引擎异常退出 | 面板轮询时发现进程不在 → 状态`degraded` + 原因；**不会**显示「运行中」 |
+| 网卡残留 | `degraded`，`last_error`里给出`netsh interface show interface name=...`的排查命令；不自动删网卡（删错比留着更难恢复） |
+| 面板崩溃或被强杀 | 下次启动`tun.recover()`：进程还在就接管状态；进程没了就比对网卡与默认路由，一致写`off`，不一致写`degraded` |
+| 系统重启 | 面板起来后同上判定。**不会自动启用TUN**（避免在没管理员令牌的会话里反复失败） |
+| 配置生成/校验失败 | 直接返回错误，不拉起进程，不改任何网络状态 |
+| 出口内核起不来 | 在`tun_ctx`阶段就返回错误，TUN不会启动（避免「接管了却无处转发」） |
+| 出口热切换失败 | 先尝试clash_api；失败且`restart=True`时受控重启（先`stop`再`start`），会短暂断流 |
+
+**本项目从不修改系统DNS**（只改HKCU的代理键，Python也不写`netsh`的DNS设置），
+所以「关闭后恢复DNS」不需要也没做额外动作 —— 这一点必须讲明，而不是假装有DNS快照。
+
+## 10. 与旧功能的关系（回归）
+
+- 系统代理与PAC模式：`_apply_scope`在TUN运行时会跳过HKCU与浏览器拉起，
+  未启用TUN时一行都不变；
+- 内核启停、切换、更新、节点池：行为不变；TUN运行中换内核走`stop_kernel_only`，
+  不再走`stop()`（否则会把TUN一起掀了）；
+- 旧配置：没有`tun`段的`config.json`会在加载时自动补全并备份快照；
+  旧`tun_enabled=true`迁移成`tun.enabled=true`，但**不会**因此自动接管系统流量。
+
+## 11. 测试
+
+```bat
+python -m unittest discover -s tests -v     :: 120 个单测（其中 6 个用真 sing-box check）
+python smoke.py                             :: 冒烟，含「TUN 配置过官方校验」与「网卡残留」检查
+```
+
+本机已验证（2026-12-14）：
+
+- 规则模型、优先级、匹配、PAC转换：23个单测；
+- 配置生成 + **真** `sing-box check`（7种变体 + 全字段规则 + HTTP出口 + 反向验证）：25个单测；
+- 能力矩阵与兼容性结论：13个单测；
+- 状态机、预检、启停回落、恢复、热切换（假探针 + 假进程）：24个单测；
+- core接线（迁移、校验、拒绝、状态、解释）：16个单测；
+- `smoke.py`：31项通过、0项失败（含TUN配置被sing-box校验通过）。
+
+**未验证（本机缺管理员令牌与wintun.dll）**：真机建网卡、路由覆盖与回落、进程匹配、
+clash_api热切换、引擎崩溃检测 —— 步骤与判定标准见第7节，请务必按节逐条跑过再算「已验证」。

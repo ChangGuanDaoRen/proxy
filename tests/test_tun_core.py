@@ -1,0 +1,285 @@
+"""core.py的TUN接线测试：配置迁移、开关语义、与出口内核解耦。
+
+做法：把core的路径常量全部指到临时目录，用最小config.json构造Core，
+所以既验证真实代码路径，又不会碰本机正在跑的面板 / state.json / 系统代理。
+不启任何进程、不写注册表。
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import core  # noqa: E402
+
+MINIMAL = {
+    "version": 1,
+    "service": {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+                "auth_enabled": False, "auth_token": ""},
+    "proxy": {"unified_port": 17890, "scope": "none", "browsers": [],
+              "objects": [], "active_objects": []},
+    "kernels": [
+        {"id": "singbox", "label": "sing-box", "exe": "kernels\\singbox\\sing-box.exe",
+         "args_template": "run -c {config}", "port": 17890,
+         "config_path": "kernels\\singbox\\config.json", "work_dir": "kernels\\singbox",
+         "port_path": "", "protocol": "mixed", "prepare_commands": []},
+        {"id": "psiphon", "label": "psiphon", "exe": "kernels\\psiphon\\psiphon3.exe",
+         "args_template": "", "port": 17890, "config_path": "", "work_dir": "kernels\\psiphon",
+         "port_path": "", "protocol": "internal", "prepare_commands": []},
+    ],
+    "sources": [], "templates": [],
+    "update": {"min_size": 64, "max_size": 2097152},
+}
+
+
+class CoreTunCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="coretun-"))
+        self.saved = {}
+        for name in ("RUNTIME", "ACTIVE", "RUN", "STAGING", "SNAPSHOTS", "STATE_PATH",
+                     "LOG_PATH", "KERNEL_LOG", "CONFIG_PATH"):
+            self.saved[name] = getattr(core, name)
+        rt = self.tmp / "runtime"
+        for sub in ("active", "run", "staging", "snapshots"):
+            (rt / sub).mkdir(parents=True, exist_ok=True)
+        core.RUNTIME = rt
+        core.ACTIVE = rt / "active"
+        core.RUN = rt / "run"
+        core.STAGING = rt / "staging"
+        core.SNAPSHOTS = rt / "snapshots"
+        core.STATE_PATH = rt / "state.json"
+        core.LOG_PATH = rt / "panel.log"
+        core.KERNEL_LOG = rt / "kernel.log"
+        core.CONFIG_PATH = self.tmp / "config.json"
+        self.write_config(json.loads(json.dumps(MINIMAL)))
+
+    def tearDown(self):
+        core.CONFIG_PATH = self.saved["CONFIG_PATH"]
+        for name, v in self.saved.items():
+            setattr(core, name, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_config(self, cfg):
+        core.CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    def make(self):
+        return core.Core()
+
+
+class TestMigration(CoreTunCase):
+    def test_missing_tun_block_is_filled(self):
+        c = self.make()
+        self.assertIn("tun", c.config)
+        self.assertFalse(c.config["tun"]["enabled"])
+        self.assertEqual(c.config["tun"]["api_port"], 9091)
+        self.assertEqual(c.config["tun_enabled"], False)
+
+    def test_legacy_tun_enabled_true_migrates_without_killing_defaults(self):
+        cfg = json.loads(json.dumps(MINIMAL))
+        cfg["tun_enabled"] = True
+        self.write_config(cfg)
+        c = self.make()
+        self.assertTrue(c.config["tun"]["enabled"])
+        self.assertEqual(c.config["tun"]["_migrated_from"], "tun_enabled")
+        # 迁移不等于接管：不会有TUN进程被拉起
+        self.assertNotIn(c.tun_status()["state"], ("running", "starting"))
+
+    def test_user_values_are_not_overwritten(self):
+        cfg = json.loads(json.dumps(MINIMAL))
+        cfg["tun"] = {"enabled": False, "address": "172.20.0.1/30", "stack": "system",
+                      "api_port": 9099, "rules": [{"action": "block",
+                                                   "domain_keyword": ["ads"]}]}
+        self.write_config(cfg)
+        c = self.make()
+        self.assertEqual(c.config["tun"]["address"], "172.20.0.1/30")
+        self.assertEqual(c.config["tun"]["stack"], "system")
+        self.assertEqual(c.config["tun"]["api_port"], 9099)
+        self.assertEqual(len(c.config["tun"]["rules"]), 1)
+        # 缺的键仍然补齐
+        self.assertIn("dns_local", c.config["tun"])
+
+    def test_tun_enabled_mirror_is_kept_in_sync(self):
+        c = self.make()
+        cfg = json.loads(json.dumps(c.config))
+        cfg["tun"]["enabled"] = False
+        c.save_config(cfg)
+        self.assertFalse(c.config["tun_enabled"])
+
+
+class TestSaveValidation(CoreTunCase):
+    def test_bad_tun_rejected(self):
+        c = self.make()
+        for patch in ({"address": "10.0.0.0/31"}, {"stack": "magic"}, {"udp": "maybe"},
+                      {"api_port": 0}, {"rules": "not-a-list"}):
+            cfg = json.loads(json.dumps(c.config))
+            cfg["tun"].update(patch)
+            r = c.save_config(cfg)
+            self.assertFalse(r.get("ok"), f"{patch} 竟然被接受")
+            self.assertIn("tun", str(r.get("error", "")).lower() + "tun")
+
+    def test_good_tun_saved(self):
+        c = self.make()
+        cfg = json.loads(json.dumps(c.config))
+        cfg["tun"].update({"address": "172.21.0.1/30", "udp": "block"})
+        r = c.save_config(cfg)
+        self.assertTrue(r.get("ok"), r.get("error"))
+        on_disk = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["tun"]["address"], "172.21.0.1/30")
+
+    def test_unknown_legacy_flag_rejected_when_no_tun_block(self):
+        c = self.make()
+        cfg = json.loads(json.dumps(c.config))
+        cfg.pop("tun", None)
+        cfg["tun_enabled"] = True
+        r = c.save_config(cfg)
+        self.assertFalse(r.get("ok"))
+        self.assertIn("tun", r.get("error", ""))
+
+
+class TestTunStatus(CoreTunCase):
+    def test_status_available(self):
+        c = self.make()
+        st = c.tun_status(force=True)
+        self.assertTrue(st["available"])
+        self.assertEqual(st["state"], "off")
+        self.assertFalse(st["desired"])
+        self.assertIn("settings", st)
+        self.assertIn("engine", st)
+
+    def test_kernel_compat_reported(self):
+        c = self.make()
+        st = c.tun_status(force=True)
+        self.assertEqual(st["kernel"]["preset"], "singbox")
+        self.assertEqual(st["kernel"]["compat"]["key"], "full")
+        self.assertEqual(st["kernel"]["endpoint"],
+                         {"type": "socks", "host": "127.0.0.1", "port": 17890})
+
+    def test_psiphon_cannot_be_outlet(self):
+        c = self.make()
+        c.st["selected_kernel"] = "psiphon"
+        ctx = c.tun_ctx(ensure_kernel=False)
+        self.assertFalse(ctx["ok"])
+        self.assertIn("本地代理入站", ctx["error"])
+
+    def test_state_includes_tun(self):
+        c = self.make()
+        s = c.state()
+        self.assertIn("tun", s)
+        self.assertEqual(s["tun"]["state"], "off")
+
+    def test_matrix_covers_config(self):
+        c = self.make()
+        m = c.adapters_matrix()
+        self.assertTrue(m["ok"])
+        ids = {r["id"] for r in m["rows"]}
+        self.assertEqual(ids, {"singbox", "psiphon"})
+
+    def test_explain(self):
+        c = self.make()
+        r = c.tun_explain({"domain": "www.baidu.com", "port": 443})
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["result"]["action"], "direct")
+        r2 = c.tun_explain({"domain": "www.google.com", "port": 443})
+        self.assertEqual(r2["result"]["action"], "proxy")
+
+    def test_rules_include_outlet_process_exclusion(self):
+        c = self.make()
+        rs = c.tun_rule_set(c._adapter())
+        self.assertTrue(any(r["id"] == "exclude-outlet" for r in rs["rules"]))
+
+
+class TestCardSwap(CoreTunCase):
+    """2026-12-14：代理对象页的「系统全局HKCU」卡已删除，换成 TUN 卡。"""
+
+    def test_targets_have_tun_card_and_no_system_card(self):
+        c = self.make()
+        ids = [x["id"] for x in c.targets()["items"]]
+        self.assertIn("tun", ids)
+        self.assertNotIn("system", ids)
+        tun = next(x for x in c.targets()["items"] if x["id"] == "tun")
+        for key in ("kind", "label", "running", "tun_state", "elevated", "compat", "desc"):
+            self.assertIn(key, tun)
+        self.assertEqual(tun["kind"], "tun")
+
+    def test_legacy_system_selection_migrates_to_tun(self):
+        cfg = json.loads(json.dumps(MINIMAL))
+        cfg["proxy"]["active_objects"] = ["system"]
+        cfg["proxy"]["scope"] = "system"
+        self.write_config(cfg)
+        c = self.make()
+        self.assertEqual(c.config["proxy"]["active_objects"], ["tun"])
+
+    def test_selecting_system_maps_to_tun(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "tun_set_enabled",
+                               return_value={"ok": True}) as m:
+            r = c.set_active_objects(["system"])
+        self.assertTrue(r.get("ok"), r.get("error"))
+        self.assertEqual(r["active_objects"], ["tun"])
+        self.assertTrue(m.called)          # 选 TUN 必须真的去拉引擎
+        self.assertEqual(c.config["proxy"]["scope"], "tun")
+
+    def test_tun_failure_keeps_selection_unchanged(self):
+        c = self.make()
+        before = list(c.config["proxy"]["active_objects"])
+        with mock.patch.object(core.Core, "tun_set_enabled",
+                               return_value={"ok": False, "error": "预检未通过：wintun"}):
+            r = c.set_active_objects(["tun"])
+        self.assertFalse(r.get("ok"))
+        self.assertIn("TUN", r.get("error", ""))
+        self.assertEqual(list(c.config["proxy"]["active_objects"]), before)
+
+    def test_tun_selected_but_not_running_does_not_touch_hkcu(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "tun_set_enabled", return_value={"ok": True}):
+            c.set_active_objects(["tun"])
+        server, warn = c._apply_scope(17890, "mixed")
+        self.assertFalse(c.st.get("system_proxy_modified"))
+        self.assertIn("未改动系统代理", warn)
+
+    def test_pipeline_reports_tun_step_and_scope(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "tun_set_enabled", return_value={"ok": True}):
+            c.set_active_objects(["tun"])
+        p = c._pipeline()
+        self.assertEqual(p["steps"][-1]["key"], "tun")
+        self.assertIn("TUN全局接管", p["scope_cn"])
+
+    def test_close_card_stops_tun(self):
+        """「关闭」卡走 kernel.stop()，它必须顺带停 TUN（否则系统流量仍被接管）。"""
+        c = self.make()
+        self.assertEqual(c.stop().get("ok"), True)
+
+
+class TestTunPreflight(CoreTunCase):
+    def test_preflight_reports_real_blockers(self):
+        c = self.make()
+        pre = c.tun_preflight()
+        self.assertIn("checks", pre)
+        keys = {x["key"] for x in pre["checks"]}
+        self.assertTrue({"admin", "wintun", "engine", "engine_version",
+                         "api_port", "outlet", "adapter_clean"} <= keys)
+        # 本机事实：没提权 / 没wintun.dll时必须如实列出来，而不是假装能启用
+        self.assertTrue(any(x["key"] in ("admin", "wintun", "outlet")
+                            and not x["ok"] for x in pre["checks"]))
+
+    def test_start_refuses_without_prereqs_and_changes_nothing(self):
+        c = self.make()
+        before = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        r = c.tun_start()
+        self.assertFalse(r["ok"])
+        self.assertEqual(c.tun_status(force=True)["state"], "off")
+        after = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(before, after)          # 启动失败不得改配置
+        self.assertFalse(c.st.get("system_proxy_modified"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -217,6 +217,11 @@ code { background: var(--panel3); color: var(--fg); padding: 1px 5px; border-rad
 .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 18px; margin-top: 10px; }
 .grid div, .grid3 label { min-width: 0; }
 #state > div { background: var(--panel2); border: 1px solid var(--line); border-radius: var(--radius-control); padding: 10px 12px; }
+/* TUN 状态块：与实时日志页的键值网格同一套视觉，但自己一套网格 */
+.tun-status { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 10px 0 4px; }
+.tun-status > div { background: var(--panel2); border: 1px solid var(--line); border-radius: var(--radius-control); padding: 10px 12px; }
+@media (max-width: 1180px) { .tun-status { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 960px) { .tun-status { grid-template-columns: 1fr; } }
 .k { color: var(--dim); font-size: 11px; }
 .v { font-size: 14px; font-weight: 600; word-break: break-all; color: var(--fg); margin-top: 3px; }
 .on { color: var(--accent2); }
@@ -526,3 +531,9 @@ html[data-theme="dark"] .pick-card.is-on .pick-state { color: #061a26; }
   .pick-grid { grid-template-columns: minmax(0, 1fr); }
   .nav-adv > summary { font-size: 12px; }
 }
+
+/* TUN 卡（替代原「系统全局HKCU」卡）：全局接管那一档，用强调色区分出「管全机」与「只管浏览器」 */
+.pick-card.obj-tun { border-color: var(--accent2); }
+.pick-card.obj-tun .pick-name { font-weight: 750; }
+.pick-card.obj-tun .pick-meta { color: var(--accent2); }
+.pick-card.obj-tun.is-on { border-color: var(--accent2); box-shadow: 0 0 0 2px var(--accent-soft) inset; }

@@ -1,0 +1,235 @@
+"""TUN配置生成与校验。
+
+两层测试：
+1. 纯结构断言（不依赖外界）；
+2. 用仓库里的sing-box二进制跑`check -c`（真正的官方校验器，离线无副作用）。
+   二进制不存在时跳过，不假装通过。
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import rules  # noqa: E402
+from tun import config_builder as cb  # noqa: E402
+
+SINGBOX = ROOT / "kernels" / "singbox" / "sing-box.exe"
+OUTLET = {"type": "socks", "host": "127.0.0.1", "port": 17890}
+
+
+def build(tun_cfg=None, outlet=None, rule_set=None):
+    rs = rule_set or rules.build_rule_set(
+        {"use_builtin_rules": True, "default_policy": "proxy",
+         "rules": [{"id": "u1", "action": "block", "domain_keyword": ["ads"]}]},
+        outlet_procs=["sing-box.exe"])
+    return cb.build(rs, tun_cfg or {}, outlet or OUTLET)
+
+
+class TestNormalize(unittest.TestCase):
+    def test_defaults(self):
+        tun = cb._tun_defaults({})
+        self.assertEqual(tun["address"], "172.19.0.1/30")
+        self.assertEqual(tun["stack"], "mixed")
+        self.assertTrue(tun["auto_route"])
+        self.assertFalse(tun["ipv6"])
+        self.assertEqual(tun["api_port"], 9091)
+
+    def test_bad_address(self):
+        for addr in ("10.0.0.0/31", "not-an-ip", "fd00::/64"):
+            with self.assertRaises(cb.ConfigError, msg=addr):
+                cb._tun_defaults({"address": addr})
+
+    def test_bad_stack_and_udp(self):
+        with self.assertRaises(cb.ConfigError):
+            cb._tun_defaults({"stack": "magic"})
+        with self.assertRaises(cb.ConfigError):
+            cb.validate({"udp": "maybe"})
+
+    def test_outlet_must_be_loopback(self):
+        with self.assertRaises(cb.ConfigError):
+            cb.normalize_outlet({"type": "socks", "host": "10.0.0.1", "port": 1})
+        with self.assertRaises(cb.ConfigError):
+            cb.normalize_outlet({"type": "quic", "host": "127.0.0.1", "port": 1})
+        with self.assertRaises(cb.ConfigError):
+            cb.normalize_outlet({"type": "socks", "host": "127.0.0.1", "port": 0})
+
+
+class TestStructure(unittest.TestCase):
+    def setUp(self):
+        self.cfg = build()
+
+    def test_tun_inbound(self):
+        ib = self.cfg["inbounds"][0]
+        self.assertEqual(ib["type"], "tun")
+        self.assertEqual(ib["address"], ["172.19.0.1/30"])
+        self.assertTrue(ib["auto_route"])
+        self.assertNotIn("sniff", ib)   # 1.11起legacy字段被移除，嗅探改走route action
+
+    def test_sniff_and_dns_hijack_first(self):
+        r = self.cfg["route"]["rules"]
+        self.assertEqual(r[0]["action"], "sniff")
+        self.assertEqual(r[1], {"protocol": "dns", "action": "hijack-dns"})
+
+    def test_outbounds_and_selector(self):
+        tags = [o["tag"] for o in self.cfg["outbounds"]]
+        for t in ("socks-out", "http-out", "direct", "block", "outlet"):
+            self.assertIn(t, tags)
+        sel = next(o for o in self.cfg["outbounds"] if o["tag"] == "outlet")
+        self.assertEqual(sel["type"], "selector")
+        self.assertEqual(sel["default"], "socks-out")
+
+    def test_proxy_outbound_points_to_unified_port(self):
+        socks = next(o for o in self.cfg["outbounds"] if o["tag"] == "socks-out")
+        self.assertEqual(socks["server"], "127.0.0.1")
+        self.assertEqual(socks["server_port"], 17890)
+        http = next(o for o in self.cfg["outbounds"] if o["tag"] == "http-out")
+        self.assertEqual(http["type"], "http")
+        self.assertEqual(http["server_port"], 17890)   # 同一端点，热切换只换selector
+
+    def test_http_outlet_selector_default(self):
+        cfg = build(outlet={"type": "http", "host": "127.0.0.1", "port": 17890})
+        sel = next(o for o in cfg["outbounds"] if o["tag"] == "outlet")
+        self.assertEqual(sel["default"], "http-out")
+
+    def test_actions_mapping(self):
+        acts = {}
+        for r in self.cfg["route"]["rules"]:
+            if "action" in r and r["action"] in ("reject", "route"):
+                acts.setdefault(r["action"], 0)
+                acts[r["action"]] += 1
+        self.assertGreaterEqual(acts["reject"], 1)   # 用户BLOCK规则 -> reject
+        self.assertGreaterEqual(acts["route"], 2)    # builtin direct + exclude
+
+    def test_final_policy(self):
+        self.assertEqual(self.cfg["route"]["final"], "outlet")
+        rs = rules.build_rule_set({"use_builtin_rules": False, "default_policy": "direct"})
+        cfg = cb.build(rs, {}, OUTLET)
+        self.assertEqual(cfg["route"]["final"], "direct")
+
+    def test_auto_detect_interface_on(self):
+        # 防路由循环的关键：sing-box自己的出站要绑物理网卡，而不是回进TUN
+        self.assertTrue(self.cfg["route"]["auto_detect_interface"])
+
+    def test_clash_api_controller(self):
+        self.assertEqual(self.cfg["experimental"]["clash_api"]["external_controller"],
+                         "127.0.0.1:9091")
+
+    def test_dns_remote_goes_through_outlet(self):
+        serves = {s["tag"]: s for s in self.cfg["dns"]["servers"]}
+        self.assertEqual(serves["remote-dns"].get("detour"), "outlet")
+        self.assertNotIn("detour", serves["local-dns"])
+
+    def test_dns_direct_domains_use_local(self):
+        r = self.cfg["dns"]["rules"][0]
+        self.assertEqual(r["server"], "local-dns")
+        self.assertTrue(any(".baidu.com" in s for s in r["domain_suffix"]))
+
+    def test_ipv6_opt_in(self):
+        self.assertEqual(len(build()["inbounds"][0]["address"]), 1)
+        cfg6 = build({"ipv6": True})
+        self.assertEqual(len(cfg6["inbounds"][0]["address"]), 2)
+        self.assertEqual(cfg6["dns"]["strategy"], "prefer_ipv4")
+
+    def test_udp_block_adds_reject(self):
+        cfg = build({"udp": "block"})
+        last = cfg["route"]["rules"][-1]
+        self.assertEqual(last, {"network": ["udp"], "action": "reject"})
+        self.assertNotIn({"network": ["udp"], "action": "reject"},
+                         build({"udp": "auto"})["route"]["rules"])
+
+    def test_dns_hijack_can_be_disabled(self):
+        r = build({"dns_hijack": False})["route"]["rules"]
+        self.assertNotIn({"action": "sniff"}, r)
+        self.assertNotIn({"protocol": "dns", "action": "hijack-dns"}, r)
+
+    def test_no_geo_rules(self):
+        """1.12起geoip/geosite已移除，配置里不能出现依赖geo库的规则。"""
+        text = json.dumps(self.cfg, ensure_ascii=False)
+        self.assertNotIn("geoip", text)
+        self.assertNotIn("geosite", text)
+        self.assertNotIn("rule_set", text)
+
+    def test_describe_mentions_udp_limits(self):
+        rs = rules.build_rule_set({"use_builtin_rules": False})
+        notes = cb.describe(rs, {}, OUTLET, udp_capable=None)
+        self.assertTrue(any("未验证" in n for n in notes))
+        notes_false = cb.describe(rs, {}, OUTLET, udp_capable=False)
+        self.assertTrue(any("不支持UDP" in n for n in notes_false))
+
+    def test_dumps_is_json_serializable(self):
+        json.loads(cb.dumps(self.cfg))
+
+
+@unittest.skipUnless(SINGBOX.is_file(), "仓库里没有sing-box二进制，跳过官方校验")
+class TestOfficialCheck(unittest.TestCase):
+    """用sing-box 1.13自带check逐份校验（离线、无副作用）。"""
+
+    def _check(self, cfg):
+        tmp = Path(tempfile.mkdtemp(prefix="tuncheck-"))
+        p = tmp / "c.json"
+        p.write_text(cb.dumps(cfg), encoding="utf-8")
+        try:
+            r = subprocess.run([str(SINGBOX), "check", "-c", str(p)],
+                               capture_output=True, text=True, timeout=60)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+    def test_variants_pass(self):
+        cases = [
+            {},
+            {"ipv6": True},
+            {"udp": "block"},
+            {"stack": "system"},
+            {"stack": "gvisor"},
+            {"dns_hijack": False},
+            {"auto_route": False, "strict_route": True},
+        ]
+        for tun_cfg in cases:
+            rc, out = self._check(build(tun_cfg))
+            self.assertEqual(rc, 0, f"{tun_cfg} 被官方校验器拒绝：{out}")
+
+    def test_http_outlet_passes(self):
+        rc, out = self._check(build(outlet={"type": "http", "host": "127.0.0.1",
+                                            "port": 17890}))
+        self.assertEqual(rc, 0, out)
+
+    def test_all_kernel_rules_pass(self):
+        """把每种规则字段都塞进去，校验没写错的字段名。"""
+        rs = rules.build_rule_set({
+            "use_builtin_rules": True, "default_policy": "proxy",
+            "rules": [
+                {"action": "block", "domain": ["x.example.com"]},
+                {"action": "direct", "domain_keyword": ["ads"]},
+                {"action": "direct", "ip_cidr": ["1.2.3.0/24"], "port": [8080]},
+                {"action": "proxy", "port_range": ["1000:2000"], "network": ["udp"]},
+                {"action": "direct", "process_name": ["steam.exe"]},
+                {"action": "direct", "process_path": ["C:\\a\\b.exe"]},
+            ]}, outlet_procs=["sing-box.exe"])
+        rc, out = self._check(cb.build(rs, {}, OUTLET))
+        self.assertEqual(rc, 0, out)
+
+    def test_broken_config_is_rejected(self):
+        """反向验证：校验器确实在工作（不是永远返回0）。
+
+        另有一条实测结论写在这里：sing-box check **不校验** tun.stack这类枚举值
+        （拿 "nonsense" 实测仍是exit=0），所以stack由本项目validate() 把关。
+        这里用「未知入站类型」这种必然被拒的样本做反向验证。
+        """
+        cfg = build()
+        cfg["inbounds"][0]["type"] = "tun2"
+        rc, out = self._check(cfg)
+        self.assertNotEqual(rc, 0, "官方校验器竟然接受了非法入站类型，说明这层测试没起作用")
+        self.assertIn("unknown inbound type", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

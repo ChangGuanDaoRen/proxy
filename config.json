@@ -535,5 +535,28 @@
     "dir": "runtime",
     "port_only_copy": true
   },
+  "tun": {
+    "enabled": false,
+    "engine": "sing-box",
+    "exe": "kernels\\singbox\\sing-box.exe",
+    "work_dir": "kernels\\singbox",
+    "address": "172.19.0.1/30",
+    "interface_name": "proxy-tun",
+    "mtu": 1500,
+    "stack": "mixed",
+    "auto_route": true,
+    "strict_route": false,
+    "dns_hijack": true,
+    "ipv6": false,
+    "exclude_private_networks": true,
+    "udp": "auto",
+    "dns_local": "223.5.5.5",
+    "dns_remote": "8.8.8.8",
+    "api_port": 9091,
+    "default_policy": "proxy",
+    "use_builtin_rules": true,
+    "recover_on_start": true,
+    "rules": []
+  },
   "tun_enabled": false
 }

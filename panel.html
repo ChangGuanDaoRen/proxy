@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>browser-go 控制台</title>
+<title>proxy控制台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23005b94'/%3E%3Ctext x='32' y='43' font-size='32' font-family='Arial' font-weight='bold' fill='white' text-anchor='middle'%3Ego%3C/text%3E%3C/svg%3E">
 <script>try{var q=new URLSearchParams(location.search),u=q.get("ui")||localStorage.getItem("go-panel-ui"),t=q.get("theme")||localStorage.getItem("go-panel-theme");if(u)document.documentElement.setAttribute("data-ui",u);if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
 <link rel="stylesheet" href="/static/style.css">
@@ -36,7 +36,7 @@
     <div class="brand">
       <div class="brand-mark">bg</div>
       <div class="brand-text">
-        <div class="brand-name">browser-go</div>
+        <div class="brand-name">proxy</div>
         <div class="brand-sub">本地代理内核管理</div>
       </div>
     </div>
@@ -51,7 +51,7 @@
 
     <div class="side-foot">
       <div class="side-status"><span class="status-dot" id="side-dot"></span><span id="side-status-text">正在连接服务</span></div>
-      <div class="side-meta">仅监听 127.0.0.1 · 零第三方依赖</div>
+      <div class="side-meta">仅监听127.0.0.1 · 零第三方依赖</div>
     </div>
   </aside>
 
@@ -73,7 +73,7 @@
       <!-- ============ 内核 ============ -->
       <section class="view" id="sec-kernels">
         <div class="page-head">
-          <div><h1 class="page-title">原有内核</h1><p class="page-desc">选哪个内核 + 这个内核的更新。点卡片即切换：停掉另一条线的内核后启动这一条（两条线共用统一端口 17890，不能同时运行）；启停也由「代理对象」页负责。</p></div>
+          <div><h1 class="page-title">原有内核</h1><p class="page-desc">选哪个内核 + 这个内核的更新。点卡片即切换：停掉另一条线的内核后启动这一条（两条线共用统一端口17890，不能同时运行）；启停也由「代理对象」页负责。</p></div>
         </div>
 
         <div class="card pick-box">
@@ -86,7 +86,7 @@
           <h2>当前内核的更新方式</h2>
           <div class="btns"><button onclick="loadMatrix()"><svg class="ico"><use href="#i-refresh"/></svg>刷新矩阵</button></div>
           <div class="table-wrap"><table id="kernel-update-matrix" class="matrix-table"></table></div>
-          <p class="hint">只显示当前内核可用的更新方式；切换内核即看对应的方式。点「测试」只联网校验，点「拉取」下载到暂存并在下方确认框显示新旧 diff，必须点「确认落盘」才写入 runtime\active\。</p>
+          <p class="hint">只显示当前内核可用的更新方式；切换内核即看对应的方式。点「测试」只联网校验，点「拉取」下载到暂存并在下方确认框显示新旧diff，必须点「确认落盘」才写入runtime\active\。</p>
         </div>
 
         <div class="card" id="upd-diff-box" style="display:none">
@@ -100,7 +100,7 @@
 
         <div class="card card-tip">
           <h2>路径与配置不用你填</h2>
-          <p class="hint">每个内核的 exe、参数、生效配置都取 go 自己的 <code>kernels\&lt;内核&gt;\</code> 与 <code>runtime\active\&lt;内核&gt;.*</code>；缺的生效副本面板启动时自动补齐。下面的路径模板表只是内部排错用，默认收起。</p>
+          <p class="hint">每个内核的exe、参数、生效配置都取go自己的 <code>kernels\&lt;内核&gt;\</code> 与 <code>runtime\active\&lt;内核&gt;.*</code>；缺的生效副本面板启动时自动补齐。下面的路径模板表只是内部排错用，默认收起。</p>
         </div>
 
         <details class="raw-fold fold-card">
@@ -122,11 +122,11 @@
       <!-- ============ 节点管理 ============ -->
       <section class="view" id="sec-nodes">
         <div class="page-head">
-          <div><h1 class="page-title">节点管理</h1><p class="page-desc">本地节点池：文件 <code>runtime\pools\nodes.json</code> + <code>pool.json</code>，由 nodes.py 生成。它与「原有内核」互斥，同一时间只运行一个（两者共用统一端口 127.0.0.1:17890）。</p></div>
+          <div><h1 class="page-title">节点管理</h1><p class="page-desc">本地节点池：文件 <code>runtime\pools\nodes.json</code> + <code>pool.json</code>，由nodes.py生成。它与「原有内核」互斥，同一时间只运行一个（两者共用统一端口127.0.0.1:17890）。</p></div>
         </div>
 
         <div class="card">
-          <h2>节点池 <span class="pick-hint">延迟取最近一次 clash_api 实测，毫秒</span></h2>
+          <h2>节点池 <span class="pick-hint">延迟取最近一次clash_api实测，毫秒</span></h2>
           <div class="btns">
             <button id="node-power" onclick="togglePool()">启动节点池</button>
             <button onclick="updateSubs()"><svg class="ico"><use href="#i-refresh"/></svg>更新订阅</button>
@@ -138,19 +138,19 @@
           </div>
           <p class="hint" id="nodes-meta">读取中…</p>
           <div class="table-wrap"><table id="tbl-nodes"></table></div>
-          <p class="hint">「启动节点池 / 停止节点池」只启停内核、不重建配置（秒起）；「一键生成并应用」会先重建 pool.json 再停掉在跑的内核、起节点池（断网十几秒）；「仅生成配置」只重建 pool.json，不启停。</p>
+          <p class="hint">「启动节点池 / 停止节点池」只启停内核、不重建配置（秒起）；「一键生成并应用」会先重建pool.json再停掉在跑的内核、起节点池（断网十几秒）；「仅生成配置」只重建pool.json，不启停。</p>
         </div>
 
         <div class="card card-tip">
           <h2>池与内核的关系</h2>
-          <p class="hint">节点池把 nodes.json 里启用的节点编译成一份 sing-box 配置：每个节点 1 条 outbound，外加 selector <code>proxy</code>、urltest <code>auto</code>（5 分钟一轮）、<code>direct</code>、<code>block</code>，<code>route.final=proxy</code>。它在「原有内核」页表现为 <code>pool</code> 预设，因此与原有的远端模板内核不能同时运行。</p>
+          <p class="hint">节点池把nodes.json里启用的节点编译成一份sing-box配置：每个节点1条outbound，外加selector <code>proxy</code>、urltest <code>auto</code>（5分钟一轮）、<code>direct</code>、<code>block</code>，<code>route.final=proxy</code>。它在「原有内核」页表现为 <code>pool</code> 预设，因此与原有的远端模板内核不能同时运行。</p>
         </div>
 
         <details class="raw-fold fold-card">
-          <summary>内部：pool.json 路径 / 上次生成时间 / clash_api</summary>
+          <summary>内部：pool.json路径 / 上次生成时间 / clash_api</summary>
           <div class="card">
             <div class="status-grid" id="nodes-raw"></div>
-            <p class="hint">测速与自动选择依赖内核自带的 clash_api；内核没跑时测速会直接报错，属正常。</p>
+            <p class="hint">测速与自动选择依赖内核自带的clash_api；内核没跑时测速会直接报错，属正常。</p>
           </div>
         </details>
       </section>
@@ -158,20 +158,42 @@
       <!-- ============ 代理对象 ============ -->
       <section class="view active" id="sec-objects">
         <div class="page-head">
-          <div><h1 class="page-title">代理对象</h1><p class="page-desc">点「关闭」关掉代理（停内核并还原系统代理）；点任意被代理对象（可多选）即启动当前内核并代理它。</p></div>
+          <div><h1 class="page-title">代理对象</h1><p class="page-desc">点「关闭」关掉代理（停内核与TUN、还原系统代理）；点「TUN全局接管」把整个系统的流量交给TUN分流；点浏览器对象（可多选）则只代理那几个浏览器。</p></div>
           <div class="page-actions"><button onclick="scanBrowsers()"><svg class="ico"><use href="#i-refresh"/></svg>扫描浏览器</button></div>
         </div>
 
         <div class="card">
-          <h2>代理对象 <span class="pick-hint">点方块即生效，可多选；每块可编辑 / 删除</span></h2>
+          <h2>代理对象 <span class="pick-hint">点方块即生效，可多选；浏览器方块可编辑 / 删除</span></h2>
           <div class="btns">
             <span class="hint" id="objects-note">读取中…</span>
           </div>
           <div class="pick-grid" id="objects-grid"></div>
         </div>
 
+        <div class="card" id="tun-card">
+          <div class="pick-head">
+            <div>
+              <h2>TUN全局接管 <span class="pick-hint">独立引擎 · 与出口内核解耦</span></h2>
+              <p class="hint">把系统全部流量抓进虚拟网卡，按统一规则分流：DIRECT直连 / PROXY交给当前出口内核 / BLOCK丢弃。
+                需要管理员权限与wintun.dll；未启用时原有PAC与系统代理模式完全不受影响。
+                换出口内核时端点（127.0.0.1:17890）不变，TUN网卡不重建。</p>
+            </div>
+            <div id="tun-badge"></div>
+          </div>
+          <div id="tun-status" class="tun-status"></div>
+          <div class="btns">
+            <button onclick="tunPreflight()">预检</button>
+            <button class="btn-primary" onclick="tunEnable(true)">启用TUN</button>
+            <button onclick="tunEnable(false)">关闭TUN</button>
+            <button onclick="tunAdapters()">适配器矩阵</button>
+          </div>
+          <p class="hint" id="tun-note"></p>
+          <pre id="tun-out" class="raw" style="display:none"></pre>
+          <div class="table-wrap"><table id="tun-matrix" class="matrix-table"></table></div>
+        </div>
+
         <div class="card" id="pipeline-card">
-          <h2>当前运行链路 <span class="chain-live">每 3 秒刷新</span></h2>
+          <h2>当前运行链路 <span class="chain-live">每3秒刷新</span></h2>
           <div id="pipeline-chain" class="chain-text">读取中…</div>
           <div id="pipeline-steps" class="chain-steps"></div>
           <div id="pipeline-detail" class="chain-detail"></div>
@@ -183,15 +205,15 @@
           <div class="status-grid" id="status-extra"></div>
           <div class="btns">
             <button class="btn-primary" onclick="probeOutlet()"><svg class="ico"><use href="#i-globe"/></svg>测出口（会联网）</button>
-            <label>探测地址 <input id="probe-url" size="42" placeholder="留空=gstatic 204；填 https://api.ipify.org?format=json 看出口 IP"></label>
+            <label>探测地址 <input id="probe-url" size="42" placeholder="留空=gstatic 204；填https://api.ipify.org?format=json看出口IP"></label>
             <span class="probe-note" id="outlet-result">尚未探测</span>
           </div>
-          <p class="hint">出口探测只在点击时联网一次；用 Python TLS 栈判定（curl 在此链路会假阴性）。系统代理当前值直接读 HKCU 注册表。</p>
+          <p class="hint">出口探测只在点击时联网一次；用Python TLS栈判定（curl在此链路会假阴性）。系统代理当前值直接读HKCU注册表。</p>
         </div>
 
         <div class="card card-tip">
-          <h2>同时代理多个对象</h2>
-          <p class="hint">点选多个浏览器对象，它们会各自以独立进程 + 独立 profile 同时走 <code>127.0.0.1:17890</code>；「系统全局 HKCU」也可作为其中一个开关叠加（会让本机所有读系统代理的程序都走代理，覆盖更广）。切换对象时未变化的浏览器不会重启，只有新增 / 移除的才动。</p>
+          <h2>三种接管方式怎么选</h2>
+          <p class="hint"><b>TUN全局接管</b>：系统全部流量进虚拟网卡，按统一规则分DIRECT / PROXY / BLOCK，能覆盖不读系统代理的程序（游戏、命令行、WSL）；需要管理员权限与<code>wintun.dll</code>，出口仍是当前内核，换内核不重建网卡。<b>浏览器对象</b>：只代理点中的那几个浏览器，各自独立profile，走<code>127.0.0.1:17890</code>或PAC；改动最小。<b>关闭</b>：停内核与TUN，系统代理还原成你原本的设置。切换对象时未变化的浏览器不会重启，只有新增 / 移除的才动。</p>
         </div>
       </section>
 
@@ -203,19 +225,19 @@
             <button class="modal-x" onclick="closeObjModal()" aria-label="关闭">×</button>
           </div>
           <div class="grid3">
-            <label>名称（自定义命名）<input id="obj-name" placeholder="例如：调试 Edge"></label>
-            <label>exe 路径
+            <label>名称（自定义命名）<input id="obj-name" placeholder="例如：调试Edge"></label>
+            <label>exe路径
               <select id="obj-select" onchange="onObjSelect()">
                 <option value="">— 手动填写或扫描后选择 —</option>
               </select>
             </label>
             <label>手动填路径 <input id="obj-path" placeholder="C:\...\msedge.exe"></label>
-            <label>独立 profile <input id="obj-profile" placeholder="留空自动在 runtime\browser-profiles\ 生成"></label>
+            <label>独立profile <input id="obj-profile" placeholder="留空自动在runtime\browser-profiles\ 生成"></label>
             <label>--proxy-server <input id="obj-proxy" placeholder="留空按入站协议自动生成"></label>
             <label>起始页 <input id="obj-home" value="about:blank"></label>
             <label class="full">附加参数 <input id="obj-extra" placeholder="可选"></label>
           </div>
-          <p class="hint">每个对象有自己固定的 profile 目录，启动即带 <code>--user-data-dir</code> + <code>--proxy-server</code>，互不干扰；这正是「先建这个 profile、再配置该 profile 的代理」。</p>
+          <p class="hint">每个对象有自己固定的profile目录，启动即带 <code>--user-data-dir</code> + <code>--proxy-server</code>，互不干扰；这正是「先建这个profile、再配置该profile的代理」。</p>
           <div class="btns">
             <input type="hidden" id="obj-id">
             <button class="btn-primary" onclick="saveObject()">保存对象</button>
@@ -242,7 +264,7 @@
             <label>快照保留份数 <input data-single="snapshots.keep" type="number"></label>
           </div>
           <div class="btns"><button class="btn-primary" onclick="saveCfg()">保存配置</button></div>
-          <p class="hint">面板默认只绑 127.0.0.1。改端口后需重启面板服务才生效。</p>
+          <p class="hint">面板默认只绑127.0.0.1。改端口后需重启面板服务才生效。</p>
         </div>
       </section>
 

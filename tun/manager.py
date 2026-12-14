@@ -1,0 +1,528 @@
+"""TUN接管层管理器：独立跑sing-box当分流引擎，管它的配置、进程、状态与回落。
+
+与core.py的分工：
+- core负责「出口内核」（谁去连远端节点）与系统代理 / PAC；
+- 本文件负责「接管层」（谁把系统流量抓进TUN、按规则分流到127.0.0.1:PORT）；
+两者只通过一个出口端点（默认127.0.0.1:17890）+ 一份规则集对接。
+所以换出口内核时，只要端点不变，TUN进程与网卡都不用动。
+
+状态机（写进runtime/tun/state.json，可跨会话恢复判断）：
+    off -> starting -> running -> stopping -> off
+    starting/running失败 -> error（启动失败，已回滚）
+    running -> degraded（引擎异常退出 / 网卡残留 / 路由不符）
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from . import config_builder as cb
+from . import windows
+
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
+
+MIN_VERSION = (1, 12, 0)      # action=sniff与default_domain_resolver在1.12才稳定
+STATES = ("off", "starting", "running", "stopping", "degraded", "error")
+
+DEFAULT_STATE = {
+    "state": "off", "pid": None, "started_at": "", "ended_at": "",
+    "interface": "", "address": "", "engine_exe": "", "engine_version": "",
+    "config": "", "config_sha256": "", "api": "",
+    "outlet": {}, "outlet_preset": "", "outlet_label": "",
+    "routes_before": [], "routes_after": [], "dns_before": [], "active_adapter": "",
+    "steps": [], "warnings": [], "last_error": "", "clean_exit": True,
+    "switches": 0, "history": [],
+}
+
+
+def _now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _json_atomic(path, obj):
+    path = Path(path)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _proc_alive(pid):
+    if not pid:
+        return False
+    try:
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
+                           capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        return False
+    return str(int(pid)) in r.stdout.decode("gbk", errors="replace")
+
+
+def engine_version(exe):
+    """读引擎版本：返回 (字符串, 三元组)。读不到返回 ("", ())。"""
+    try:
+        r = subprocess.run([str(exe), "version"], capture_output=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        return "", ()
+    out = (r.stdout or b"").decode("utf-8", errors="replace")
+    m = re.search(r"version\s+(\d+)\.(\d+)\.(\d+)", out)
+    if not m:
+        return "", ()
+    return m.group(0).replace("version ", "").strip(), tuple(int(x) for x in m.groups())
+
+
+class TunManager:
+    def __init__(self, runtime_dir, log=None, probe=windows, spawn=None):
+        self.runtime = Path(runtime_dir)
+        self.dir = self.runtime / "tun"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.conf_path = self.dir / "engine.json"
+        self.engine_log = self.dir / "engine.log"
+        self.manager_log = self.dir / "manager.log"
+        self.state_path = self.dir / "state.json"
+        self.probe = probe
+        self.spawn = spawn or self._spawn_default
+        self.external_log = log      # core的日志回调（可选）
+        self._proc = None
+        self.st = self._load()
+
+    # ---------------------------------------------------------------- 状态文件
+
+    def _load(self):
+        st = json.loads(json.dumps(DEFAULT_STATE))
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                st.update(raw)
+        except Exception:
+            pass
+        if st.get("state") not in STATES:
+            st["state"] = "off"
+        return st
+
+    def _save(self):
+        try:
+            _json_atomic(self.state_path, self.st)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"写tun状态失败：{e}")
+
+    def log(self, msg):
+        line = f"{_now()} | {msg}"
+        try:
+            if self.manager_log.stat().st_size > 2 * 1024 * 1024:
+                self.manager_log.replace(self.dir / "manager.log.1")
+        except OSError:
+            pass
+        try:
+            with open(self.manager_log, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+        if self.external_log:
+            try:
+                self.external_log("TUN: " + msg)
+            except Exception:
+                pass
+
+    def _step(self, key, ok, detail=""):
+        self.st.setdefault("steps", []).append(
+            {"key": key, "ok": bool(ok), "detail": str(detail), "at": _now()})
+
+    def tail_engine_log(self, n=40):
+        try:
+            lines = self.engine_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            return []
+        return lines[-int(n):]
+
+    # ---------------------------------------------------------------- 预检
+
+    def preflight(self, ctx):
+        """启动前逐项检查：权限、驱动、引擎、端口、出口。全部只读。"""
+        tun = (ctx.get("tun") or {})
+        engine = ctx.get("engine") or {}
+        exe = str(engine.get("exe") or "")
+        work_dir = str(engine.get("work_dir") or "")
+        api_port = int(tun.get("api_port") or 9091)
+        iface = str(tun.get("interface_name") or cb.DEFAULT_IFACE)
+        addr = str(tun.get("address") or cb.DEFAULT_ADDRESS)
+        outlet = ctx.get("outlet") or {}
+        checks = []
+
+        def add(key, ok, detail, required=True):
+            checks.append({"key": key, "ok": ok, "detail": detail, "required": required})
+
+        admin = self.probe.is_admin()
+        add("admin", admin, "已提权" if admin else
+            "当前进程未提权：创建TUN网卡必须管理员身份，请在「以管理员身份运行」的终端里启动面板")
+        dll = self.probe.wintun_dll(work_dir, str(Path(exe).parent) if exe else "")
+        add("wintun", bool(dll), dll or
+            "缺少wintun.dll：Windows上建TUN网卡必须有它（放在引擎exe同目录），"
+            "从wintun.net取对应架构的dll放到kernels\\singbox\\ 下")
+        add("engine", bool(exe) and Path(exe).is_file(), exe or "未配置引擎exe")
+        ver, tuple_ver = engine_version(exe) if exe and Path(exe).is_file() else ("", ())
+        ok_ver = bool(tuple_ver) and tuple_ver >= MIN_VERSION
+        add("engine_version", ok_ver,
+            f"{ver or '读不到版本'}（需要 ≥ {'.'.join(map(str, MIN_VERSION))}）")
+        port_busy = self.probe.port_listening(api_port)
+        add("api_port", not port_busy,
+            f"{api_port} 可用" if not port_busy else f"{api_port} 已被占用（可能是另一个TUN实例或面板）")
+        outlet_ok = bool(outlet.get("port")) and self.probe.port_listening(int(outlet["port"]))
+        add("outlet", outlet_ok,
+            f"出口127.0.0.1:{outlet.get('port', '?')} 在听" if outlet_ok
+            else f"出口127.0.0.1:{outlet.get('port', '?')} 没有监听：先启动一个出口内核")
+        left = self.probe.adapter_exists(iface)
+        add("adapter_clean", not left,
+            "无残留网卡" if not left else f"网卡 {iface} 已存在：可能是上次异常退出残留，先停一次再启用")
+        add("address", bool(addr), addr)
+        failed = [c for c in checks if c["required"] and not c["ok"]]
+        return {"ok": not failed, "checks": checks,
+                "failed": [c["key"] for c in failed]}
+
+    def check_config(self, path, exe):
+        """用引擎自带的check子命令离线校验配置（无副作用）。"""
+        try:
+            r = subprocess.run([str(exe), "check", "-c", str(path)],
+                               capture_output=True, timeout=30, cwd=str(Path(exe).parent),
+                               creationflags=CREATE_NO_WINDOW)
+        except Exception as e:  # noqa: BLE001
+            return False, f"{type(e).__name__}: {e}"
+        out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", errors="replace").strip()
+        return r.returncode == 0, out
+
+    # ---------------------------------------------------------------- 启停
+
+    def _spawn_default(self, cmd, cwd):
+        log_fp = open(self.engine_log, "ab")
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=log_fp, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL,
+                                creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        proc._log_fp = log_fp  # 关进程时一起关，避免句柄泄漏
+        return proc
+
+    def start(self, ctx):
+        """启动TUN接管引擎。失败时保证把半成品清干净（进程杀掉、状态写error）。"""
+        if self.st.get("state") in ("starting", "running") and _proc_alive(self.st.get("pid")):
+            return {"ok": False, "error": "TUN已在运行；请先停止再启动", "state": self.st}
+        tun = ctx.get("tun") or {}
+        engine = ctx.get("engine") or {}
+        exe = str(engine.get("exe") or "")
+        work_dir = str(engine.get("work_dir") or str(Path(exe).parent))
+
+        pre = self.preflight(ctx)
+        if not pre["ok"]:
+            self.log(f"预检未通过：{','.join(pre['failed'])}")
+            self.st.update({"state": "off", "last_error": "预检未通过：" + "、".join(pre["failed"]),
+                            "steps": pre["checks"], "warnings": []})
+            self._save()
+            return {"ok": False, "error": self.st["last_error"], "preflight": pre}
+
+        try:
+            cfg = cb.build(ctx["rule_set"], tun, ctx["outlet"],
+                           log_path=str(self.engine_log),
+                           udp_capable=ctx.get("udp_capable"))
+        except cb.ConfigError as e:
+            self.st.update({"state": "off", "last_error": f"配置生成失败：{e}"})
+            self._save()
+            self.log(f"配置生成失败：{e}")
+            return {"ok": False, "error": self.st["last_error"]}
+
+        self.st.update({"state": "starting", "steps": list(pre["checks"]),
+                        "warnings": list(ctx.get("warnings") or []),
+                        "last_error": ""})
+        self._save()
+        text = cb.dumps(cfg)
+        self.conf_path.write_text(text, encoding="utf-8")
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        ok, msg = self.check_config(self.conf_path, exe)
+        self._step("config_check", ok, msg or "sing-box check通过")
+        if not ok:
+            self.st.update({"state": "error", "clean_exit": True,
+                            "last_error": "引擎拒绝该配置：" + (msg or "未知")})
+            self._save()
+            self.log(f"引擎校验脚本失败：{msg}")
+            return {"ok": False, "error": self.st["last_error"], "steps": self.st["steps"]}
+
+        # 记下「有没有动过系统网络」的证据：路由、DNS、活动网卡（只读快照）
+        routes_before = self.probe.default_v4_routes()
+        ad = self.probe.active_adapter()
+        dns_before = self.probe.dns_servers(ad) if ad else []
+        iface = str(tun.get("interface_name") or cb.DEFAULT_IFACE)
+        addr = str(cfg["inbounds"][0]["address"][0])
+        api = str(cfg["experimental"]["clash_api"]["external_controller"])
+
+        # 引擎日志只在一次启用内截断，避免跨启用日志混在一起
+        try:
+            self.engine_log.write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            proc = self.spawn([exe, "run", "-c", str(self.conf_path)], work_dir)
+        except Exception as e:  # noqa: BLE001
+            self.st.update({"state": "error", "clean_exit": True,
+                            "last_error": f"拉起引擎失败：{e}"})
+            self._save()
+            self.log(f"拉起引擎失败：{e}")
+            return {"ok": False, "error": self.st["last_error"]}
+
+        self._proc = proc
+        self.st.update({
+            "pid": proc.pid, "started_at": _now(), "ended_at": "",
+            "interface": iface, "address": addr, "api": api,
+            "engine_exe": exe, "engine_version": (engine_version(exe)[0]),
+            "config": str(self.conf_path), "config_sha256": sha,
+            "outlet": dict(ctx["outlet"]), "outlet_preset": ctx.get("outlet_preset", ""),
+            "outlet_label": ctx.get("outlet_label", ""),
+            "routes_before": routes_before, "dns_before": dns_before,
+            "active_adapter": ad, "clean_exit": False,
+        })
+        self._save()
+
+        ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=12)
+        self._step("adapter", ok, f"{secs}s status={last or '无'}")
+        pid_gone = not _proc_alive(proc.pid)
+        if pid_gone:
+            self._step("engine_alive", False, "引擎进程已退出")
+        if not ok or pid_gone:
+            tail = "\n".join(self.tail_engine_log(15))
+            self._stop_proc(proc)
+            self.probe.wait_adapter(iface, False, timeout=8)
+            self.st.update({"state": "error", "clean_exit": True, "pid": None,
+                            "last_error": ("引擎启动后没建出网卡（或立刻退出）：" + (tail[-600:] or "无日志"))})
+            self._save()
+            self.log(f"TUN启动失败：{self.st['last_error'][:200]}")
+            return {"ok": False, "error": self.st["last_error"],
+                    "steps": self.st["steps"], "engine_log": self.tail_engine_log(20)}
+
+        # 默认路由必须仍然存在（auto_route不该把默认路由删掉，而是加更细的 /1路由）
+        routes_after = self.probe.default_v4_routes()
+        self.st["routes_after"] = routes_after
+        if not routes_after:
+            self.st["warnings"].append("启动后读不到IPv4默认路由，请立刻检查网络")
+        self.st.update({"state": "running", "clean_exit": False})
+        self._save()
+        self._remember("start")
+        self.log(f"TUN已接管：pid={proc.pid} 网卡={iface} {addr} 出口={ctx['outlet'].get('type')}"
+                 f"·127.0.0.1:{ctx['outlet'].get('port')} 出口内核={ctx.get('outlet_label') or '—'}")
+        return {"ok": True, "pid": proc.pid, "state": "running",
+                "interface": iface, "address": addr, "api": api,
+                "config_sha256": sha, "steps": self.st["steps"],
+                "warnings": self.st["warnings"],
+                "routes_before": routes_before, "routes_after": routes_after}
+
+    def _stop_proc(self, proc=None):
+        proc = proc or self._proc
+        pid = None
+        if proc is not None:
+            pid = proc.pid
+        elif self.st.get("pid"):
+            pid = self.st["pid"]
+        if not pid:
+            return {"ok": True, "killed": False}
+        if not _proc_alive(pid):
+            return {"ok": True, "killed": False}
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+        for _ in range(20):
+            if not _proc_alive(pid):
+                break
+            time.sleep(0.25)
+        try:
+            fp = getattr(proc, "_log_fp", None)
+            if fp:
+                fp.close()
+        except Exception:
+            pass
+        self._proc = None
+        return {"ok": not _proc_alive(pid), "killed": True, "pid": pid}
+
+    def stop(self, reason="用户关闭"):
+        """停引擎 + 校验网卡/路由回收。回收不完整就如实报degraded，不宣称「已关闭」。"""
+        if self.st.get("state") == "off" and not _proc_alive(self.st.get("pid")):
+            return {"ok": True, "state": "off", "already": True}
+        iface = self.st.get("interface") or cb.DEFAULT_IFACE
+        self.st["state"] = "stopping"
+        self._save()
+        self.log(f"停止TUN（{reason}）pid={self.st.get('pid')}")
+        killed = self._stop_proc()
+        self._step("kill_engine", killed.get("ok", False), json.dumps(killed, ensure_ascii=False))
+        gone, secs, last = self.probe.wait_adapter(iface, False, timeout=12)
+        self._step("adapter_gone", gone, f"{secs}s status={last or '无'}")
+        routes_now = self.probe.default_v4_routes()
+        before = self.st.get("routes_before") or []
+        problems = []
+        if not gone:
+            problems.append(f"网卡 {iface} 仍在：引擎异常退出后驱动可能未卸载，"
+                            f"请手动执行`netsh interface show interface name={iface}`查看，"
+                            f"必要时重启一次系统；在此之前不要假定流量已恢复直连")
+        if not routes_now:
+            problems.append("当前读不到IPv4默认路由，网络可能仍处于接管状态")
+        elif before and sorted(r["interface"] for r in before) != sorted(r["interface"] for r in routes_now):
+            problems.append("默认路由的接口与启用前不一致（启用前 "
+                            f"{[r['interface'] for r in before]}，现在 {[r['interface'] for r in routes_now]}）")
+        ok = not problems
+        self.st.update({
+            "state": "off" if ok else "degraded", "pid": None, "ended_at": _now(),
+            "clean_exit": bool(ok), "last_error": "；".join(problems),
+            "routes_after": routes_now,
+        })
+        self._save()
+        if ok:
+            self.log(f"TUN已关闭：网卡回收 {secs}s，默认路由与启用前一致")
+        else:
+            self.log("TUN关闭不完整：" + "；".join(problems))
+        return {"ok": ok, "state": self.st["state"], "problems": problems,
+                "routes_before": before, "routes_now": routes_now,
+                "adapter_gone_secs": secs}
+
+    # ---------------------------------------------------------------- 出口热切换
+
+    def _api(self, method, path, body=None, timeout=4.0):
+        """打引擎的clash_api（回环）。显式不挂代理，避免被系统代理再绕一圈。"""
+        base = f"http://{self.st.get('api') or '127.0.0.1:9091'}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+    def switch_outlet(self, kind, restart=False, ctx=None):
+        """切selector：不重建网卡、不中断已建立的连接（UDP会话会重连）。
+
+        kind: "socks" / "http"。与当前一致则直接返回ok。
+        引擎API不可用时（旧版本 / 端口被占），只有restart=True才用受控重启兜底。
+        """
+        if self.st.get("state") != "running":
+            return {"ok": False, "error": "TUN未运行，无需切换出口"}
+        tag = cb.selector_tag(kind)
+        cur = (self.st.get("outlet") or {}).get("type")
+        if cur == ("socks" if tag == cb.SOCKS_TAG else "http"):
+            return {"ok": True, "changed": False, "selector": tag}
+        try:
+            self._api("PUT", f"/proxies/{cb.OUTLET_TAG}", {"name": tag})
+            now = self._api("GET", f"/proxies/{cb.OUTLET_TAG}")
+            now_tag = str((now or {}).get("now") or "")
+        except Exception as e:  # noqa: BLE001
+            if not restart:
+                return {"ok": False, "error": f"clash_api切换失败（{type(e).__name__}: {e}）",
+                        "hint": "可改用受控重启：stop + start（会有短暂断流）"}
+            if not ctx:
+                return {"ok": False, "error": "受控重启缺少引擎上下文"}
+            self.log(f"clash_api不可用（{e}），改用受控重启切换出口")
+            self.stop("出口类型变化，受控重启")
+            return self.start(ctx)
+        if now_tag and now_tag != tag:
+            return {"ok": False, "error": f"selector未生效（现在是 {now_tag}，期望 {tag}）"}
+        self.st.setdefault("outlet", {})["type"] = "socks" if tag == cb.SOCKS_TAG else "http"
+        self.st["switches"] = int(self.st.get("switches") or 0) + 1
+        self._save()
+        self._remember(f"switch->{tag}")
+        self.log(f"出口类型切换为 {tag}（TUN网卡与路由未变动）")
+        return {"ok": True, "changed": True, "selector": tag,
+                "switches": self.st["switches"]}
+
+    def update_outlet_label(self, label, preset=""):
+        """出口内核换了（同端点）：只更新展示用的标签，不碰引擎。"""
+        if self.st.get("outlet_label") != label or self.st.get("outlet_preset") != preset:
+            self.st["outlet_label"] = label
+            self.st["outlet_preset"] = preset
+            self._save()
+            self.log(f"出口内核标签更新为 {label}（端点未变，TUN不动）")
+        return {"ok": True, "outlet_label": label}
+
+    # ---------------------------------------------------------------- 状态与恢复
+
+    def _remember(self, what):
+        hist = self.st.setdefault("history", [])
+        hist.append({"at": _now(), "what": what})
+        self.st["history"] = hist[-20:]
+
+    def status(self, ctx=None):
+        """面板用状态：把「状态文件」「进程事实」「网卡事实」三者摆在一起。"""
+        pid = self.st.get("pid")
+        alive = _proc_alive(pid) if pid else False
+        iface = self.st.get("interface") or ""
+        adapter = self.probe.adapter_exists(iface) if iface else False
+        routes_now = self.probe.default_v4_routes()
+        st = self.st.get("state")
+        if st in ("starting", "running") and not alive:
+            st = "degraded"   # 进程没了就别再显示「运行中」
+        warnings = list(self.st.get("warnings") or [])
+        if st == "degraded":
+            warnings.append("上次未正常退出：" + (self.st.get("last_error") or "引擎进程已不存在"))
+        if adapter and st in ("off", "error"):
+            warnings.append(f"网卡 {iface} 仍存在（残留），需要确认后再启用")
+        return {
+            "state": st, "running": bool(alive and st == "running"),
+            "pid": pid if alive else None, "interface": iface,
+            "address": self.st.get("address") or "",
+            "adapter_present": adapter,
+            "api": self.st.get("api") or "",
+            "engine_exe": self.st.get("engine_exe") or "",
+            "engine_version": self.st.get("engine_version") or "",
+            "config": self.st.get("config") or "",
+            "config_sha256": (self.st.get("config_sha256") or "")[:16],
+            "outlet": self.st.get("outlet") or {},
+            "outlet_preset": self.st.get("outlet_preset") or "",
+            "outlet_label": self.st.get("outlet_label") or "",
+            "started_at": self.st.get("started_at") or "",
+            "ended_at": self.st.get("ended_at") or "",
+            "switches": int(self.st.get("switches") or 0),
+            "clean_exit": bool(self.st.get("clean_exit")),
+            "last_error": self.st.get("last_error") or "",
+            "warnings": warnings,
+            "steps": self.st.get("steps") or [],
+            "routes_before": self.st.get("routes_before") or [],
+            "routes_now": routes_now,
+            "dns_before": self.st.get("dns_before") or [],
+            "active_adapter": self.st.get("active_adapter") or "",
+            "history": (self.st.get("history") or [])[-6:],
+        }
+
+    def recover(self):
+        """面板启动时调用：判断上次是不是「引擎还在但面板没了」/「引擎死了但网卡还在」。
+
+        只做判定与记录，不擅自删网卡、不改路由：这些动作的可逆性无法保证，
+        交给人按提示处理。返回一句话结论，由core写日志与面板展示。
+        """
+        st = self.st.get("state")
+        pid = self.st.get("pid")
+        alive = _proc_alive(pid) if pid else False
+        iface = self.st.get("interface") or cb.DEFAULT_IFACE
+        adapter = self.probe.adapter_exists(iface)
+        if st in ("starting", "running", "stopping") and alive:
+            self.log(f"上次会话留下仍在运行的TUN引擎pid={pid}，面板接管其状态")
+            return {"state": st, "adopted": True, "pid": pid}
+        if st in ("starting", "running", "stopping") and not alive:
+            problems = []
+            if adapter:
+                problems.append(f"网卡 {iface} 残留")
+            routes = self.probe.default_v4_routes()
+            before = self.st.get("routes_before") or []
+            if not routes:
+                problems.append("读不到默认路由")
+            elif before and sorted(r["interface"] for r in before) != sorted(r["interface"] for r in routes):
+                problems.append("默认路由接口与启用前不同")
+            self.st.update({"state": "degraded" if problems else "off", "pid": None,
+                            "ended_at": self.st.get("ended_at") or _now(),
+                            "last_error": "；".join(problems) or "引擎已退出，网卡与路由均已回收",
+                            "clean_exit": not problems})
+            self._save()
+            self.log("上次TUN未正常关闭：" + self.st["last_error"])
+            return {"state": self.st["state"], "adopted": False,
+                    "problems": problems, "detail": self.st["last_error"]}
+        return {"state": st, "adopted": False, "problems": [],
+                "detail": "无运行中的TUN"}

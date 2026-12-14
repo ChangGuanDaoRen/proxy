@@ -1,6 +1,6 @@
-"""go 控制面板的 HTTP 层：路由、鉴权、参数校验，动作统一转给 core。
+"""go控制面板的HTTP层：路由、鉴权、参数校验，动作统一转给core。
 
-默认只绑 127.0.0.1:8801；认证、局域网访问都由 config.json 显式开启。
+默认只绑127.0.0.1:8801；认证、局域网访问都由config.json显式开启。
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
 MAX_BODY = 2 * 1024 * 1024
 C = core.Core()
-# 默认全部使用 go 自带配置：缺生效副本时自动从 kernels\ 原件补齐，不需要用户填路径模板。
+# 默认全部使用go自带配置：缺生效副本时自动从kernels\ 原件补齐，不需要用户填路径模板。
 try:
     C.local_ensure()
 except Exception:
@@ -65,7 +65,7 @@ def dispatch(name, params):
         "object.add": lambda: C.object_add(p.get("obj") or {}),
         "object.update": lambda: C.object_update(p.get("id"), p.get("patch") or {}),
         "object.delete": lambda: C.object_delete(p.get("id")),
-        # 阶段 4：节点池（与「原有内核」互斥）与当前模式查询
+        # 阶段4：节点池（与「原有内核」互斥）与当前模式查询
         "nodes.state": lambda: C.nodes_state(),
         "nodes.test": lambda: C.nodes_test(),
         "nodes.add": lambda: C.nodes_add(p.get("node") or {}),
@@ -77,6 +77,15 @@ def dispatch(name, params):
         "pool.apply": lambda: C.pool_apply(bool(p.get("full"))),
         "kernel.apply": lambda: C.kernel_apply(p.get("preset")),
         "mode.get": lambda: C.mode(),
+        # 阶段5：TUN全局接管（独立引擎 + 统一规则，与出口内核解耦）
+        "tun.status": lambda: C.tun_status(force=True),
+        "tun.preflight": lambda: C.tun_preflight(p.get("preset_id")),
+        "tun.start": lambda: C.tun_start(p.get("preset_id")),
+        "tun.stop": lambda: C.tun_stop(p.get("reason") or "用户关闭TUN"),
+        "tun.enable": lambda: C.tun_set_enabled(p.get("on", True), p.get("preset_id")),
+        "tun.outlet": lambda: C.tun_outlet_sync(p.get("preset_id")),
+        "tun.explain": lambda: C.tun_explain(p.get("conn") or {}),
+        "tun.adapters": lambda: C.adapters_matrix(),
     }
     fn = table.get(name)
     if not fn:
@@ -93,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "go-panel/1"
 
     def log_message(self, fmt, *args):
-        # 默认实现会把完整 URL 打到 stderr，这里只留方法和状态码。
+        # 默认实现会把完整URL打到stderr，这里只留方法和状态码。
         try:
             sys.stderr.write("%s - %s\n" % (self.command, fmt % args))
         except Exception:
@@ -126,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _guard(self):
         if not self._host_ok():
-            self._send(403, {"ok": False, "error": "Host 不在允许范围（默认仅本机访问）"})
+            self._send(403, {"ok": False, "error": "Host不在允许范围（默认仅本机访问）"})
             return False
         if not self._auth_ok():
             self._send(401, {"ok": False, "error": "需要面板认证令牌"})
@@ -177,8 +186,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/targets":
             return self._send(200, C.targets())
         if path == "/api/nodes":
-            # 节点列表在 core.nodes_state() 里已脱敏：不含 raw_uri，凭据字段一律 ****
+            # 节点列表在core.nodes_state() 里已脱敏：不含raw_uri，凭据字段一律 ****
             return self._send(200, C.nodes_state())
+        if path == "/api/tun":
+            # TUN状态聚合：不进state() 的重活儿放这里（适配器矩阵 / 预检需手动触发）
+            return self._send(200, {"ok": True, "tun": C.tun_status(force=True),
+                                    "adapters": C.adapters_matrix()})
         return self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
@@ -189,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"ok": False, "error": "not found"})
         body = self._body()
         if not isinstance(body, dict):
-            return self._send(400, {"ok": False, "error": "请求体必须是 JSON 对象且不超过 2 MB"})
+            return self._send(400, {"ok": False, "error": "请求体必须是JSON对象且不超过2 MB"})
         return self._send(200, dispatch(str(body.get("action", "")), body.get("params")))
 
     def do_PUT(self):
@@ -200,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"ok": False, "error": "not found"})
         body = self._body()
         if not isinstance(body, dict):
-            return self._send(400, {"ok": False, "error": "请求体必须是 JSON 对象"})
+            return self._send(400, {"ok": False, "error": "请求体必须是JSON对象"})
         if isinstance(body.get("service"), dict) and body["service"].get("auth_token") == "***":
             body["service"]["auth_token"] = C.config["service"].get("auth_token", "")
         return self._send(200, C.save_config(body))
@@ -210,25 +223,25 @@ def main():
     svc = C.config["service"]
     bind = "0.0.0.0" if svc.get("allow_lan") else svc.get("bind", "127.0.0.1")
     port = int(svc["port"])
-    # fail-closed：监听 0.0.0.0 却不开令牌，等于把面板暴露给整个局域网。
+    # fail-closed：监听0.0.0.0却不开令牌，等于把面板暴露给整个局域网。
     if svc.get("allow_lan"):
         token, created = C.ensure_lan_auth()
         print(f"open LAN: token auth {'enabled (new token)' if created else 'active'}; "
               f"requests need Authorization: Bearer {token}")
-    # 可选 --port N：只覆盖本次绑定的端口（验收时在 8802 起临时实例，不动 config.json）
+    # 可选 --port N：只覆盖本次绑定的端口（验收时在8802起临时实例，不动config.json）
     argv = sys.argv[1:]
     if "--port" in argv:
         idx = argv.index("--port")
         if idx + 1 >= len(argv):
-            print("--port 缺少端口号", file=sys.stderr)
+            print("--port缺少端口号", file=sys.stderr)
             return 2
         try:
             port = int(argv[idx + 1])
         except ValueError:
-            print("--port 需要整数端口号", file=sys.stderr)
+            print("--port需要整数端口号", file=sys.stderr)
             return 2
-    # 防重复启动：HTTPServer 默认 allow_reuse_address，Windows 上能在同一端口绑定两次，
-    # 结果就是两个面板各持一份状态、互相覆盖 state.json。
+    # 防重复启动：HTTPServer默认allow_reuse_address，Windows上能在同一端口绑定两次，
+    # 结果就是两个面板各持一份状态、互相覆盖state.json。
     probe = socket.socket()
     probe.settimeout(0.6)
     try:
@@ -247,7 +260,7 @@ def main():
         print(f"端口 {port} 无法绑定：{e}", file=sys.stderr)
         return 1
     srv.daemon_threads = True
-    print(f"go panel: http://{bind}:{port}  (Ctrl+C 停止：还原系统代理 + 代理对象自动切回「关闭」)")
+    print(f"go panel: http://{bind}:{port}  (Ctrl+C停止：还原系统代理 + 代理对象自动切回「关闭」)")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

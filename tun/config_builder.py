@@ -1,0 +1,296 @@
+"""统一规则 -> sing-box TUN配置。纯函数，不启进程、不碰系统设置。
+
+版本约定：本文件按sing-box 1.13的配置格式生成（1.11起inbounds里的
+sniff等legacy字段被移除，嗅探改成route规则里的action=sniff），
+用`sing-box check -c`可以离线校验，见tun/manager.py的preflight。
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+
+DEFAULT_ADDRESS = "172.19.0.1/30"
+DEFAULT_IFACE = "proxy-tun"
+DEFAULT_MTU = 1500
+STACKS = ("mixed", "system", "gvisor")
+
+OUTLET_TAG = "outlet"
+SOCKS_TAG = "socks-out"
+HTTP_TAG = "http-out"
+DIRECT_TAG = "direct"
+BLOCK_TAG = "block"
+
+
+class ConfigError(ValueError):
+    """配置生成失败：参数不合法或出口端点不可用。"""
+
+
+def _list(v):
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple)):
+        return [x for x in v if x not in (None, "")]
+    return [v]
+
+
+def _int_field(cfg, key, default):
+    """整数字段：缺失/空 -> 默认值；给了就必须是整数（0不当作「用默认」）。"""
+    v = cfg.get(key)
+    if v is None or v == "":
+        return default
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise ConfigError(f"tun.{key}={v!r} 不是整数") from None
+
+
+def _tun_defaults(tun_cfg):
+    cfg = dict(tun_cfg or {})
+    stack = str(cfg.get("stack") or "mixed").lower()
+    if stack not in STACKS:
+        raise ConfigError(f"tun.stack={stack} 不支持，可选 {'/'.join(STACKS)}")
+    addr = str(cfg.get("address") or DEFAULT_ADDRESS).strip()
+    try:
+        # 用ip_interface而不是ip_network：网卡地址要保留主机位（172.19.0.1/30），
+        # 用ip_network会被归一成网络地址（172.19.0.0/30），网卡拿到的地址就是错的。
+        iface = ipaddress.ip_interface(addr)
+    except ValueError as e:
+        raise ConfigError(f"tun.address={addr} 不是合法网段：{e}") from e
+    if iface.version != 4:
+        raise ConfigError("tun.address必须是IPv4网段（IPv6由tun.ipv6单独开启）")
+    if iface.network.prefixlen > 30:
+        raise ConfigError("tun.address前缀不能大于 /30（TUN需要至少两个可用地址）")
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "engine": str(cfg.get("engine") or "sing-box"),
+        "address": str(iface),
+        "interface_name": str(cfg.get("interface_name") or DEFAULT_IFACE),
+        "mtu": _int_field(cfg, "mtu", DEFAULT_MTU),
+        "stack": stack,
+        "auto_route": bool(cfg.get("auto_route", True)),
+        "strict_route": bool(cfg.get("strict_route", False)),
+        "dns_hijack": bool(cfg.get("dns_hijack", True)),
+        "ipv6": bool(cfg.get("ipv6", False)),
+        "exclude_private_networks": bool(cfg.get("exclude_private_networks", True)),
+        "udp": str(cfg.get("udp") or "auto").lower(),
+        "dns_local": str(cfg.get("dns_local") or "223.5.5.5"),
+        "dns_remote": str(cfg.get("dns_remote") or "8.8.8.8"),
+        "api_port": _int_field(cfg, "api_port", 9091),
+        "default_policy": str(cfg.get("default_policy") or "proxy").lower(),
+    }
+
+
+def normalize_outlet(outlet):
+    """出口端点: {"type": "socks"|"http", "host": "127.0.0.1", "port": 17890}。
+
+    只接受回环地址：TUN的PROXY出口必须是本机端口，否则等于把流量交给
+    一个未必存在的远端，出错时无从解释。
+    """
+    if not isinstance(outlet, dict):
+        raise ConfigError("缺少出口端点（需要当前出口内核的本地入站）")
+    kind = str(outlet.get("type") or "").lower()
+    if kind not in ("socks", "http"):
+        raise ConfigError(f"出口类型 {kind or '(空)'} 不支持：TUN只能接socks5或http本地入站")
+    host = str(outlet.get("host") or "127.0.0.1").strip()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ConfigError(f"出口地址 {host} 不是回环地址")
+    try:
+        port = int(outlet.get("port") or 0)
+    except (TypeError, ValueError):
+        raise ConfigError("出口端口不是整数") from None
+    if not (1 <= port <= 65535):
+        raise ConfigError("出口端口不在1-65535")
+    return {"type": kind, "host": "127.0.0.1", "port": port}
+
+
+def validate(tun_cfg):
+    """校验tun段并补齐默认值（不写盘）。不合法抛ConfigError，信息直接给人看。"""
+    tun = _tun_defaults(tun_cfg)
+    if tun["udp"] not in ("auto", "block"):
+        raise ConfigError(f"tun.udp只能是auto或block，实际 {tun['udp']}")
+    if not (1 <= int(tun["api_port"]) <= 65535):
+        raise ConfigError("tun.api_port必须在1-65535")
+    if not (576 <= int(tun["mtu"]) <= 9000):
+        raise ConfigError("tun.mtu必须在576-9000")
+    if not str(tun["interface_name"]).strip():
+        raise ConfigError("tun.interface_name不能为空")
+    for key in ("dns_local", "dns_remote"):
+        if not str(tun[key]).strip():
+            raise ConfigError(f"tun.{key} 不能为空")
+    if not isinstance((tun_cfg or {}).get("rules", []), list):
+        raise ConfigError("tun.rules必须是数组")
+    return tun
+
+
+def _outbound(entry):
+    tag = SOCKS_TAG if entry["type"] == "socks" else HTTP_TAG
+    if entry["type"] == "socks":
+        return {"type": "socks", "tag": tag, "server": entry["host"],
+                "server_port": entry["port"], "version": "5"}
+    return {"type": "http", "tag": tag, "server": entry["host"],
+            "server_port": entry["port"]}
+
+
+def _rule_fields(rule):
+    """规则字段 -> sing-box route规则字段（只搬语义等价的字段）。"""
+    out = {}
+    for key in ("domain", "domain_suffix", "domain_keyword", "ip_cidr",
+                "network", "process_name", "process_path"):
+        vals = _list(rule.get(key))
+        if vals:
+            out[key] = vals
+    if _list(rule.get("port")):
+        out["port"] = [int(p) for p in rule["port"]]
+    if _list(rule.get("port_range")):
+        out["port_range"] = [str(r).replace("-", ":") for r in rule["port_range"]]
+    return out
+
+
+def to_route_rules(rule_set, tun):
+    """规则集 -> sing-box route.rules（含嗅探与DNS劫持两条前置规则）。
+
+    顺序即优先级：嗅探 -> DNS劫持 -> 规则（已按exclude/user/builtin排好）。
+    """
+    rules = []
+    if tun.get("dns_hijack", True):
+        rules.append({"action": "sniff"})
+        rules.append({"protocol": "dns", "action": "hijack-dns"})
+    for r in rule_set.get("rules", []):
+        if not r.get("enabled", True):
+            continue
+        fields = _rule_fields(r)
+        if not fields:
+            continue
+        action = r.get("action", "proxy")
+        if action == "block":
+            rules.append(dict(fields, action="reject"))
+        elif action == "direct":
+            rules.append(dict(fields, action="route", outbound=DIRECT_TAG))
+        else:
+            rules.append(dict(fields, action="route", outbound=OUTLET_TAG))
+    if tun.get("udp") == "block":
+        # 出口内核UDP能力未验证时的显式降级：宁可明确reject，也不让UDP悄悄丢包。
+        rules.append({"network": ["udp"], "action": "reject"})
+    return rules
+
+
+def to_dns_block(rule_set, tun, outlet):
+    """DNS走同一份规则：直连域名的解析走本地DNS，其余走经代理的远端DNS。"""
+    local = {"tag": "local-dns", "type": "udp", "server": tun["dns_local"]}
+    remote = {"tag": "remote-dns", "type": "udp", "server": tun["dns_remote"]}
+    dns_rules = []
+    direct_suffix, direct_domain = [], []
+    for r in rule_set.get("rules", []):
+        if not r.get("enabled", True) or r.get("action") != "direct":
+            continue
+        direct_suffix += _list(r.get("domain_suffix"))
+        direct_domain += _list(r.get("domain"))
+    if direct_suffix:
+        dns_rules.append({"domain_suffix": direct_suffix, "server": "local-dns"})
+    if direct_domain:
+        dns_rules.append({"domain": direct_domain, "server": "local-dns"})
+    block = list(_list(tun.get("dns_block") or []))
+    if block:
+        dns_rules.append({"domain_suffix": block, "action": "reject"})
+    out_type = "socks" if outlet["type"] == "socks" else "http"
+    dns = {
+        "servers": [local, remote],
+        "rules": dns_rules,
+        "final": "remote-dns",
+        "strategy": "ipv4_only" if not tun.get("ipv6") else "prefer_ipv4",
+    }
+    if out_type:
+        # remote-dns必须走代理出口，否则境外域名解析被污染
+        dns["servers"][1]["detour"] = OUTLET_TAG
+    return dns
+
+
+def build(rule_set, tun_cfg, outlet, *, log_path="", api_controller=None,
+          udp_capable=None):
+    """生成完整的sing-box配置（dict）。
+
+    参数：
+      rule_set   rules.build_rule_set() 的结果（含rules / default_policy）
+      tun_cfg    config.json里的tun段
+      outlet     normalize_outlet() 的结果
+      log_path引擎日志文件（写绝对路径；空则不落文件）
+      api_controller  clash_api监听地址，热切换出口要用，默认127.0.0.1:<api_port>
+      udp_capable True/False/None（None=未验证）
+    返回dict；不校验合法性（交给sing-box check）。
+    """
+    tun = _tun_defaults(tun_cfg)
+    entry = normalize_outlet(outlet)
+    policy = str(rule_set.get("default_policy") or tun["default_policy"] or "proxy")
+    if policy not in ("direct", "proxy", "block"):
+        raise ConfigError(f"默认策略 {policy} 不合法")
+    final = {"proxy": OUTLET_TAG, "direct": DIRECT_TAG, "block": BLOCK_TAG}[policy]
+
+    address = [tun["address"]]
+    if tun["ipv6"]:
+        address.append("fdfe:dcba:9876::1/126")
+
+    inbound = {
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": tun["interface_name"],
+        "address": address,
+        "mtu": tun["mtu"],
+        "auto_route": tun["auto_route"],
+        "strict_route": tun["strict_route"],
+        "stack": tun["stack"],
+    }
+
+    outbounds = [
+        _outbound(entry),
+        # 两条本地出站都留着：切换出口内核时只改selector，不重建网卡
+        _outbound({"type": "http" if entry["type"] == "socks" else "socks",
+                   "host": entry["host"], "port": entry["port"]}),
+        {"type": "direct", "tag": DIRECT_TAG},
+        {"type": "block", "tag": BLOCK_TAG},
+        {"type": "selector", "tag": OUTLET_TAG,
+         "outbounds": [SOCKS_TAG, HTTP_TAG],
+         "default": SOCKS_TAG if entry["type"] == "socks" else HTTP_TAG},
+    ]
+
+    cfg = {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": to_dns_block(rule_set, tun, entry),
+        "inbounds": [inbound],
+        "outbounds": outbounds,
+        "route": {
+            "auto_detect_interface": True,
+            "default_domain_resolver": "local-dns",
+            "rules": to_route_rules(rule_set, tun),
+            "final": final,
+        },
+    }
+    if log_path:
+        cfg["log"]["output"] = str(log_path)
+    ctrl = api_controller or f"127.0.0.1:{tun['api_port']}"
+    cfg["experimental"] = {"clash_api": {"external_controller": ctrl}}
+    return cfg
+
+
+def dumps(cfg):
+    return json.dumps(cfg, ensure_ascii=False, indent=2)
+
+
+def selector_tag(kind):
+    """出口类型 -> 需要切到哪个selector成员。"""
+    return SOCKS_TAG if str(kind).lower() in ("socks", "socks5") else HTTP_TAG
+
+
+def describe(rule_set, tun_cfg, outlet, udp_capable=None):
+    """给面板的一段人话说明（不落盘、不含凭据）。"""
+    tun = _tun_defaults(tun_cfg)
+    entry = normalize_outlet(outlet)
+    notes = []
+    if udp_capable is None:
+        notes.append("出口内核UDP能力未验证：TUN下UDP可能无法转发（不静默当可用）")
+    elif udp_capable is False:
+        notes.append("出口内核不支持UDP：TUN下UDP会失败，可把tun.udp设为block以显式拒绝")
+    if not tun["ipv6"]:
+        notes.append("IPv6未接管：IPv6流量仍走物理网卡")
+    notes.append(f"出口127.0.0.1:{entry['port']}（{entry['type']}）· "
+                 f"网卡 {tun['interface_name']} · {tun['address']} · stack={tun['stack']}")
+    return notes

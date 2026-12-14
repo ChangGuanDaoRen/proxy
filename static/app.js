@@ -7,19 +7,19 @@ let CFG = {
   snapshots: { keep:10 }
 };
 let PENDING_TOKEN = "";
-let PICKS = null;       // 最近一次 /api/state 里的 picks（被代理对象 + 内核）
+let PICKS = null;       // 最近一次 /api/state里的picks（被代理对象 + 内核）
 let SVC_ONLINE = false; // 面板服务是否在线；离线时把视图强制切回「关闭」
 let MATRIX = null;
-// 每一格「测试 / 拉取」的实测结果，键 template_id|slot。源级状态不再直接刷满整页。
+// 每一格「测试 / 拉取」的实测结果，键template_id|slot。源级状态不再直接刷满整页。
 let TEST_RESULTS = new Map();
 let PIPELINE = null, PIPELINE_STEP = 3;
 let NODES = null;        // 最近一次 /api/nodes：{ meta, gen, clash_api, nodes[] }
-let NODES_OPEN = false;  // 当前是否停在「节点管理」页（只看这个页的 3 秒轻刷新）
+let NODES_OPEN = false;  // 当前是否停在「节点管理」页（只看这个页的3秒轻刷新）
 let NODES_KERNEL = null; // 最近一次 /api/nodes.kernel：{ running, preset, pid, pool }
 let NODES_START_TRIED = false; // 进节点页「没内核就自动起一次」是否已试过（本次页面加载只试一次）
 
 const KERNEL_FIELDS = [
-  ["id", "ID"], ["label", "名称"], ["exe", "exe 路径"],
+  ["id", "ID"], ["label", "名称"], ["exe", "exe路径"],
   ["args_template", "参数模板"], ["port", "端口"], ["protocol", "入站协议"],
   ["config_path", "本地配置路径"], ["work_dir", "工作目录"],
   ["port_path", "端口键路径"]
@@ -30,7 +30,7 @@ const SOURCE_FIELDS = [
   ["status", "状态"], ["last_ok", "上次成功"], ["last_error", "上次错误"]
 ];
 const TEMPLATE_FIELDS = [
-  ["id", "ID"], ["preset_id", "绑定内核"], ["source_id", "源站 id"], ["channel", "通道"],
+  ["id", "ID"], ["preset_id", "绑定内核"], ["source_id", "源站id"], ["channel", "通道"],
   ["variant", "变体"], ["path_pattern", "路径模板"], ["slots", "槽位"],
   ["target_file", "目标文件"], ["enabled", "启用"]
 ];
@@ -88,7 +88,7 @@ function renderTable(id, fields) {
   document.getElementById("tbl-" + id).innerHTML = head + "<tbody>" + rows + "</tbody>";
 }
 function fillSelects() {
-  // 配置页与总览启停卡已合并移除，预设 / 模板选择器不再存在；保留空实现以兼容 renderAll。
+  // 配置页与总览启停卡已合并移除，预设 / 模板选择器不再存在；保留空实现以兼容renderAll。
 }
 function renderAll() {
   renderTable("kernels", KERNEL_FIELDS);
@@ -172,7 +172,7 @@ async function refreshState() {
       ["监听端口", s.port], ["统一端口", s.unified_port],
       ["当前预设", s.preset || "—"], ["入站协议", s.protocol || "—"],
       ["配置来源", s.config_source || "—"],
-      ["配置 hash", (s.config_sha256 || "—").slice(0, 20)],
+      ["配置hash", (s.config_sha256 || "—").slice(0, 20)],
       ["启动时间", s.started_at || "—"],
       ["系统代理被本项目改过", s.system_proxy_modified ? "是" : "否"],
       ["端口改写", (s.port_changes || []).length + " 处"],
@@ -187,6 +187,7 @@ async function refreshState() {
     renderRichState(s);
     renderObjects();
     renderKernelPicks(s.picks);
+    renderTun(s.tun);
     renderKernelUpdates();
     if (NODES_OPEN) refreshNodesLight();
   } catch (e) {
@@ -194,8 +195,8 @@ async function refreshState() {
   }
 }
 
-/* 面板服务离线（最常见：控制台按了 Ctrl+C）。
-   后端 shutdown() 已经停内核、还原系统代理、清空 active_objects；
+/* 面板服务离线（最常见：控制台按了Ctrl+C）。
+   后端shutdown() 已经停内核、还原系统代理、清空active_objects；
    这里把已经打开的页面同步成「关闭」，避免页面停留在旧的高亮上骗人。 */
 function renderOffline(e) {
   const was = SVC_ONLINE;
@@ -225,13 +226,13 @@ function renderOffline(e) {
   if (rawEl) rawEl.textContent = "面板服务未连接：" + String(e);
   const extra = document.getElementById("status-extra");
   if (extra) extra.innerHTML = statusItem("面板服务", badge("未连接", "badge-dim"),
-    "Ctrl+C 后已自动停止内核、还原系统代理、把代理对象切回「关闭」");
+    "Ctrl+C后已自动停止内核、还原系统代理、把代理对象切回「关闭」");
   const chain = document.getElementById("pipeline-chain");
   if (chain) chain.textContent = "面板服务已停止 · 代理链路关闭";
   const steps = document.getElementById("pipeline-steps");
   if (steps) steps.innerHTML = "";
   const nx = document.getElementById("pipeline-next");
-  if (nx) nx.textContent = "重新启动 go 面板后可再次选择代理对象";
+  if (nx) nx.textContent = "重新启动go面板后可再次选择代理对象";
   const out = document.getElementById("outlet-result");
   if (out) out.textContent = "面板服务未连接，出口探测不可用";
 
@@ -293,12 +294,12 @@ function renderRichState(s) {
   const pc = s.proxy_current || {}, po = s.proxy_original || {}, probe = s.probe;
   const sysMod = !!s.system_proxy_modified;
   const html = [
-    statusItem("系统代理（HKCU 当前值）",
+    statusItem("系统代理（HKCU当前值）",
       "ProxyEnable=" + (pc.enable === undefined ? "—" : pc.enable) + (pc.server ? " · " + esc(pc.server) : ""),
       sysMod ? "本项目已修改，停止时自动还原" : "未被本项目修改"),
     statusItem("受管浏览器", s.browser_running ? badge(s.browser_pids.length + " 个运行中", "badge-ok") : badge("未运行", "badge-dim"),
       "由「代理对象」页勾选并启动"),
-    statusItem("当前预设 / 协议", esc(s.preset || "—") + " · " + esc(s.protocol || "—"), "内核进程状态见运行链路第 1 步"),
+    statusItem("当前预设 / 协议", esc(s.preset || "—") + " · " + esc(s.protocol || "—"), "内核进程状态见运行链路第1步"),
     statusItem("统一代理地址", "127.0.0.1:" + (s.unified_port || 17890), "所有内核共用，切换内核不用重配浏览器"),
     statusItem("出口探测", probe ? badge("HTTP " + probe.http, probe.ok ? "badge-ok" : "badge-bad") : badge("未探测", "badge-dim"),
       "点右侧「测出口」按钮，只联网一次"),
@@ -321,7 +322,7 @@ function renderRichState(s) {
   }
 }
 async function probeOutlet() {
-  toast("正在经统一代理端口探测出口（Python TLS 栈，只联网一次）…");
+  toast("正在经统一代理端口探测出口（Python TLS栈，只联网一次）…");
   const u = (document.getElementById("probe-url") || {}).value || "";
   const params = { timeout: 6 };
   if (u.trim()) params.url = u.trim();
@@ -361,11 +362,11 @@ function renderKernelPicks(p) {
   const kn = "共 " + (p.kernels || []).length + " 个内核 · 选中：" + (sel || "无") +
     (p.kernel_running ? " · 运行中：" + (p.current_kernel || sel)
                       : " · 内核未运行（到「代理对象」页选对象即启动）") +
-    " · 统一端口 127.0.0.1:" + (p.port || 17890);
+    " · 统一端口127.0.0.1:" + (p.port || 17890);
   const note = document.getElementById("kernel-picks-note-k");
   if (note) note.textContent = kn;
 }
-/* 点卡片即切换：目标是 pool 走 pool.apply（先出配置再换池），其它预设走 kernel.apply（先停再起） */
+/* 点卡片即切换：目标是pool走pool.apply（先出配置再换池），其它预设走kernel.apply（先停再起） */
 let SWITCHING = null;
 function markSwitching(id) {
   document.querySelectorAll("#kernel-picks-k .pick-card").forEach(function (b) {
@@ -375,7 +376,7 @@ function markSwitching(id) {
     if (foot && on.indexOf("'" + id + "'") >= 0) foot.textContent = "切换中…（先停掉另一条线的内核）";
   });
   const note = document.getElementById("kernel-picks-note-k");
-  if (note) note.textContent = "正在切到 " + id + "：会先停当前内核再启动，端口 17890 短暂断开…";
+  if (note) note.textContent = "正在切到 " + id + "：会先停当前内核再启动，端口17890短暂断开…";
 }
 async function selectKernel(id) {
   if (SWITCHING) { toast("正在切到 " + SWITCHING + "，请稍候…"); return; }
@@ -414,26 +415,43 @@ function renderObjects() {
     (offOn ? '<span class="pick-state">已关闭</span>' : '<span class="pick-state pick-state-run">运行中</span>') +
     "</span>" +
     '<span class="pick-meta">点此关闭代理</span>' +
-    '<span class="pick-foot">停止内核并还原系统代理</span></div>';
+    '<span class="pick-foot">停内核与TUN，系统代理还原</span></div>';
   const cards = items.map(x => {
     // 选中态只看「是否在激活集合里」；运行态由徽章单独表达，两者不再绑定
     const on = active.has(x.id);
-    const isSys = x.kind === "system";
-    const state = isSys
-      ? (x.running ? badge("已生效", "badge-ok") : badge("未生效", "badge-warn"))
-      : (x.running ? badge("运行中 PID " + x.pid, "badge-ok") : badge("未运行", "badge-dim"));
-    const typeLabel = isSys ? "系统全局" : "浏览器";
-    const meta = isSys ? "HKCU 系统代理" : (x.path || "未配置路径");
-    const foot = x.profile || x.desc || (isSys ? "所有读系统代理的程序" : "");
+    const isTun = x.kind === "tun";
+    if (isTun) {
+      const st = x.tun_state || "off";
+      const state = x.running
+        ? badge("接管中", "badge-ok")
+        : (st === "error" || st === "degraded"
+            ? badge(TUN_STATE_CN[st] || st, "badge-bad")
+            : badge("未启用", "badge-dim"));
+      const meta = "全部流量 · 入口 TUN · 出口" + (x.compat ? "（" + x.compat + "）" : "");
+      const foot = x.running
+        ? ("网卡" + (x.interface || "—") + " · " + (x.address || "") + " · 引擎" + (x.engine || "未知版本"))
+        : (x.elevated === false
+            ? "面板未提权：以管理员重开面板后才能启用"
+            : (x.exists === false ? "TUN模块未加载" : "点此把系统全部流量交给TUN分流"));
+      return '<div class="pick-card obj-tun' + (on ? " is-on" : "") + '" data-obj-id="' + esc(x.id) +
+        '" onclick="toggleObjectCard(\'' + esc(x.id) + '\')" title="' + esc(x.desc || "") + '">' +
+        '<span class="pick-top"><span class="pick-name">' + esc(x.label || "TUN全局接管") + "</span>" +
+        state + "</span>" +
+        '<span class="pick-meta">' + esc(meta) + "</span>" +
+        '<span class="pick-foot">' + esc(foot) + "</span></div>";
+    }
+    const state = x.running ? badge("运行中PID " + x.pid, "badge-ok") : badge("未运行", "badge-dim");
+    const meta = x.path || "未配置路径";
+    const foot = x.profile || x.desc || "";
     const name = x.label || x.id;
     return '<div class="pick-card' + (on ? " is-on" : "") + '" data-obj-id="' + esc(x.id) +
       '" onclick="toggleObjectCard(\'' + esc(x.id) + '\')">' +
       '<span class="pick-top"><span class="pick-name">' + esc(name) + "</span>" + state + "</span>" +
-      '<span class="pick-meta">' + esc(typeLabel) + " · " + esc(meta) + "</span>" +
+      '<span class="pick-meta">' + esc("浏览器 · " + meta) + "</span>" +
       '<span class="pick-foot">' + esc(foot) + "</span>" +
       '<span class="obj-actions">' +
         '<button class="mini-btn" onclick="event.stopPropagation();editObject(\'' + esc(x.id) + '\')">编辑</button>' +
-        (isSys ? "" : '<button class="mini-btn mini-danger" onclick="event.stopPropagation();deleteObject(\'' + esc(x.id) + '\')">删除</button>') +
+        '<button class="mini-btn mini-danger" onclick="event.stopPropagation();deleteObject(\'' + esc(x.id) + '\')">删除</button>' +
       "</span></div>";
   }).join("");
   const addCard = '<div class="pick-card obj-add" onclick="openNewObject()">' +
@@ -535,7 +553,7 @@ async function saveObject() {
   const name = document.getElementById("obj-name").value.trim();
   const path = document.getElementById("obj-path").value.trim();
   if (!name) return toast("请填写对象名称（自定义命名）");
-  if (!path) return toast("请填写浏览器 exe 路径，或先点「扫描浏览器」选择");
+  if (!path) return toast("请填写浏览器exe路径，或先点「扫描浏览器」选择");
   const obj = {
     name: name, path: path,
     profile: document.getElementById("obj-profile").value.trim(),
@@ -561,7 +579,7 @@ async function deleteObject(id) {
   await refreshState();
 }
 
-/* ---------------------------------------------------------------- 浏览器扫描（对象弹窗 exe 下拉） */
+/* ---------------------------------------------------------------- 浏览器扫描（对象弹窗exe下拉） */
 async function scanBrowsers() {
   toast("正在只读扫描本机浏览器…");
   const r = await api("browser.scan", {});
@@ -572,7 +590,7 @@ async function scanBrowsers() {
     sel.innerHTML = keep + (r.items || []).map(x =>
       '<option value="' + esc(x.path) + '">' + esc(x.label) + "</option>").join("");
   }
-  toast("扫描完成：找到 " + r.count + " 个浏览器 exe");
+  toast("扫描完成：找到 " + r.count + " 个浏览器exe");
 }
 
 /* ---------------------------------------------------------------- 内核页：作用域更新矩阵 */
@@ -619,6 +637,103 @@ function renderKernelUpdates() {
   t.innerHTML = "<thead><tr><th>源站</th><th>通道</th><th>槽位</th><th>目标文件</th><th>状态</th><th>操作</th></tr></thead><tbody>" + rows + "</tbody>";
 }
 
+/* ---------------------------------------------------------------- TUN全局接管
+   只管展示与发动作：状态全部来自core.tun_status()，前端不自己推断「是否接管」。 */
+const TUN_STATE_CN = {
+  off: "未启用", starting: "启动中", running: "接管中", stopping: "停止中",
+  degraded: "上次未完整退出", error: "启动失败", unavailable: "模块未加载"
+};
+const TUN_STATE_KIND = { running: "badge-ok", starting: "badge-dim", stopping: "badge-dim",
+  off: "badge-dim", degraded: "badge-bad", error: "badge-bad", unavailable: "badge-bad" };
+
+function capCell(c) {
+  if (!c) return "—";
+  const map = { verified: ["已实测", "badge-ok"], static: ["有依据未实测", "badge-dim"],
+    unverified: ["未验证", "badge-dim"], unsupported: ["不支持", "badge-bad"] };
+  const v = map[c.status] || [c.status || "?", "badge-dim"];
+  return '<span title="' + esc(c.evidence || "") + '">' + badge(v[0], v[1]) + "</span>";
+}
+
+function renderTun(t) {
+  const bd = document.getElementById("tun-badge");
+  const el = document.getElementById("tun-status");
+  const note = document.getElementById("tun-note");
+  if (!bd || !el) return;
+  if (!t) { el.innerHTML = '<p class="hint">状态不可读</p>'; return; }
+  const st = t.state || (t.available === false ? "unavailable" : "off");
+  bd.innerHTML = badge(TUN_STATE_CN[st] || st, TUN_STATE_KIND[st] || "badge-dim");
+  const k = t.kernel || {};
+  const compat = k.compat || {};
+  const udp = (k.udp === true) ? "支持（已实测）" : (k.udp === false ? "不支持" : "未验证");
+  const rows = [
+    ["接管状态", (TUN_STATE_CN[st] || st) + (t.desired ? " · 已勾选启用" : " · 未勾选")],
+    ["接管引擎", (t.engine_version || "未知版本") + " · " + (t.interface || "—") +
+      (t.address ? " · " + t.address : "")],
+    ["引擎进程", t.pid ? ("PID " + t.pid) : "未运行"],
+    ["网卡存在", t.adapter_present ? "是（引擎运行中应如此）" : "否"],
+    ["面板权限", t.elevated ? "已提权（可建 TUN 网卡）" : "未提权（TUN 不可用，用「以管理员身份」重开面板）"],
+    ["出口内核", (k.label || "—") + " · " + (k.protocol || "—") +
+      (k.running ? " · 运行中" : " · 未运行")],
+    ["输出端点", t.outlet && t.outlet.port ? (t.outlet.type + " · 127.0.0.1:" + t.outlet.port) : "—"],
+    ["出口能力", (compat.label || "—") + " · UDP " + udp],
+    ["规则", (t.rules ? (t.rules.total + " 条 · 直连 " + ((t.rules.by_action || {}).direct || 0) +
+      " / 走代理 " + ((t.rules.by_action || {}).proxy || 0) +
+      " / 拦截 " + ((t.rules.by_action || {}).block || 0)) : "—")],
+    ["DNS", (t.settings ? (t.settings.dns_local + " / " + t.settings.dns_remote) : "—") +
+      (t.settings && t.settings.dns_hijack ? " · TUN内劫持（不改系统DNS）" : "")],
+    ["配置hash", t.config_sha256 || "—"],
+    ["上次结果", t.last_error || (t.clean_exit ? "正常" : "—")]
+  ];
+  el.innerHTML = rows.map(x =>
+    '<div><div class="k">' + esc(x[0]) + '</div><div class="v">' + esc(x[1]) + "</div></div>").join("");
+  const warns = []
+    .concat(t.available === false ? [t.error || "TUN模块未加载"] : [])
+    .concat(t.warnings || [])
+    .concat(t.rule_warnings || []);
+  if (note) note.textContent = warns.length ? ("注意：" + warns.join("；")) : "";
+}
+
+function tunOut(obj) {
+  const pre = document.getElementById("tun-out");
+  if (!pre) return;
+  pre.style.display = "block";
+  pre.textContent = JSON.stringify(obj, null, 2);
+}
+
+async function tunPreflight() {
+  toast("预检中（只读检查，不启进程）…");
+  const r = await api("tun.preflight", {});
+  tunOut(r);
+  toast(r.ok ? "预检通过" : ("预检未通过：" + (r.failed || []).join(" / ")));
+}
+
+async function tunEnable(on) {
+  if (on && !confirm("启用TUN会接管系统全部流量（需管理员权限 + wintun.dll）。" +
+      "启用前会先还原系统代理，关佰后系统代理保持你原本的设置。继续？")) return;
+  toast(on ? "正在启用TUN…" : "正在关闭TUN…");
+  const r = await api("tun.enable", { on: !!on });
+  tunOut(r);
+  if (r.ok) toast(on ? "TUN已接管" : "TUN已关闭");
+  else toast("失败：" + (r.error || (r.failed || []).join(" / ") || "未知"));
+  refreshState();
+}
+
+async function tunAdapters() {
+  const r = await api("tun.adapters", {});
+  const t = document.getElementById("tun-matrix");
+  if (!t) return;
+  if (!r.ok) { t.innerHTML = '<tbody><tr><td class="empty-row">' + esc(r.error || "读取失败") + "</td></tr></tbody>"; return; }
+  const keys = ["tcp", "socks5", "http", "socks5_udp", "ipv4", "ipv6"];
+  let rows = "";
+  for (const row of (r.rows || [])) {
+    rows += "<tr><td>" + esc(row.label) + "<div class='group-meta'>" + esc(row.protocol) +
+      " · " + esc(row.version) + "</div></td>";
+    for (const key of keys) rows += "<td>" + capCell((row.capabilities || {})[key]) + "</td>";
+    rows += '<td title="' + esc(row.compat.reason || "") + '">' + badge(esc(row.compat.label), row.tun_eligible ? "badge-ok" : "badge-bad") + "</td></tr>";
+  }
+  t.innerHTML = "<thead><tr><th>内核</th><th>TCP</th><th>SOCKS5</th><th>HTTP</th><th>SOCKS5 UDP</th><th>IPv4</th><th>IPv6</th><th>可否做TUN出口</th></tr></thead><tbody>" + rows + "</tbody>";
+}
+
 /* ---------------------------------------------------------------- 更新（内核页矩阵复用） */
 async function updTest(tpl, slot) {
   toast("正在测试 " + tpl + " / slot" + slot + " …");
@@ -651,7 +766,7 @@ async function updCommit() {
   PENDING_TOKEN = "";
   const box = document.getElementById("upd-diff-box");
   if (box) box.style.display = "none";
-  toast(r.ok ? "已落盘并记录 hash 与来源；可重新启动内核" : "落盘失败：" + r.error);
+  toast(r.ok ? "已落盘并记录hash与来源；可重新启动内核" : "落盘失败：" + r.error);
   await loadCfg(); await refreshState(); await loadMatrix();
 }
 function updCancel() {
@@ -711,7 +826,7 @@ function renderNodesRaw(r) {
   if (!el) return;
   const g = (r && r.gen) || {};
   el.innerHTML = statusItem("pool.json", esc(g.path || "—"), "上次生成 " + (g.mtime || "—")) +
-    statusItem("文件大小", esc((g.size || 0) + " B"), "由 nodes.py 生成") +
+    statusItem("文件大小", esc((g.size || 0) + " B"), "由nodes.py生成") +
     statusItem("clash_api", esc((r && r.clash_api) || "127.0.0.1:9090"), "测速与自动选择用");
 }
 async function renderNodes() {
@@ -795,7 +910,7 @@ async function togglePool() {
     : "节点池已启动" + (r.pid ? "（pid=" + r.pid + "）" : ""));
   await renderNodes();
 }
-/* 每 3 秒的轻刷新：只更新状态条与延迟列，不重建整表 */
+/* 每3秒的轻刷新：只更新状态条与延迟列，不重建整表 */
 async function refreshNodesLight() {
   let r;
   try { r = await jget("/api/nodes"); } catch (e) { return; }
@@ -817,7 +932,7 @@ async function refreshNodesLight() {
     if (box) box.checked = !!n.enabled;
   });
 }
-/* 手动指定出口：tag 为空 = 切回自动（urltest 每 5 分钟挑最快） */
+/* 手动指定出口：tag为空 = 切回自动（urltest每5分钟挑最快） */
 async function useNode(tag) {
   const r = await api("pool.select", { tag: tag || "" });
   if (!r.ok) { toast(r.error || "切换失败"); return; }
@@ -847,21 +962,21 @@ async function addNodeForm() {
   await renderNodes();
 }
 async function testNodes() {
-  toast("正在经 clash_api 全量测速（8 并发，可能需要几分钟）…");
+  toast("正在经clash_api全量测速（8并发，可能需要几分钟）…");
   const r = await api("nodes.test", {});
   toast(r.ok ? "测速完成：可用 " + r.ok_count + " / " + r.tested + "，耗时 " + r.elapsed_s + "s"
              : "测速失败：" + (r.error || ""));
   await renderNodes();
 }
 async function updateSubs() {
-  toast("正在更新订阅并重建池（会联网，约 1 分钟）…");
+  toast("正在更新订阅并重建池（会联网，约1分钟）…");
   const r = await api("nodes.update", {});
   toast(r.ok ? "订阅已更新：共 " + r.total + " 条、启用 " + r.enabled + "，耗时 " + r.elapsed_s + "s"
              : "更新失败：" + (r.error || ""));
   await renderNodes();
 }
 async function buildOnly() {
-  toast("正在按现有 nodes.json 重建 pool.json…");
+  toast("正在按现有nodes.json重建pool.json…");
   const r = await api("pool.build", {});
   toast(r.ok ? "已重建：outbounds " + r.outbounds + "（" + r.gen.before + " B → " + r.gen.after + " B）"
              : "重建失败：" + (r.error || ""));
@@ -875,7 +990,7 @@ async function applyPool() {
     (r.stopped ? "，已停 " + r.stopped : "")) : "切换失败：" + (r.error || ""));
   await refreshState(); await renderNodes();
 }
-/* 进入 / 离开「节点管理」视图时按需渲染（ui.js 用 pushState 切页，不触发 hashchange） */
+/* 进入 / 离开「节点管理」视图时按需渲染（ui.js用pushState切页，不触发hashchange） */
 document.addEventListener("click", function (e) {
   const a = e.target && e.target.closest ? e.target.closest(".nav-item") : null;
   if (!a) return;

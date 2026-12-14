@@ -1,0 +1,335 @@
+"""TUN管理器状态机与故障回落的单元测试。
+
+用假的探针与假的引擎进程，不建网卡、不改路由、不碰注册表。
+真机的Windows接管测试必须人工在管理员会话里做（见docs/TUN.md）。
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import rules  # noqa: E402
+from tun import config_builder as cb  # noqa: E402
+from tun import manager as manager_mod  # noqa: E402
+from tun.manager import TunManager  # noqa: E402
+
+
+class FakeProbe:
+    """# adapter是「此刻网卡存不存在」；result_adapter是「引擎拉起后网卡会不会出现」。"""
+
+    def __init__(self, admin=True, wintun=True, listening=(17890,), adapter=False,
+                 routes=None, result_adapter=True):
+        self.admin = admin
+        self.wintun = "/fake/wintun.dll" if wintun else ""
+        self.listening = set(listening)
+        self.adapter = adapter
+        self.result_adapter = result_adapter
+        self.routes = routes if routes is not None else [
+            {"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 45}]
+
+    def is_admin(self):
+        return self.admin
+
+    def wintun_dll(self, *dirs):
+        return self.wintun
+
+    def port_listening(self, port, host="127.0.0.1", timeout=0.4):
+        return int(port) in self.listening
+
+    def adapter_exists(self, name):
+        return self.adapter
+
+    def adapter_has_address(self, name, address):
+        return self.adapter
+
+    def wait_adapter(self, name, want_up=True, address="", timeout=12.0):
+        if not want_up and not getattr(self, "sticky", False):
+            self.adapter = False   # wintun驱动随进程卸载，网卡就没了
+        ok = self.adapter if want_up else not self.adapter
+        return ok, 0.1, ("up" if self.adapter else "")
+
+    def default_v4_routes(self):
+        return list(self.routes)
+
+    def active_adapter(self):
+        return "WLAN"
+
+    def dns_servers(self, name):
+        return ["223.5.5.5"]
+
+
+class FakeProc:
+    def __init__(self, pid=4242):
+        self.pid = pid
+        self._log_fp = None
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        pass
+
+
+def ctx(tun=None, outlet=None):
+    rs = rules.build_rule_set({"use_builtin_rules": True}, outlet_procs=["sing-box.exe"])
+    return {
+        "tun": tun or {},
+        "rule_set": rs,
+        "outlet": outlet or {"type": "socks", "host": "127.0.0.1", "port": 17890},
+        "udp_capable": True,
+        "warnings": [],
+        "outlet_preset": "singbox",
+        "outlet_label": "sing-box",
+        "engine": {"exe": str(ROOT / "kernels" / "singbox" / "sing-box.exe"),
+                   "work_dir": str(ROOT / "kernels" / "singbox")},
+    }
+
+
+class TunCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tunmgr-"))
+        self.probe = FakeProbe()
+        self.spawned = []
+        self.killed = set()
+
+        def spawn(cmd, cwd):
+            self.probe.adapter = self.probe.result_adapter   # 引擎一拉起，网卡就按预期出现/不出现
+            p = FakeProc(pid=4000 + len(self.spawned))
+            self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
+            return p
+
+        self.make = lambda: TunManager(self.tmp, probe=self.probe, spawn=spawn)
+        self.m = self.make()
+        def fake_alive(pid):
+            if not pid:
+                return False
+            live = {s["pid"] for s in self.spawned} - self.killed
+            return int(pid) in live
+
+        patcher_alive = mock.patch.object(manager_mod, "_proc_alive", side_effect=fake_alive)
+        self.addCleanup(patcher_alive.stop)
+        patcher_alive.start()
+
+        def fake_run(cmd, **kw):
+            # taskkill：把假进程标成已结束（不真的去杀PID）
+            try:
+                if cmd and str(cmd[0]).lower().endswith("taskkill"):
+                    self.killed.add(int(cmd[cmd.index("/PID") + 1]))
+            except Exception:
+                pass
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        patcher_run = mock.patch.object(manager_mod.subprocess, "run", side_effect=fake_run)
+        self.addCleanup(patcher_run.stop)
+        patcher_run.start()
+        patcher_ver = mock.patch.object(manager_mod, "engine_version",
+                                        return_value=("1.13.13", (1, 13, 13)))
+        self.addCleanup(patcher_ver.stop)
+        patcher_ver.start()
+        patcher_check = mock.patch.object(TunManager, "check_config",
+                                          return_value=(True, "ok"))
+        self.addCleanup(patcher_check.stop)
+        patcher_check.start()
+
+    def tearDown(self):
+        for x in self.tmp.rglob("*"):
+            if x.is_file():
+                x.unlink()
+        for x in sorted(self.tmp.rglob("*"), reverse=True):
+            if x.is_dir():
+                x.rmdir()
+        self.tmp.rmdir()
+
+
+class TestPreflight(TunCase):
+    def test_no_admin_blocks(self):
+        self.probe.admin = False
+        pre = self.m.preflight(ctx())
+        self.assertFalse(pre["ok"])
+        self.assertIn("admin", pre["failed"])
+
+    def test_no_wintun_blocks(self):
+        self.probe.wintun = ""
+        pre = self.m.preflight(ctx())
+        self.assertFalse(pre["ok"])
+        self.assertIn("wintun", pre["failed"])
+
+    def test_no_outlet_blocks(self):
+        self.probe.listening = set()
+        pre = self.m.preflight(ctx())
+        self.assertFalse(pre["ok"])
+        self.assertIn("outlet", pre["failed"])
+
+    def test_leftover_adapter_blocks(self):
+        self.probe.adapter = True
+        pre = self.m.preflight(ctx())
+        self.assertFalse(pre["ok"])
+        self.assertIn("adapter_clean", pre["failed"])
+
+    def test_all_good(self):
+        pre = self.m.preflight(ctx())
+        self.assertTrue(pre["ok"], pre["failed"])
+        keys = {c["key"] for c in pre["checks"]}
+        self.assertTrue({"admin", "wintun", "engine", "engine_version",
+                         "api_port", "outlet", "adapter_clean"} <= keys)
+
+
+class TestStartStop(TunCase):
+    def test_start_success(self):
+        r = self.m.start(ctx())
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(self.m.st["state"], "running")
+        self.assertEqual(self.m.st["interface"], "proxy-tun")
+        self.assertEqual(len(self.spawned), 1)
+        self.assertIn("run", self.spawned[0]["cmd"])
+        # 生成的配置必须能过官方校验器（真实调用，不是打桩）
+        ok, msg = TunManager.check_config(self.m, self.m.conf_path,
+                                          ctx()["engine"]["exe"])
+        self.assertTrue(ok, msg)
+
+    def test_start_fails_when_no_adapter(self):
+        self.probe.result_adapter = False
+        r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.m.st["state"], "error")
+        self.assertIn("没建出网卡", self.m.st["last_error"])
+
+    def test_start_refuses_when_already_running(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        r2 = self.m.start(ctx())
+        self.assertFalse(r2["ok"])
+        self.assertIn("已在运行", r2["error"])
+
+    def test_bad_config_never_spawns(self):
+        with mock.patch.object(TunManager, "check_config", return_value=(False, "boom")):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.spawned, [])   # 配置被拒时绝不拉起进程
+        self.assertEqual(self.m.st["state"], "error")
+
+    def test_stop_clean(self):
+        self.m.start(ctx())
+        self.probe.adapter = False   # 引擎退出后网卡消失
+        r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+
+    def test_stop_reports_degrated_when_adapter_remains(self):
+        self.probe.sticky = True     # 模拟wintun没卸载：网卡一直留着
+        self.m.start(ctx())
+        # 引擎杀掉了，但网卡还在（异常退出残留）
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertTrue(any("残留" in p or "仍在" in p for p in r["problems"]))
+
+    def test_stop_reports_route_change(self):
+        self.m.start(ctx())
+        self.probe.adapter = False
+        self.probe.routes = [{"gateway": "10.23.0.1", "interface": "proxy-tun", "metric": 5}]
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("默认路由" in p for p in r["problems"]))
+
+    def test_stop_when_off_is_idempotent(self):
+        r = self.m.stop()
+        self.assertTrue(r["ok"])
+        self.assertTrue(r.get("already"))
+
+    def test_state_persists_across_instances(self):
+        self.m.start(ctx())
+        m2 = self.make()
+        self.assertEqual(m2.st["state"], "running")
+        self.assertEqual(m2.st["interface"], "proxy-tun")
+
+
+class TestSwitchAndRecover(TunCase):
+    def test_switch_requires_running(self):
+        r = self.m.switch_outlet("http")
+        self.assertFalse(r["ok"])
+        self.assertIn("未运行", r["error"])
+
+    def test_switch_same_type_is_noop(self):
+        self.m.start(ctx())
+        r = self.m.switch_outlet("socks")
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["changed"])
+
+    def test_switch_api_down_without_restart_gives_hint(self):
+        self.m.start(ctx())
+        r = self.m.switch_outlet("http")
+        self.assertFalse(r["ok"])
+        self.assertIn("受控重启", r.get("hint", ""))
+
+    def test_switch_api_down_with_restart(self):
+        self.m.start(ctx())
+        # 受控重启用的是新出口端点（core.tun_outlet_sync就是这样构造ctx的）
+        r = self.m.switch_outlet("http", restart=True,
+                                 ctx=ctx(outlet={"type": "http", "host": "127.0.0.1",
+                                                 "port": 17890}))
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(self.m.st["outlet"]["type"], "http")
+
+    def test_switch_via_api(self):
+        self.m.start(ctx())
+
+        def fake_api(method, path, body=None, timeout=4.0):
+            return {"now": (body or {}).get("name")} if method == "PUT" else {"now": "http-out"}
+
+        with mock.patch.object(TunManager, "_api", side_effect=fake_api):
+            r = self.m.switch_outlet("http")
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(self.m.st["switches"], 1)
+
+    def test_recover_off_when_engine_dead_and_adapter_gone(self):
+        self.m.start(ctx())
+        self.spawned.clear()        # 模拟进程消失
+        self.probe.adapter = False  # 网卡随之消失
+        m2 = self.make()
+        r = m2.recover()
+        self.assertEqual(r["state"], "off")
+        self.assertFalse(r["problems"])
+
+    def test_recover_degrated_when_adapter_left(self):
+        self.m.start(ctx())
+        self.spawned.clear()        # 进程没了，但网卡还在
+        m2 = self.make()
+        r = m2.recover()
+        self.assertEqual(r["state"], "degraded")
+        self.assertTrue(any("残留" in p for p in r["problems"]))
+
+    def test_recover_adopts_running_engine(self):
+        self.m.start(ctx())
+        m2 = self.make()
+        r = m2.recover()
+        self.assertEqual(r["state"], "running")
+        self.assertTrue(r["adopted"])
+
+
+class TestStatus(TunCase):
+    def test_status_shows_degraded_when_process_gone(self):
+        self.m.start(ctx())
+        self.spawned.clear()
+        s = self.m.status()
+        self.assertEqual(s["state"], "degraded")
+        self.assertFalse(s["running"])
+        self.assertTrue(any("未正常退出" in w for w in s["warnings"]))
+
+    def test_status_off_shape(self):
+        s = self.m.status()
+        for key in ("state", "running", "interface", "adapter_present", "outlet",
+                    "warnings", "routes_now", "history"):
+            self.assertIn(key, s)
+        self.assertEqual(s["state"], "off")
+
+
+if __name__ == "__main__":
+    unittest.main()

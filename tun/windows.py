@@ -1,0 +1,191 @@
+"""Windows网络侧只读探针：权限、wintun驱动、网卡、路由、DNS。
+
+这里**只读**：不增删网卡、不改路由、不改DNS、不写注册表。
+TUN的网卡与路由由sing-box自己创建和回收；本项目只做「检查 + 记录 + 校验回落」，
+避免两套东西同时改路由表导致说不清是谁改坏的。
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+CREATE_NO_WINDOW = 0x08000000
+_SYSWOW = r"C:\Windows\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+_PWSH = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+
+def run(cmd, timeout=15, cwd=None):
+    """跑一条只读命令，返回 (returncode, 文本)。编码按GBK兜底。"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd,
+                           creationflags=CREATE_NO_WINDOW)
+    except Exception as e:  # noqa: BLE001 - 命令不存在或超时都要变成可读结果
+        return 126, f"{type(e).__name__}: {e}"
+    raw = r.stdout or b""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return r.returncode, raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return r.returncode, raw.decode("utf-8", errors="replace")
+
+
+def powershell(script, timeout=20):
+    exe = _SYSWOW if (os.environ.get("PROCESSOR_ARCHITEW6432") and Path(_SYSWOW).is_file()) else _PWSH
+    if not Path(exe).is_file():
+        exe = "powershell"
+    return run([exe, "-NoProfile", "-NonInteractive", "-Command", script], timeout=timeout)
+
+
+def is_admin():
+    """当前进程是否已提权（TUN建网卡必需）。
+
+    管理员组里的普通进程仍会返回False：UAC下「在组里」不等于「有令牌」。
+    """
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def wintun_dll(*dirs):
+    """找wintun.dll：先看给定目录（内核exe所在目录），再看系统PATH。
+
+    sing-box / mihomo / xray的Windows TUN都靠wintun.dll建虚拟网卡，
+    二进制里只有对 "wintun.dll" 的字符串引用（动态加载），不带内嵌副本。
+    """
+    for d in dirs:
+        if not d:
+            continue
+        p = Path(d) / "wintun.dll"
+        if p.is_file():
+            return str(p)
+    for d in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not d:
+            continue
+        p = Path(d) / "wintun.dll"
+        try:
+            if p.is_file():
+                return str(p)
+        except OSError:
+            continue
+    return ""
+
+
+def port_listening(port, host="127.0.0.1", timeout=0.4):
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        s.connect((host, int(port)))
+        return True
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def adapter_exists(name):
+    """网卡是否存在。用netsh（约0.1s）而不用Get-NetAdapter（约3s，模块加载慢）。
+
+    判据只看返回码：同名接口不存在时netsh返回1，存在返回0；
+    不解析「已连接/已启用」这类本地化文本。
+    """
+    rc, _out = run(["netsh", "interface", "show", "interface", f"name={name}"], timeout=8)
+    return rc == 0
+
+
+def adapter_has_address(name, address):
+    """网卡上是否已挂上指定IP（用来确认TUN真的起来了，而不是只建了空网卡）。
+
+    直接在自己的输出里找配置的地址字符串，避免依赖「IP地址」这类中文表头。
+    """
+    rc, out = run(["netsh", "interface", "ipv4", "show", "addresses", f"name={name}"],
+                  timeout=8)
+    if rc != 0:
+        return False
+    want = str(address).split("/")[0].strip()
+    return bool(want) and want in out
+
+
+def adapter_status(name):
+    """网卡是否存在：存在 -> "exists"，不存在 -> ""。是否挂上地址由wait_adapter校验。"""
+    return "exists" if adapter_exists(name) else ""
+
+
+def tun_adapters():
+    """列出名字像TUN的网卡（用于残留检查，只读）。"""
+    rc, out = powershell(
+        "Get-NetAdapter | Where-Object {$_.InterfaceDescription -match 'Wintun|sing-box|TUN'} "
+        "| ForEach-Object {$_.Name + '|' + $_.Status + '|' + $_.InterfaceDescription}")
+    items = []
+    if rc != 0:
+        return items
+    for line in out.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) == 3 and parts[0]:
+            items.append({"name": parts[0], "status": parts[1], "desc": parts[2]})
+    return items
+
+
+_ROUTE_LINE = re.compile(r"^\s*(0\.0\.0\.0)\s+(0\.0\.0\.0)\s+(\S+)\s+(\S+)\s+(\d+)\s*$")
+
+
+def default_v4_routes():
+    """当前IPv4默认路由（0.0.0.0/0）：[{gateway, interface, metric}]，只读。"""
+    rc, out = run(["route", "print", "-4"], timeout=15)
+    if rc != 0:
+        return []
+    routes = []
+    for line in out.splitlines():
+        m = _ROUTE_LINE.match(line)
+        if m:
+            routes.append({"gateway": m.group(3), "interface": m.group(4),
+                           "metric": int(m.group(5))})
+    return routes
+
+
+def dns_servers(adapter_name):
+    """某个网卡上配置的DNS服务器（只在启用前记录一次，用来说明自己没动过DNS）。"""
+    rc, out = powershell(
+        f"(Get-DnsClientServerAddress -InterfaceAlias '{adapter_name}' -AddressFamily IPv4 "
+        f"-ErrorAction SilentlyContinue).ServerAddresses")
+    if rc != 0:
+        return []
+    return [x.strip() for x in out.splitlines() if x.strip()]
+
+
+def active_adapter():
+    """当前有默认路由的那块网卡的别名（用默认路由的接口IP反查）。"""
+    routes = default_v4_routes()
+    if not routes:
+        return ""
+    ip = routes[0]["interface"]
+    rc, out = powershell(
+        f"(Get-NetIPAddress -IPAddress '{ip}' -ErrorAction SilentlyContinue "
+        f"| Select-Object -First 1).InterfaceAlias")
+    return out.strip() if rc == 0 else ""
+
+
+def wait_adapter(name, want_up=True, address="", timeout=12.0):
+    """等网卡出现（并挂上地址）/消失，返回 (ok, 用时秒, 最后状态)。"""
+    t0 = time.time()
+    last = ""
+    while time.time() - t0 < timeout:
+        try:
+            if want_up:
+                ok = adapter_exists(name) and (not address or adapter_has_address(name, address))
+                last = "up" if ok else ("exists" if adapter_exists(name) else "")
+            else:
+                ok = not adapter_exists(name)
+                last = "" if ok else "exists"
+        except Exception as e:  # noqa: BLE001
+            ok, last = False, f"probe-error: {e}"
+        if ok:
+            return True, round(time.time() - t0, 1), last
+        time.sleep(0.4)
+    return False, round(time.time() - t0, 1), last
