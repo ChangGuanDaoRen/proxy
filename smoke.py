@@ -173,7 +173,18 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         ok(False, "读取runtime/state.json", str(e))
 
-    # 4) PAC
+    # 4) PAC（只有当真有东西在用 PAC 时才必须在线：系统代理指向它，或有浏览器对象在跑）
+    pac_needed = True
+    try:
+        st4 = read_json(HERE / "runtime" / "state.json")
+        cfg4 = read_json(HERE / "config.json")
+        active4 = cfg4.get("proxy", {}).get("active_objects") or []
+        pac_needed = bool(st4.get("system_proxy_modified")) or any(
+            a not in ("none", "tun") for a in active4)
+    except Exception:  # noqa: BLE001
+        pac_needed = True
+    if not pac_needed:
+        print("SKIP  PAC 8767（无消费者：系统代理未被本项目修改，也没有浏览器对象）")
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{PAC_PORT}/proxy.pac", timeout=5) as r:
             body = r.read().decode("utf-8", "replace")
@@ -181,7 +192,10 @@ def main() -> int:
         ok(f"PROXY 127.0.0.1:{UNIFIED}" in body, "PAC含统一端口17890")
         ok("FindProxyForURL" in body, "PAC含FindProxyForURL")
     except Exception as e:  # noqa: BLE001
-        ok(False, "PAC服务（8767）", str(e))
+        if pac_needed:
+            ok(False, "PAC服务（8767）", str(e))
+        else:
+            print(f"SKIP  PAC 8767（无消费者，未在线：{e}）")
 
     # 5) 面板
     try:
