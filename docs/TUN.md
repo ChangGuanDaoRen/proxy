@@ -36,7 +36,8 @@
 | 管理员权限 | 建TUN网卡需要令牌 | 启动器`启动面板.cmd`（Win+R`go`）已自动请求UAC提权；`tun.preflight`的`admin`项与面板「面板权限」一栏可确认 |
 | `wintun.dll` | sing-box、mihomo、xray的Windows TUN都靠它建网卡，二进制里只有动态加载引用 | dll放在`kernels\singbox\`（与exe同目录）；架构要与exe一致（本机`sing-box.exe`是 **386**） |
 | 引擎≥1.12 | 配置用了`action=sniff`与`default_domain_resolver` | `sing-box.exe version` |
-| 出口内核在跑 | TUN只是把流量交给`127.0.0.1:17890` | 面板「代理对象」页或`tun.preflight`的`outlet`项 |
+| 出口内核在跑 | TUN只是把流量交给本机的一个socks5/http端口（默认`127.0.0.1:17890`） | 面板「代理对象」页或`tun.preflight`的`outlet`项 |
+| 内核愿意暴露本地入站 | 端口由程序内部决定的内核（psiphon这类）会在启动后自动识别；识别不到就明确报错 | 启用时的`warnings`里会写「已识别本地入站127.0.0.1:N」或「没识别出可用本地代理」 |
 | clash_api端口空闲 | 默认9091（**不用9090**，那是节点池的） | `tun.preflight`的`api_port`项 |
 
 预检命令（面板里点「预检」，或直接调API）：
@@ -104,7 +105,7 @@ API动作（`POST /api/action`）：
   "auto_route": true,
   "strict_route": false,
   "dns_hijack": true,
-  "ipv6": false,
+  "ipv6": true,
   "exclude_private_networks": true,
   "udp": "auto",
   "dns_local": "223.5.5.5",
@@ -125,8 +126,8 @@ API动作（`POST /api/action`）：
 | `auto_route` | 自动加路由 | 关掉后TUN不再接管默认流量，需要你自己写路由 |
 | `strict_route` | 更严格的防泄漏 | 需要时再开，开错会导致本机回环/内网异常 |
 | `dns_hijack` | 劫持53端口并走规则选DNS | 关掉后应用自带DNS的解析不会按规则走 |
-| `ipv6` | 是否接管IPv6 | 关着时IPv6仍走物理网卡（面板会说明） |
-| `udp` | `auto`、`block` | 出口内核UDP不支持或未验证时，`block`会显式拒绝而不是让UDP悄悄丢包 |
+| `ipv6` | 是否接管IPv6（**2026-12-14起默认开启**） | 开着时TUN同时挂`172.19.0.1/30`与`fdfe:dcba:9876::1/126`，v6流量也进规则；宿主没有v6出口时，被代理的v6连接会失败，v4不受影响 |
+| `udp` | `auto`或`block` | 出口内核**明确不支持**UDP时（如naiveproxy），本次启用会自动改成`block`并在`warnings`里说明；「未验证」的仍按原值，只提示风险 |
 | `api_port` | 引擎clash_api端口 | 默认9091；**不要设成9090**（节点池占用） |
 | `default_policy` | 都不命中时 | `proxy`、`direct`、`block` |
 | `use_builtin_rules` | 是否用PAC域名表作内置规则 | 关掉后只剩强制排除层 + 你的规则 |
@@ -172,7 +173,13 @@ API动作（`POST /api/action`）：
 | juicity | `listen` | 有依据 | 未验证 | 未验证 | 可以，属最低证据档 |
 | mieru | `socks5Port` | 有依据 | 不支持 | 未验证 | 可以，UDP存疑 |
 | shadowquic | `inbound.type=socks` | 有依据 | 不支持 | 未验证 | 可以，UDP存疑 |
-| psiphon | 端口由程序内部决定 | 不支持 | 不支持 | 不支持 | **不行**（保持原样单独用） |
+| psiphon | 端口由程序内部决定 | 未验证 | 未验证 | 未验证 | 可以试：启用时先启动它再按实际监听端口握手识别，识别不到就报错（本机未实测） |
+
+准入规则：**只要它肯在本机开一个 socks5 或 http 入站，就能当TUN出口**（TCP 一定可用）；
+UDP 能不能过则完全看它是否支持 SOCKS5 UDP ASSOCIATE，与「它是不是好内核」无关。
+能力表里没登记的新内核不会被判死：按预设声明的入站协议先试，并在警告里标「未验证」。
+端口由程序内部决定的内核（psiphon）走另一条路：先启动，再用 netstat 找出它的监听端口，
+逐个做 SOCKS5 或 HTTP 最小握手，识别到谁的端口就用谁；识别不到就明确报错，绝不猜。
 
 「有依据」= 仓库里的配置文件或官方文档明确写了，但本机没跑过；「实测」= 2026-12-14本机跑过并留有读数。
 面板的适配器矩阵会把每一项的依据原文显示在鼠标悬停里。
@@ -187,10 +194,12 @@ API动作（`POST /api/action`）：
 4. **代理规则**：`curl -s https://www.google.com`应经出口内核出网（引擎日志有connection记录）；
 5. **拦截规则**：加一条`{"action":"block","domain_keyword":["example-block"]}`，请求应立即失败而不是超时；
 6. **DNS**：`nslookup www.google.com`得到的是经代理解析的结果；`nslookup www.baidu.com`走本地DNS；
-7. **局域网**：`ping 192.168.x.x`与`ping 10.23.0.1`仍通；
-8. **热切换**：在「原有内核」页点另一个内核 → TUN状态仍是`running`、`switches`计数 +1（协议变化时）、网卡名与地址不变；
-9. **异常恢复**：任务管理器结束`sing-box.exe` → 面板`tun.status`变`degraded`并给出原因；
-10. **关闭**：点「关闭TUN」→ 状态`off`、`adapter_present=false`、
+7. **IPv6**：`netsh interface ipv6 show addresses name=proxy-tun`里能看到`fdfe:dcba:9876::1`；
+   `curl -6 -s https://ipv6.icanhazip.com`应经出口出网（宿主没有v6出口时这条会失败，属于节点侧问题，不是TUN没接管）；
+8. **局域网**：`ping 192.168.x.x`与`ping 10.23.0.1`仍通；
+9. **热切换**：在「原有内核」页点另一个内核 → TUN状态仍是`running`、`switches`计数 +1（协议变化时）、网卡名与地址不变；
+10. **异常恢复**：任务管理器结束`sing-box.exe` → 面板`tun.status`变`degraded`并给出原因；
+11. **关闭**：点「关闭TUN」→ 状态`off`、`adapter_present=false`、
     `route print -4`的默认路由与启用前的`routes_before`一致。
 
 ## 8. 故障排查
@@ -243,12 +252,13 @@ python smoke.py                             :: 冒烟，含「TUN 配置过官�
 
 本机已验证（2026-12-14）：
 
+- 本地入站识别（真开socket做SOCKS5/HTTP握手）：7个单测；
 - 规则模型、优先级、匹配、PAC转换：23个单测；
 - 配置生成 + **真** `sing-box check`（7种变体 + 全字段规则 + HTTP出口 + 反向验证）：25个单测；
 - 能力矩阵与兼容性结论：13个单测；
 - 状态机、预检、启停回落、恢复、热切换（假探针 + 假进程）：24个单测；
 - core接线（迁移、校验、拒绝、状态、解释）：16个单测；
-- `smoke.py`：31项通过、0项失败（含TUN配置被sing-box校验通过）。
+- 合计141个单测；`smoke.py`：29项通过、0项失败（无PAC消费者时相关项报SKIP）。
 
 **未验证（本机缺管理员令牌与wintun.dll）**：真机建网卡、路由覆盖与回落、进程匹配、
 clash_api热切换、引擎崩溃检测 —— 步骤与判定标准见第7节，请务必按节逐条跑过再算「已验证」。

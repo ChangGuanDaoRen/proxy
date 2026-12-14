@@ -130,7 +130,7 @@ TUN_DEFAULTS = {
     "auto_route": True,
     "strict_route": False,
     "dns_hijack": True,
-    "ipv6": False,
+    "ipv6": True,
     "exclude_private_networks": True,
     "udp": "auto",
     "dns_local": "223.5.5.5",
@@ -1207,9 +1207,13 @@ class Core:
                 return True
         return False
 
-    def start(self, preset_id, apply_scope=True):
+    def start(self, preset_id, apply_scope=True, allow_internal=False):
         """启动内核。apply_scope=False为agent-control桥接模式：只起内核 + 保活PAC，
-        不改系统代理、不拉起/回收浏览器对象、不改active_objects。"""
+        不改系统代理、不拉起/回收浏览器对象、不改active_objects。
+
+        allow_internal=True 只给TUN出口用：允许启动「端口由程序内部决定」的内核
+        （psiphon这类），此时不生成端口副本、不检查统一端口，出口靠启动后的本地入站识别。
+        """
         with self.lock:
             preset = self._preset(preset_id)
             if not preset:
@@ -1219,19 +1223,25 @@ class Core:
                 return {"ok": False, "error": "内核exe路径未填或文件不存在；默认预设应位于kernels\\ 内，请在面板核对路径"}
             port = int(preset.get("port") or self.config["proxy"]["unified_port"])
             protocol = (preset.get("protocol") or "mixed").lower()
-            if protocol == "internal":
-                return {"ok": False, "error": "该内核没有外部配置文件，监听端口由程序内部决定，无法纳入统一端口；请单独启动使用"}
+            internal = protocol == "internal"
+            if internal and not allow_internal:
+                return {"ok": False, "error": "该内核没有外部配置文件，监听端口由程序内部决定，无法纳入统一端口；"
+                                              "若要拿它当TUN出口，请在TUN卡片上启用（会尝试自动识别其本地入站）"}
             if self.st.get("kernel_pid") and proc_info(self.st["kernel_pid"])[1]:
                 return {"ok": False, "error": "已有内核在运行，请先停止或切换"}
-            if self.port_open(port):
+            if not internal and self.port_open(port):
                 owner = self.port_owner(port)
                 return {"ok": False, "error": f"端口 {port} 已被占用（pid={owner['pid']}, exe={owner['exe']}）；按约定拒绝启动、不自动杀进程"}
-            run_copy, changes, warning = self._make_port_copy(preset, port)
-            if run_copy is None:
-                return {"ok": False, "error": warning}
+            if internal:
+                # 没有配置文件可改，端口由它自己决定；不生成端口副本
+                run_copy, changes, warning = "", [], ""
+            else:
+                run_copy, changes, warning = self._make_port_copy(preset, port)
+                if run_copy is None:
+                    return {"ok": False, "error": warning}
             template = preset.get("args_template") or "-c {config}"
             work_dir = resolve_path(preset.get("work_dir")) or str(Path(exe).parent)
-            cmd_text = template.format(port=port, config=str(run_copy), dir=work_dir)
+            cmd_text = template.format(port=port, config=str(run_copy or ""), dir=work_dir)
             args = [p.strip('"').strip("'") for p in shlex.split(cmd_text, posix=False)]
             # mieru这类内核要先apply config再start，两步拆分由预设声明。
             for pre in preset.get("prepare_commands") or []:
@@ -1264,12 +1274,16 @@ class Core:
             # 启停不应抹掉「这份配置是从哪个源站/槽位拉来的」。按预设记录优先，
             # 功能上线前的历史commit用反查补齐，都没有才如实标成本地副本。
             apath = self._active_path(preset)
-            sha = hashlib.sha256(apath.read_bytes()).hexdigest()
+            try:
+                sha = hashlib.sha256(apath.read_bytes()).hexdigest()
+            except Exception:
+                sha = ""      # internal型没有生效配置文件，如实留空
             by_preset = self.st.get("config_sources") or {}
             src = by_preset.get(preset_id) or self._legacy_source_map().get(preset_id)
             if not src:
                 src = "local://active/" + apath.name
             self.st.update({
+                "kernel_port": port if not internal else None,
                 "kernel_pid": proc.pid, "kernel_exe": exe, "kernel_cmd": [exe] + args,
                 "kernel_preset": preset_id, "run_copy": str(run_copy), "started_at": _now(),
                 "protocol": protocol,
@@ -3002,14 +3016,23 @@ class Core:
         if adapter is None:
             return {"ok": False, "error": "没有选中任何内核，无法确定TUN出口"}
         compat = adapter.compat()
+        internal = adapter.local_inbound_hint()
         port = int(adapter.preset.get("port") or (self.config.get("proxy") or {}).get("unified_port") or 17890)
-        endpoint = adapter.preferred_endpoint(port)
-        if endpoint is None:
+        endpoint = None if internal else adapter.preferred_endpoint(port)
+        if endpoint is None and not internal:
             return {"ok": False, "error": f"内核「{adapter.preset.get('label') or adapter.id}」"
                                            f"不提供可用的本地代理入站（{compat['reason']}），无法作为TUN出口；"
                                            f"已保留其原有使用方式",
                     "compat": compat, "preset": adapter.id}
         warns = []
+        if internal:
+            if not ensure_kernel:
+                # 还没有进程就没法看它听哪个端口，这种情况必须说清楚，不能给一个空出口
+                return {"ok": False, "preset": adapter.id,
+                        "error": f"内核「{adapter.preset.get('label') or adapter.id}」的端口由程序内部决定，"
+                                 f"必须先启动它才能识别本地代理端口；请直接在TUN卡片上启用"}
+            warns.append(f"内核「{adapter.preset.get('label') or adapter.id}」的端口由程序内部决定："
+                         f"启动后自动识别它的本地代理端口")
         if ensure_kernel:
             kpid = self.st.get("kernel_pid")
             kalive = bool(kpid) and proc_info(kpid)[1]
@@ -3019,19 +3042,36 @@ class Core:
                     # 换一条线：两条线共用统一端口，必须先把旧的停下
                     self.stop_kernel_only()
                     self._wait_port_free(port)
-                r = self.start(adapter.id, apply_scope=False)
+                r = self.start(adapter.id, apply_scope=False, allow_internal=internal)
                 if not r.get("ok"):
                     return {"ok": False, "error": f"出口内核启动失败：{r.get('error')}",
                             "preset": adapter.id}
                 self.log(f"为TUN启动了出口内核 {adapter.id}（不改系统代理）")
-            if not self._wait_port_open(port):
-                owner = self.port_owner(port) if self.port_open(port) else {}
-                return {"ok": False,
-                        "error": f"出口端口{port}等了12秒仍未监听，TUN不启动（避免接管后无处转发）。"
-                                 f"先看内核日志：{Path(self.st.get('run_copy') or '').name or '未生成副本'}"
-                                 + (f"；端口现被{owner.get('exe')}(pid={owner.get('pid')})占着"
-                                    if owner else ""),
-                        "preset": adapter.id}
+            if internal:
+                det = self._detect_outlet(adapter.id)
+                if not det:
+                    return {"ok": False,
+                            "error": "内核已启动，但没识别出可用的本地代理：它的监听端口里没有能完成"
+                                     "SOCKS5或HTTP握手的（也可能它根本没开本地代理）。TUN不启动。",
+                            "preset": adapter.id}
+                endpoint = {"type": "socks" if det["kind"] == "socks" else "http",
+                            "host": "127.0.0.1", "port": det["port"]}
+                warns.append(f"已识别本地入站 127.0.0.1:{det['port']}（{det['kind']}）")
+            elif not self._wait_port_open(port):
+                det = self._detect_outlet(adapter.id, exclude_ports=(port,))
+                if det:
+                    endpoint = {"type": "socks" if det["kind"] == "socks" else "http",
+                                "host": "127.0.0.1", "port": det["port"]}
+                    warns.append(f"预设端口{port}没通，已按实际监听识别为 127.0.0.1:{det['port']}"
+                                 f"（{det['kind']}）")
+                else:
+                    owner = self.port_owner(port) if self.port_open(port) else {}
+                    return {"ok": False,
+                            "error": f"出口端口{port}等了12秒仍未监听，也没识别出别的本地入站，TUN不启动。"
+                                     f"先看内核日志：{Path(self.st.get('run_copy') or '').name or '未生成副本'}"
+                                     + (f"；端口现被{owner.get('exe')}(pid={owner.get('pid')})占着"
+                                        if owner else ""),
+                            "preset": adapter.id}
         # TUN接管全局流量时，系统代理不应再挂PAC：先把HKCU还原成用户原值
         if self.st.get("system_proxy_modified"):
             self.restore_proxy()
@@ -3039,10 +3079,11 @@ class Core:
         rule_set = self.tun_rule_set(adapter)
         warns += rule_set.get("warnings") or []
         udp = adapter.udp_state()
-        if udp is None:
-            warns.append("出口内核UDP未验证：TUN下UDP可能无法转发（面板不会把它当可用）")
-        elif udp is False:
-            warns.append("出口内核不支持UDP：建议把tun.udp设为block，显式拒绝而不是让它静静丢包")
+        policy, udp_reason = adapter.udp_policy((tun or {}).get("udp"))
+        if udp_reason:
+            warns.append(udp_reason)
+        if policy != (tun or {}).get("udp"):
+            tun = dict(tun or {}, udp=policy)
         engine_exe = resolve_path(tun.get("exe"))
         engine_dir = resolve_path(tun.get("work_dir")) or str(Path(engine_exe).parent)
         ctx = {
@@ -3057,6 +3098,29 @@ class Core:
             "engine": {"exe": engine_exe, "work_dir": engine_dir},
         }
         return ctx
+
+    def _detect_outlet(self, preset_id, exclude_ports=()):
+        """识别内核实际在听的本地代理端口（netstat + SOCKS5/HTTP 最小握手）。
+
+        用于两类情况：预设自己写不出端口（protocol=internal，如 psiphon），
+        以及预设端口没通（内核退了到别的端口）。识别不到就返回 None，绝不瞎猜。
+        """
+        pid = self.st.get("kernel_pid")
+        if not pid or not proc_info(pid)[1]:
+            return None
+        try:
+            from tun import detect as tun_detect
+        except Exception as e:  # noqa: BLE001
+            self.log(f"本地入站识别不可用：{type(e).__name__}: {e}")
+            return None
+        try:
+            hit = tun_detect.find_outlet(int(pid), exclude=exclude_ports)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"本地入站识别失败：{type(e).__name__}: {e}")
+            return None
+        if hit:
+            self.log(f"已识别内核 {preset_id} 的本地入站 127.0.0.1:{hit['port']}（{hit['kind']}）")
+        return hit
 
     def stop_kernel_only(self):
         """只停内核与代理方式的临时副本，不回滚TUN。"""

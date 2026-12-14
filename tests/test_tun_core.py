@@ -161,12 +161,34 @@ class TestTunStatus(CoreTunCase):
         self.assertEqual(st["kernel"]["endpoint"],
                          {"type": "socks", "host": "127.0.0.1", "port": 17890})
 
-    def test_psiphon_cannot_be_outlet(self):
+    def test_psiphon_needs_a_running_process_to_detect_its_port(self):
+        """psiphon 端口由程序内部决定：没启动它之前给不出出口，这是一条硬边界。"""
         c = self.make()
         c.st["selected_kernel"] = "psiphon"
         ctx = c.tun_ctx(ensure_kernel=False)
         self.assertFalse(ctx["ok"])
-        self.assertIn("本地代理入站", ctx["error"])
+        self.assertIn("必须先启动", ctx["error"])
+
+    def test_psiphon_outlet_is_resolved_by_detection_when_running(self):
+        """启动后按实际监听端口识别；识别到就用它当出口（这里用桩替身）。"""
+        c = self.make()
+        c.st["selected_kernel"] = "psiphon"
+        with mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 9}), \
+                mock.patch.object(core.Core, "_detect_outlet",
+                                  return_value={"port": 51234, "kind": "socks"}):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertTrue(ctx.get("ok"), ctx.get("error"))
+        self.assertEqual(ctx["outlet"], {"type": "socks", "host": "127.0.0.1", "port": 51234})
+        self.assertTrue(any("已识别本地入站" in w for w in ctx["warnings"]))
+
+    def test_detection_failure_is_reported_not_guessed(self):
+        c = self.make()
+        c.st["selected_kernel"] = "psiphon"
+        with mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 9}), \
+                mock.patch.object(core.Core, "_detect_outlet", return_value=None):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertFalse(ctx.get("ok"))
+        self.assertIn("没识别出", ctx["error"])
 
     def test_state_includes_tun(self):
         c = self.make()

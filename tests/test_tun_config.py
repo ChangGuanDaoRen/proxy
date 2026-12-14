@@ -39,7 +39,7 @@ class TestNormalize(unittest.TestCase):
         self.assertEqual(tun["address"], "172.19.0.1/30")
         self.assertEqual(tun["stack"], "mixed")
         self.assertTrue(tun["auto_route"])
-        self.assertFalse(tun["ipv6"])
+        self.assertTrue(tun["ipv6"])      # 2026-12-14 起默认接管 IPv6
         self.assertEqual(tun["api_port"], 9091)
 
     def test_bad_address(self):
@@ -69,7 +69,8 @@ class TestStructure(unittest.TestCase):
     def test_tun_inbound(self):
         ib = self.cfg["inbounds"][0]
         self.assertEqual(ib["type"], "tun")
-        self.assertEqual(ib["address"], ["172.19.0.1/30"])
+        self.assertEqual(ib["address"][0], "172.19.0.1/30")
+        self.assertTrue(ib["address"][1].startswith("fdfe:"))   # 默认同时接管 IPv6
         self.assertTrue(ib["auto_route"])
         self.assertNotIn("sniff", ib)   # 1.11起legacy字段被移除，嗅探改走route action
 
@@ -132,11 +133,15 @@ class TestStructure(unittest.TestCase):
         self.assertEqual(r["server"], "local-dns")
         self.assertTrue(any(".baidu.com" in s for s in r["domain_suffix"]))
 
-    def test_ipv6_opt_in(self):
-        self.assertEqual(len(build()["inbounds"][0]["address"]), 1)
-        cfg6 = build({"ipv6": True})
-        self.assertEqual(len(cfg6["inbounds"][0]["address"]), 2)
-        self.assertEqual(cfg6["dns"]["strategy"], "prefer_ipv4")
+    def test_ipv6_taken_over_by_default(self):
+        """2026-12-14 起默认接管 IPv6：v4 与 v6 两个地址都挂在 TUN 上。"""
+        cfg = build()
+        self.assertEqual(len(cfg["inbounds"][0]["address"]), 2)
+        self.assertTrue(any(":" in a for a in cfg["inbounds"][0]["address"]))
+        off = build({"ipv6": False})
+        self.assertEqual(len(off["inbounds"][0]["address"]), 1)
+        self.assertEqual(off["dns"]["strategy"], "ipv4_only")
+        self.assertEqual(cfg["dns"]["strategy"], "prefer_ipv4")
 
     def test_udp_block_adds_reject(self):
         cfg = build({"udp": "block"})

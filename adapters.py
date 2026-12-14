@@ -168,14 +168,16 @@ CAPABILITY_TABLE = {
         "as_of": "2026-12-14",
         "version": "psiphon3.exe 2025-06-04构建",
         "caps": {
-            "tcp": ("unsupported", "无外部配置文件，监听端口由程序内部决定，无法纳入统一端口"),
-            "socks5": ("unsupported", "同上"),
-            "http": ("unsupported", "同上"),
-            "socks5_udp": ("unsupported", "同上"),
+            "tcp": ("unverified", "无外部配置文件，端口由程序内部决定；启动后由本项目的"
+                                  "本地入站识别（netstat + SOCKS5/HTTP 握手）判定，尚未实测"),
+            "socks5": ("unverified", "同上：二进制里查不到 socks 字样，只能运行时握手确认"),
+            "http": ("unverified", "同上"),
+            "socks5_udp": ("unverified", "未实测"),
             "ipv4": ("unverified", "未实测"),
             "ipv6": ("unverified", "未实测"),
         },
-        "note": "保持原样单独使用；不接入TUN，也不静默换成别的内核",
+        "note": "不读外部配置；TUN 会在它启动后自动识别其本地代理端口，识别不到就明确报错，"
+                "不会静默换成别的内核",
     },
 }
 
@@ -215,13 +217,46 @@ class KernelAdapter:
         return st in at_least
 
     def preferred_endpoint(self, port=None):
-        """给TUN用的本地端点：优先socks5（能带UDP），否则http；都不行返回None。"""
+        """给TUN用的本地端点：优先socks5（能带UDP），否则http。
+
+        三轮判定，一轮比一轮宽松，目的是「别因为没登记就把一个能用的内核判死」：
+        1. 能力表里明确 socks5 可用 → socks；
+        2. 能力表里明确 http 可用 → http；
+        3. 能力表没有这项（新内核）或都是未验证 → 按预设声明的入站协议试。
+        返回 None 只留给「能力表明确写了它没有本地入站」的情况。
+        """
         port = int(port or self.preset.get("port") or 17890)
         if self.has("socks5"):
             return {"type": "socks", "host": "127.0.0.1", "port": port}
         if self.has("http"):
             return {"type": "http", "host": "127.0.0.1", "port": port}
+        caps = self.capabilities()
+        if all(caps.get(k, {}).get("status") == "unsupported" for k in ("socks5", "http")):
+            return None
+        if self.protocol in ("mixed", "socks5"):
+            return {"type": "socks", "host": "127.0.0.1", "port": port}
+        if self.protocol == "http":
+            return {"type": "http", "host": "127.0.0.1", "port": port}
         return None
+
+    def udp_policy(self, requested="auto"):
+        """这一档出口该怎么处理 UDP。
+
+        出口明确不支持 UDP 时不再交给内核去悄悄丢包，而是让 TUN 显式拒绝，
+        用户一眼能看出「UDP 走不了」；未验证的仍按请求值，但会带警告。
+        返回 (policy, reason)；reason 为空表示无需提示。
+        """
+        state = self.udp_state()
+        if state is False:
+            return "block", ("出口内核明确不支持 SOCKS5 UDP：本次TUN会把UDP显式拒绝，"
+                             "TCP 不受影响")
+        if state is None:
+            return str(requested or "auto"), "出口内核的 UDP 能力未验证：UDP 可能不通"
+        return str(requested or "auto"), ""
+
+    def local_inbound_hint(self):
+        """预设自己写不出端口时（protocol=internal）说明要靠运行时识别。"""
+        return self.protocol == "internal"
 
     def get_local_endpoint(self):
         return self.preferred_endpoint()
@@ -327,7 +362,9 @@ class KernelAdapter:
             "endpoint": self.get_local_endpoint(),
             "udp": self.udp_state(),
             "compat": compat,
-            "tun_eligible": compat["key"] in ("full", "partial"),
+            # 端口由程序内部决定的内核（psiphon 这类）也允许「试一试」：
+            # TUN 会先把它启动起来，再按实际监听端口握手识别，识别不到才报错。
+            "tun_eligible": compat["key"] in ("full", "partial") or self.local_inbound_hint(),
         }
 
 

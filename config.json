@@ -9,7 +9,7 @@
   },
   "proxy": {
     "unified_port": 17890,
-    "scope": "none",
+    "scope": "browser",
     "browser": {
       "path": "",
       "user_data_dir": "",
@@ -33,8 +33,21 @@
         "builtin": true
       }
     ],
-    "objects": [],
-    "active_objects": []
+    "objects": [
+      {
+        "id": "obj-20261214-134632",
+        "name": "调试edge",
+        "kind": "browser",
+        "path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "profile": "C:\\tools\\agent-browser\\profiles\\edge",
+        "proxy_server": "",
+        "extra_args": "",
+        "home_url": "about:blank"
+      }
+    ],
+    "active_objects": [
+      "obj-20261214-134632"
+    ]
   },
   "kernels": [
     {
@@ -545,7 +558,7 @@
     "auto_route": true,
     "strict_route": false,
     "dns_hijack": true,
-    "ipv6": false,
+    "ipv6": true,
     "exclude_private_networks": true,
     "udp": "auto",
     "dns_local": "223.5.5.5",

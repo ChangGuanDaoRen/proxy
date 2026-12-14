@@ -83,12 +83,33 @@ class TestAdapterBehaviour(unittest.TestCase):
         self.assertEqual(a.preferred_endpoint(1234)["type"], "http")
         self.assertEqual(a.compat()["key"], "partial")
 
-    def test_psiphon_unsupported(self):
+    def test_psiphon_tried_via_runtime_detection(self):
+        """psiphon 写不出端口：不再判死，改成「启动后识别本地入站」，但绝不当成已验证可用。"""
         a = adapters.KernelAdapter(kern("psiphon", proto="internal"))
-        self.assertIsNone(a.preferred_endpoint())
+        self.assertIsNone(a.preferred_endpoint())      # 预设层面给不出端点
         self.assertIsNone(a.get_local_endpoint())
-        self.assertEqual(a.compat()["key"], "unsupported")
-        self.assertFalse(a.describe()["tun_eligible"])
+        self.assertNotEqual(a.compat()["key"], "full")
+        self.assertTrue(a.local_inbound_hint())        # 需要运行时识别
+        self.assertTrue(a.describe()["tun_eligible"])
+
+    def test_unregistered_kernel_falls_back_to_declared_protocol(self):
+        """新加的内核还没登记能力表时，按预设声明的协议试，不要直接拒绝。"""
+        a = adapters.KernelAdapter(kern("brand-new2", proto="mixed"))
+        self.assertEqual(a.preferred_endpoint(1234)["type"], "socks")
+        b = adapters.KernelAdapter(kern("brand-new3", proto="http"))
+        self.assertEqual(b.preferred_endpoint(1234)["type"], "http")
+
+    def test_udp_policy_blocks_when_outlet_cannot_do_udp(self):
+        naive = adapters.KernelAdapter(kern("naiveproxy", proto="socks5"))
+        policy, reason = naive.udp_policy("auto")
+        self.assertEqual(policy, "block")
+        self.assertIn("显式拒绝", reason)
+        sb = adapters.KernelAdapter(kern("singbox"))
+        self.assertEqual(sb.udp_policy("auto"), ("auto", ""))
+        h2 = adapters.KernelAdapter(kern("hysteria2", proto="socks5"))
+        policy2, reason2 = h2.udp_policy("auto")
+        self.assertEqual(policy2, "auto")
+        self.assertIn("未验证", reason2)
 
     def test_unknown_kernel_defaults_to_unverified(self):
         a = adapters.KernelAdapter(kern("brand-new", proto="mixed"))

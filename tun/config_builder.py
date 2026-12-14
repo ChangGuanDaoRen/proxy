@@ -70,7 +70,7 @@ def _tun_defaults(tun_cfg):
         "auto_route": bool(cfg.get("auto_route", True)),
         "strict_route": bool(cfg.get("strict_route", False)),
         "dns_hijack": bool(cfg.get("dns_hijack", True)),
-        "ipv6": bool(cfg.get("ipv6", False)),
+        "ipv6": bool(cfg.get("ipv6", True)),
         "exclude_private_networks": bool(cfg.get("exclude_private_networks", True)),
         "udp": str(cfg.get("udp") or "auto").lower(),
         "dns_local": str(cfg.get("dns_local") or "223.5.5.5"),

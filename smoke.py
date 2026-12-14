@@ -104,6 +104,8 @@ def main() -> int:
             f.write_text(cb.dumps(cfg_tun), encoding="utf-8")
             r = subprocess.run([str(sb), "check", "-c", str(f)], capture_output=True,
                                text=True, timeout=60)
+            ok(any(":" in a for a in cfg_tun["inbounds"][0]["address"]),
+               "生成的TUN配置含IPv6地址", str(cfg_tun["inbounds"][0]["address"]))
             ok(r.returncode == 0, "生成的TUN配置通过sing-box check",
                (r.stdout or "") + (r.stderr or ""))
             for x in tmp.glob("*"):
@@ -120,6 +122,7 @@ def main() -> int:
         ok(isinstance(tun_cfg.get("enabled"), bool), "tun.enabled是布尔值")
         ok(int(tun_cfg.get("api_port") or 0) != 9090,
            "TUN引擎的clash_api端口避开节点池的9090", str(tun_cfg.get("api_port")))
+        ok(bool(tun_cfg.get("ipv6")), "tun.ipv6默认开启（IPv6也接管）", str(tun_cfg.get("ipv6")))
     except Exception as e:  # noqa: BLE001
         ok(False, "读取config.json的tun段", str(e))
 
