@@ -187,9 +187,15 @@ class TunManager:
         ok_ver = bool(tuple_ver) and tuple_ver >= MIN_VERSION
         add("engine_version", ok_ver,
             f"{ver or '读不到版本'}（需要 ≥ {'.'.join(map(str, MIN_VERSION))}）")
+        # TUN 正在跑时，9091 与 proxy-tun 本来就是它自己在用：那不是「残留/冲突」，
+        # 预检不能把自家运行中的占用报成失败（否则面板一开着TUN就满屏红）。
+        running = (str(self.st.get("state") or "") == "running"
+                   and _proc_alive(self.st.get("pid")))
         port_busy = self.probe.port_listening(api_port)
-        add("api_port", not port_busy,
-            f"{api_port} 可用" if not port_busy else f"{api_port} 已被占用（可能是另一个TUN实例或面板）")
+        add("api_port", (not port_busy) or running,
+            f"{api_port} 可用" if not port_busy else
+            (f"{api_port} 是本项目TUN引擎在用（运行中占用，正常）" if running
+             else f"{api_port} 已被占用（可能是另一个TUN实例或面板）"))
         if with_outlet:
             outlet_ok = bool(outlet.get("port")) and self.probe.port_listening(int(outlet["port"]))
             add("outlet", outlet_ok,
@@ -200,8 +206,10 @@ class TunManager:
             gone, detail = self._disable_stale_adapter(iface)
             add("adapter_clean", gone, detail if gone else f"网卡 {iface} 残留且禁用失败：{detail}")
         else:
-            add("adapter_clean", not left,
-                "无残留网卡" if not left else f"网卡 {iface} 正被本项目的引擎使用")
+            add("adapter_clean", (not left) or running,
+                "无残留网卡" if not left else
+                (f"网卡 {iface} 是当前TUN引擎正在用的（运行中，正常）" if running
+                 else f"网卡 {iface} 正被本项目的引擎使用"))
         svc = {}
         try:
             svc = self.probe.wintun_service_state()

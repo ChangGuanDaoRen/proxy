@@ -332,6 +332,24 @@ class TestStartRollback(CoreHarness):
         self.assertTrue(c.st.get("system_proxy_modified"))        # 失败发生在还原之前，原值不动
 
 
+class TestPreflightWhileRunning(CoreHarness):
+    def test_api_port_and_adapter_occupied_by_own_engine_pass(self):
+        m = TunManager(self.tmp, probe=self.probe)
+        m.st = {"state": "running", "pid": 4242, "interface_name": "proxy-tun"}
+        self.probe.listening = {9091}
+        self.probe.adapter = True
+        with mock.patch.object(manager_mod, "_proc_alive", lambda pid: int(pid) == 4242):
+            r = m.preflight_static({
+                "tun": {"api_port": 9091, "interface_name": "proxy-tun", "address": "172.19.0.1/30"},
+                "engine": {"exe": "", "work_dir": ""},
+                "outlet": {"port": 17890}})
+        checks = {c["key"]: c for c in r["checks"]}
+        self.assertTrue(checks["api_port"]["ok"], checks["api_port"]["detail"])
+        self.assertIn("运行中", checks["api_port"]["detail"])
+        self.assertTrue(checks["adapter_clean"]["ok"], checks["adapter_clean"]["detail"])
+        self.assertIn("运行中", checks["adapter_clean"]["detail"])
+
+
 class TestStopGuard(CoreHarness):
     def test_core_stop_aborts_when_tun_cannot_close(self):
         c = self.make()
