@@ -69,6 +69,7 @@ POST /api/action  {"action":"tun.preflight"}
 | **启用TUN** | 还原系统代理 → 按需拉起出口内核 → 启动接管引擎 → 校验网卡与默认路由 |
 | **关闭TUN** | 停引擎 → 等网卡消失 → 比对默认路由是否回到启用前，不一致就写`degraded`并列问题 |
 | **适配器矩阵** | 每个内核的TCP、SOCKS5、HTTP、SOCKS5 UDP、IPv4、IPv6状态与依据 |
+| **清理上次残留** | 停残留引擎、禁残留网卡、核对默认路由，把状态复位成`off`（等价于`tun.recover`） |
 
 关闭同理：停引擎 → 等网卡消失 → 比对默认路由是否回到启用前 → 只有确实回落到`off`
 才算成功，否则状态写成`degraded`并列出问题。启用时会先还原系统代理（HKCU回到你原本的值），
@@ -83,6 +84,7 @@ API动作（`POST /api/action`）：
 | `tun.enable` | `on: bool` | 启停并记住意图（只改`tun.enabled`，不动代理对象选择） |
 | `tun.start`、`tun.stop` | `preset_id?`、`reason?` | 只切运行时，不写配置 |
 | `tun.outlet` | `preset_id?` | 出口内核换了以后同步（端点不变则什么都不做） |
+| `tun.recover` | — | 收拾上次残留（停引擎、禁网卡、核对路由）并复位成`off` |
 | `tun.explain` | `conn: {domain,ip,port,network,process_name}` | 解释一条连接会被分到哪 |
 | `tun.adapters` | — | 兼容性矩阵 |
 
@@ -224,8 +226,9 @@ UDP 能不能过则完全看它是否支持 SOCKS5 UDP ASSOCIATE，与「它是�
 |---|---|
 | 正常关闭 | 停引擎 → 等网卡消失（最多12s）→ 比对默认路由 → 一致才写`off` |
 | 引擎异常退出 | 面板轮询时发现进程不在 → 状态`degraded` + 原因；**不会**显示「运行中」 |
-| 网卡残留 | `degraded`，`last_error`里给出`netsh interface show interface name=...`的排查命令；不自动删网卡（删错比留着更难恢复） |
-| 面板崩溃或被强杀 | 下次启动`tun.recover()`：进程还在就接管状态；进程没了就比对网卡与默认路由，一致写`off`，不一致写`degraded` |
+| 网卡残留 | 自动尝试`netsh interface set interface admin=disable`（可逆、不删设备），禁用成功即回`off`；禁不掉才留`degraded`并把该执行的命令写进`last_error` |
+| 面板崩溃或被强杀 | 下次启动`tun.recover()`：进程还在就接管状态；进程没了就**自动收拾**（停残留引擎、禁残留网卡、核对默认路由）回到`off`，收拾不干净才写`degraded` |
+| 上次失败后想重来 | 直接点TUN卡片：`start()`会先清理现场再启动；也可点「清理上次残留」或调`tun.recover` |
 | 系统重启 | 面板起来后同上判定。**不会自动启用TUN**（避免在没管理员令牌的会话里反复失败） |
 | 配置生成/校验失败 | 直接返回错误，不拉起进程，不改任何网络状态 |
 | 出口内核起不来 | 在`tun_ctx`阶段就返回错误，TUN不会启动（避免「接管了却无处转发」） |
