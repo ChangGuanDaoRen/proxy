@@ -714,7 +714,9 @@ async function tunEnable(on) {
   const r = await api("tun.enable", { on: !!on });
   tunOut(r);
   if (r.ok) toast(on ? "TUN已接管" : "TUN已关闭");
-  else toast("失败：" + (r.error || (r.failed || []).join(" / ") || "未知"));
+  else if (r.retry && r.retry.scheduled) {
+    toast("首次建卡失败（Wintun驱动冷启动），10秒后自动重试一次，别重复点");
+  } else toast("失败：" + (r.error || (r.failed || []).join(" / ") || "未知"));
   refreshState();
 }
 

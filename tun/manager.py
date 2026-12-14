@@ -186,6 +186,15 @@ class TunManager:
         else:
             add("adapter_clean", not left,
                 "无残留网卡" if not left else f"网卡 {iface} 正被本项目的引擎使用")
+        svc = {}
+        try:
+            svc = self.probe.wintun_service_state()
+        except Exception:
+            pass
+        add("wintun_service", True,
+            (svc.get("detail") or "读不到驱动状态")
+            + ("；驱动已停止：首次建卡要 20~30 秒" if str(svc.get("status")).lower() == "stopped" else ""),
+            required=False)
         add("address", bool(addr), addr)
         failed = [c for c in checks if c["required"] and not c["ok"]]
         return {"ok": not failed, "checks": checks,

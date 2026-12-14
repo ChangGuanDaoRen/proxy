@@ -123,6 +123,27 @@ class TestStructure(unittest.TestCase):
         self.assertEqual(self.cfg["experimental"]["clash_api"]["external_controller"],
                          "127.0.0.1:9091")
 
+    def test_fakeip_defaults_on(self):
+        """被代理的域名默认给假地址：这样一定是「按域名」出网，由节点解析。"""
+        cfg = build()
+        tags = {x["tag"]: x for x in cfg["dns"]["servers"]}
+        self.assertIn("fakeip", tags)
+        self.assertEqual(tags["fakeip"]["type"], "fakeip")
+        self.assertEqual(tags["fakeip"]["inet4_range"], "198.18.0.0/15")
+        self.assertEqual(tags["fakeip"]["inet6_range"], "2001:2::/48")
+        self.assertEqual(cfg["dns"]["rules"][-1],
+                         {"query_type": ["A", "AAAA"], "server": "fakeip"})
+        self.assertTrue(cfg["dns"]["independent_cache"])
+
+    def test_fakeip_can_be_disabled(self):
+        cfg = build({"fakeip": False})
+        self.assertNotIn("fakeip", [x["tag"] for x in cfg["dns"]["servers"]])
+        self.assertNotIn({"query_type": ["A", "AAAA"], "server": "fakeip"}, cfg["dns"]["rules"])
+
+    def test_bad_fakeip_range_rejected(self):
+        with self.assertRaises(cb.ConfigError):
+            cb.validate({"fakeip": True, "fakeip_v4": "not-a-cidr"})
+
     def test_remote_dns_defaults_to_dot(self):
         """远端DNS默认走DoT：实测纯UDP经socks中继时AAAA查询超时，DoT的A与AAAA都正常。"""
         cfg = build()

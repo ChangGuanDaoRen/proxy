@@ -78,6 +78,13 @@ def _tun_defaults(tun_cfg):
         # 远端 DNS 的传输方式。默认 tls（DoT，853）：实测纯 UDP 走 socks 中继时
         # AAAA 查询会超时（A 正常），而 DoT 经同一个出口 A 与 AAAA 都正常。
         "dns_remote_type": str(cfg.get("dns_remote_type") or "tls").lower(),
+        # FakeIP：被代理的域名在 DNS 层返回 198.18.0.0/15 之类的假地址，
+        # 应用连假地址时 sing-box 用「真实域名」去匹配规则、并把域名交给出口内核，
+        # 由节点侧解析。实测必要性：TUN 若按本地解析出的 IP 拨号，节点连这些 IP
+        # 会被断（google SSL EOF），而把域名交给节点就正常。
+        "fakeip": bool(cfg.get("fakeip", True)),
+        "fakeip_v4": str(cfg.get("fakeip_v4") or "198.18.0.0/15"),
+        "fakeip_v6": str(cfg.get("fakeip_v6") or "2001:2::/48"),
         "api_port": _int_field(cfg, "api_port", 9091),
         "default_policy": str(cfg.get("default_policy") or "proxy").lower(),
     }
@@ -117,6 +124,12 @@ def validate(tun_cfg):
         raise ConfigError("tun.mtu必须在576-9000")
     if tun["dns_remote_type"] not in ("tls", "udp", "https"):
         raise ConfigError(f"tun.dns_remote_type 只能是 tls、udp、https，实际 {tun['dns_remote_type']}")
+    if tun["fakeip"]:
+        for key in ("fakeip_v4", "fakeip_v6"):
+            try:
+                ipaddress.ip_network(tun[key], strict=False)
+            except ValueError as e:
+                raise ConfigError(f"tun.{key}={tun[key]} 不是合法网段：{e}") from e
     if not str(tun["interface_name"]).strip():
         raise ConfigError("tun.interface_name不能为空")
     for key in ("dns_local", "dns_remote"):
@@ -198,11 +211,22 @@ def to_dns_block(rule_set, tun, outlet):
     block = list(_list(tun.get("dns_block") or []))
     if block:
         dns_rules.append({"domain_suffix": block, "action": "reject"})
+    fake = None
+    if tun.get("fakeip", True):
+        fake = {"tag": "fakeip", "type": "fakeip",
+                "inet4_range": tun.get("fakeip_v4") or "198.18.0.0/15"}
+        if tun.get("ipv6"):
+            fake["inet6_range"] = tun.get("fakeip_v6") or "2001:2::/48"
+        # 直连域名先走 local-dns（要真实 IP 才能直连），其余 A/AAAA 一律给假地址，
+        # 这样被代理的流量一定是「按域名」出去的，节点侧解析、节点侧决定 IP。
+        dns_rules = dns_rules + [{"query_type": ["A", "AAAA"], "server": "fakeip"}]
+    servers = [local, remote] + ([fake] if fake else [])
     out_type = "socks" if outlet["type"] == "socks" else "http"
     dns = {
-        "servers": [local, remote],
+        "servers": servers,
         "rules": dns_rules,
         "final": "remote-dns",
+        "independent_cache": bool(fake),
         "strategy": "ipv4_only" if not tun.get("ipv6") else "prefer_ipv4",
     }
     if out_type:

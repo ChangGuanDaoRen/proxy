@@ -136,6 +136,9 @@ TUN_DEFAULTS = {
     "dns_local": "223.5.5.5",
     "dns_remote": "8.8.8.8",
     "dns_remote_type": "tls",
+    "fakeip": True,
+    "fakeip_v4": "198.18.0.0/15",
+    "fakeip_v6": "2001:2::/48",
     "api_port": 9091,
     "default_policy": "proxy",
     "rules": [],
@@ -3257,6 +3260,10 @@ class Core:
         on = bool(on)
         r = self.tun_start(preset_id) if on else self.tun_stop("关闭TUN模式")
         if not r.get("ok"):
+            if on and r.get("retryable"):
+                # 驱动冷启动：替用户自动再试一次，免得点一次失败就得再点一次
+                r["retry"] = self._tun_retry_later(10.0, preset_id)
+                self.log("首次建卡失败（可重试），已安排10秒后自动重试一次")
             return r
         with self.lock:
             cfg = json.loads(json.dumps(self.config))

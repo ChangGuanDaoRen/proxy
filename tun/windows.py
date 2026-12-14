@@ -129,6 +129,21 @@ def disable_adapter(name):
     return rc == 0, (out.strip() or f"rc={rc}")
 
 
+def wintun_service_state():
+    """Wintun 驱动服务状态（只读）。
+
+    实测：一次 TUN 会话结束后驱动会回到 Stopped（exit 31），下一次建卡要
+    20~30 秒才就绪。把状态摆出来，排错时一眼能看出「是驱动还没起来」。
+    """
+    rc, out = powershell("$s=Get-Service wintun -ErrorAction SilentlyContinue;"
+                         "if($s){$s.Status.ToString() + '|' + $s.StartType.ToString()}")
+    if rc != 0 or "|" not in out:
+        return {"status": "", "start_type": "", "detail": out.strip()}
+    status, start_type = out.strip().split("|", 1)
+    return {"status": status.strip(), "start_type": start_type.strip(),
+            "detail": f"{status.strip()}（{start_type.strip()}）"}
+
+
 def tun_adapters():
     """列出名字像TUN的网卡（用于残留检查，只读）。"""
     rc, out = powershell(
