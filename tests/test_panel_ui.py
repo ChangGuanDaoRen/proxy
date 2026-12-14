@@ -199,6 +199,82 @@ class TestTerminology(unittest.TestCase):
         self.assertIn("已关闭", APP)
         self.assertIn("关闭代理", APP)
 
+class TestFinalPanelStructure(unittest.TestCase):
+    def test_panel_ids_are_unique(self):
+        ids = re.findall(r'\bid="([^"]+)"', PANEL)
+        dup = sorted({x for x in ids if ids.count(x) > 1})
+        self.assertEqual(dup, [], f"panel.html 存在重复 id: {dup}")
+
+    def test_modals_have_dialog_semantics(self):
+        for mid in ("tun-backdrop", "obj-backdrop", "addnode-backdrop", "confirm-backdrop"):
+            start = PANEL.index('id="' + mid + '"')
+            block = PANEL[start:start + 700]
+            self.assertIn('class="modal"', block, mid)
+            self.assertIn('role="dialog"', block, mid)
+            self.assertIn('aria-modal="true"', block, mid)
+            self.assertIn('aria-labelledby="', block, mid)
+            self.assertIn('tabindex="-1"', block, mid)
+
+    def test_modals_are_outside_app_shell_for_inert_background(self):
+        shell_end = PANEL.index("<!-- TUN 启用 / 关闭确认")
+        self.assertLess(PANEL.index('id="app-shell"'), shell_end)
+        for mid in ("tun-backdrop", "obj-backdrop", "addnode-backdrop", "confirm-backdrop"):
+            self.assertGreater(PANEL.index('id="' + mid + '"'), shell_end, mid)
+
+    def test_proxy_diag_card_and_actions_exist(self):
+        ids = panel_ids().ids
+        for want in ("proxy-diag", "proxy-diag-note", "proxy-fix-btn", "proxy-restore-btn",
+                     "status-stale"):
+            self.assertIn(want, ids, want)
+        self.assertIn("关闭失效本地代理", PANEL)
+        self.assertIn("恢复修改前的系统代理", PANEL)
+        self.assertIn("只读检测，不会自动修改", PANEL)
+
+    def test_add_node_modal_replaces_prompt(self):
+        self.assertNotIn("prompt(", APP)
+        ids = panel_ids().ids
+        for want in ("addnode-backdrop", "addnode-uri", "addnode-error", "addnode-status", "addnode-ok"):
+            self.assertIn(want, ids, want)
+        block = PANEL[PANEL.index('id="addnode-backdrop"'):PANEL.index('id="confirm-backdrop"')]
+        self.assertIn("<textarea", block)
+        for proto in ("vmess://", "vless://", "trojan://", "ss://"):
+            self.assertIn(proto, block, proto)
+        body = js_function("submitAddNode")
+        self.assertIn("showAddNodeMsg", body)
+        self.assertIn("解析中", body)
+        self.assertIn("已加入", body)
+
+    def test_dynamic_controls_carry_lock_and_aria_state(self):
+        node_row = js_function("nodeRow")
+        for token in ('data-lock="nodes"', 'saveNode(', 'delNode(', 'useNode('):
+            self.assertIn(token, node_row, token)
+        self.assertIn('aria-pressed="', APP)
+        self.assertIn('data-lock="objects"', APP)
+        self.assertIn('data-lock-merge="1"', APP)
+        self.assertIn("data-focus-key", APP)
+        # 节点保存/删除必须走统一协调器
+        self.assertIn('runOp("保存节点设置"', APP)
+        self.assertIn('runOp("删除节点"', APP)
+
+    def test_get_state_fail_does_not_clear_state(self):
+        self.assertNotIn("renderOffline", APP)
+        self.assertIn("onStateFailure", APP)
+        body = js_function("onStateFailure")
+        self.assertIn("状态暂时不可用", body)
+        self.assertNotIn("active_objects = []", body)
+        self.assertNotIn("系统代理已还原", body)
+        self.assertNotIn("服务未连接 · 代理已关闭", body)
+
+    def test_docs_permissions_are_consistent(self):
+        docs = (ROOT / "README.md").read_text(encoding="utf-8")
+        tun_doc = (ROOT / "docs" / "TUN.md").read_text(encoding="utf-8")
+        self.assertNotIn("普通权限下的面板只能跑系统代理与PAC", docs)
+        self.assertIn("启动面板-普通权限.cmd", docs)
+        self.assertIn("不请求 UAC", docs)
+        self.assertIn("启动面板-普通权限.cmd", tun_doc)
+        self.assertIn("不请求UAC", tun_doc)
+        self.assertIn("TUN必须具有管理员权限", tun_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

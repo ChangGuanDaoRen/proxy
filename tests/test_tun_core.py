@@ -125,6 +125,10 @@ class CoreTunCase(unittest.TestCase):
         # 绝不允许测试写真实 HKCU：2026-12-14 踩过——某条用例把 proxy_original 设成
         # 127.0.0.1:8080，restore_proxy 真写进了注册表，用户浏览器因此三次整页报错。
         for patcher in (
+            mock.patch.object(core.Core, "_read_proxy_fields",
+                              staticmethod(lambda: {"enable": 0, "server": "", "autoconfig": "",
+                                                   "has_enable": True, "has_server": False,
+                                                   "has_autoconfig": False})),
             mock.patch.object(core.Core, "_write_proxy",
                               staticmethod(lambda *a, **k: None)),
             mock.patch.object(core.Core, "start",

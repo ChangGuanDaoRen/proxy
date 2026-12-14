@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tests" / "ui_objects_test.mjs"
+COORD_SCRIPT = ROOT / "tests" / "ui_coord_test.mjs"
 
 
 @unittest.skipUnless(shutil.which("node"), "需要 node 才能跑前端逻辑用例")
@@ -20,6 +21,12 @@ class TestObjectSelectionLogic(unittest.TestCase):
         r = subprocess.run(["node", str(SCRIPT)], capture_output=True, text=True,
                            timeout=120, cwd=str(ROOT))
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-2000:])
+        self.assertIn("PASS", r.stdout)
+
+    def test_coordination_failures_and_stale_state(self):
+        r = subprocess.run(["node", str(COORD_SCRIPT)], capture_output=True, text=True,
+                           timeout=120, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-3000:])
         self.assertIn("PASS", r.stdout)
 
 

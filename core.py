@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -437,6 +438,15 @@ def _job_assign(proc, label, owner=None):
     return False
 
 
+def _locked(fn):
+    """把整个方法放进 Core.lock（RLock，可重入）：服务端串行化入口。"""
+    @functools.wraps(fn)
+    def _wrap(self, *args, **kwargs):
+        with self.lock:
+            return fn(self, *args, **kwargs)
+    return _wrap
+
+
 class Core:
     def __init__(self):
         for d in (ACTIVE, RUN, STAGING, SNAPSHOTS):
@@ -654,6 +664,7 @@ class Core:
             "port_changes": [], "port_warning": "",
             "system_proxy_modified": False,
             "proxy_original": {"enable": 0, "server": "", "autoconfig": ""},
+            "proxy_repair": None,
         }
         try:
             with open(STATE_PATH, "r", encoding="utf-8") as f:
@@ -695,6 +706,8 @@ class Core:
         orig.setdefault("autoconfig", "")
         st["proxy_original"] = orig
         st["system_proxy_modified"] = bool(st.get("system_proxy_modified"))
+        if not isinstance(st.get("proxy_repair"), dict):
+            st["proxy_repair"] = None
         return st
 
     def _cleanup_runtime(self):
@@ -763,6 +776,10 @@ class Core:
         return token, True
 
     def save_config(self, new_cfg):
+        with self.lock:
+            return self._save_config_locked(new_cfg)
+
+    def _save_config_locked(self, new_cfg):
         if not isinstance(new_cfg, dict):
             return {"ok": False, "error": "配置必须是对象"}
         svc = new_cfg.get("service") or {}
@@ -884,26 +901,59 @@ class Core:
 
     # ---------------------------------------------------------------- 系统代理
 
+    # 失效本地代理的「确认无监听」防抖：同一端口连续检测到无监听且持续这么久才建议用户关闭。
+    # 读取状态永远只读：任何情况下都不会自动改写 HKCU。
+    PROXY_DEAD_CONFIRM_SECONDS = 1.5
+
     @staticmethod
-    def _read_proxy():
+    def _read_proxy_fields():
+        """读 HKCU 代理三键，连「值是否存在」一起返回（纯只读，不写任何东西）。"""
         import winreg
+        out = {"enable": 0, "server": "", "autoconfig": "",
+               "has_enable": False, "has_server": False, "has_autoconfig": False}
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROXY_KEY) as k:
-                try:
-                    en = int(winreg.QueryValueEx(k, "ProxyEnable")[0])
-                except FileNotFoundError:
-                    en = 0
-                try:
-                    sv = str(winreg.QueryValueEx(k, "ProxyServer")[0])
-                except FileNotFoundError:
-                    sv = ""
-                try:
-                    ac = str(winreg.QueryValueEx(k, "AutoConfigURL")[0])
-                except FileNotFoundError:
-                    ac = ""
-                return en, sv, ac
+                for name, key, conv, default in (
+                    ("ProxyEnable", "enable", int, 0),
+                    ("ProxyServer", "server", str, ""),
+                    ("AutoConfigURL", "autoconfig", str, ""),
+                ):
+                    try:
+                        v, _typ = winreg.QueryValueEx(k, name)
+                        out[key] = conv(v)
+                        out["has_" + key] = True
+                    except FileNotFoundError:
+                        out[key] = default
+                        out["has_" + key] = False
         except Exception:
-            return 0, "", ""
+            pass
+        return out
+
+    @staticmethod
+    def _read_proxy():
+        f = Core._read_proxy_fields()
+        return int(f.get("enable") or 0), str(f.get("server") or ""), str(f.get("autoconfig") or "")
+
+    @staticmethod
+    def _write_proxy_fields_exact(fields):
+        """按「值 + 是否存在」逐字段写回 HKCU 代理三键（专供恢复原值使用）。"""
+        import winreg
+        f = fields or {}
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PROXY_KEY, 0, winreg.KEY_ALL_ACCESS) as k:
+            def put(name, value, present, typ):
+                if present:
+                    winreg.SetValueEx(k, name, 0, typ, value)
+                else:
+                    try:
+                        winreg.DeleteValue(k, name)
+                    except FileNotFoundError:
+                        pass
+            put("ProxyEnable", int(f.get("enable", 0) or 0),
+                bool(f.get("has_enable", True)), winreg.REG_DWORD)
+            put("ProxyServer", str(f.get("server", "") or ""),
+                bool(f.get("has_server", True)), winreg.REG_SZ)
+            put("AutoConfigURL", str(f.get("autoconfig", "") or ""),
+                bool(f.get("has_autoconfig", bool(f.get("autoconfig")))), winreg.REG_SZ)
 
     @staticmethod
     def _write_proxy(enable, server, autoconfig=None):
@@ -920,22 +970,71 @@ class Core:
                     except FileNotFoundError:
                         pass
 
+    @staticmethod
+    def _proxy_fields_equal(a, b):
+        """比较两份代理快照：三个值 + 是否存在都要一致。"""
+        a, b = a or {}, b or {}
+        def _has(f, key):
+            if ("has_" + key) in f:
+                return bool(f.get("has_" + key))
+            return bool(f.get(key)) if key == "autoconfig" else True
+        return (int(a.get("enable", 0) or 0) == int(b.get("enable", 0) or 0)
+                and str(a.get("server", "") or "") == str(b.get("server", "") or "")
+                and str(a.get("autoconfig", "") or "") == str(b.get("autoconfig", "") or "")
+                and _has(a, "enable") == _has(b, "enable")
+                and _has(a, "server") == _has(b, "server")
+                and _has(a, "autoconfig") == _has(b, "autoconfig"))
+
+    def _restore_orig_proxy(self, orig):
+        """把一份原始代理快照写回 HKCU；新记录带 has_* 标记时逐字段精确还原。"""
+        orig = orig or {"enable": 0, "server": "", "autoconfig": ""}
+        if any(k in orig for k in ("has_enable", "has_server", "has_autoconfig")):
+            self._write_proxy_fields_exact(orig)
+        else:
+            self._write_proxy(orig.get("enable", 0), orig.get("server", ""),
+                              orig.get("autoconfig", ""))
+
+    @staticmethod
+    def _parse_local_proxy(server):
+        """从 ProxyServer 里解析本机 host:port；远程地址或格式不对返回 None。"""
+        hostport = str(server or "").strip()
+        m = re.match(r"^(?:[a-z0-9]+://)?(\[[^\]]+\]|[^:/]+):(\d+)(?:/.*)?$", hostport, re.I)
+        if not m:
+            return None
+        host = m.group(1).lower().strip("[]")
+        try:
+            port = int(m.group(2))
+        except ValueError:
+            return None
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return None
+        if not (1 <= port <= 65535):
+            return None
+        return host, port
+
+    @_locked
     def system_proxy_set(self, port):
-        en, sv, ac = self._read_proxy()
-        self.st["proxy_original"] = {"enable": en, "server": sv, "autoconfig": ac}
+        fields = self._read_proxy_fields()
+        self.st["proxy_original"] = {
+            "enable": fields.get("enable", 0), "server": fields.get("server", ""),
+            "autoconfig": fields.get("autoconfig", ""),
+            "has_enable": bool(fields.get("has_enable")),
+            "has_server": bool(fields.get("has_server")),
+            "has_autoconfig": bool(fields.get("has_autoconfig")),
+        }
         # 用PAC分流代替「全量代理」：国内直连、国外→统一端口17890、内核宕机兜底直连。
         self._write_proxy(1, "", self._pac_url())
         self.st["system_proxy_modified"] = True
         self._save_state()
         self.log("系统代理已由本项目改为PAC分流（国内直连/国外走统一端口）；原值已记录")
 
+    @_locked
     def restore_proxy(self):
         if not self.st.get("system_proxy_modified"):
             return {"ok": True, "restored": False}
         orig = self.st.get("proxy_original") or {"enable": 0, "server": "", "autoconfig": ""}
         try:
-            self._write_proxy(orig.get("enable", 0), orig.get("server", ""),
-                              orig.get("autoconfig", ""))
+            self._restore_orig_proxy(orig)
             self.st["system_proxy_modified"] = False
             self._save_state()
             self.log("系统代理已还原为原始值")
@@ -944,41 +1043,245 @@ class Core:
             self.log(f"系统代理还原失败：{e}")
             return {"ok": False, "error": str(e)}
 
-    def _heal_dead_local_proxy(self):
-        """外部写进来的坏代理自愈：ProxyEnable=1 且指向本机一个没人听的端口 → 关掉它。
+    def proxy_diagnostic(self):
+        """只读诊断：检查系统代理是否指向一个没有监听的本地端口。
 
-        TUN 接管的是网络层，但浏览器在更上层先读系统代理：HKCU 被写成 127.0.0.1:8080
-        这种无服务端口时，浏览器连代理都连不上，根本不会发出流量进 TUN，整页
-        ERR_PROXY_CONNECTION_FAILED（2026-12-14 一天内出现三次，来源不是本项目）。
-        只在「本项目没改过系统代理 + 指向本机端口 + 端口没有监听 + 没配 PAC」时才动手，
-        改完记日志并留一条状态给界面提示。
+        规则：
+        - 本项目自己改过的代理（PAC）、PAC 自动配置、远程代理、ProxyEnable=0 都不处理；
+        - 只做端口探测与防抖判定，绝不写注册表、绝不写 state.json；
+        - 连续复检确认端口无人监听后，才给出 can_disable=True 与建议操作，由用户确认后执行。
         """
+        fields = self._read_proxy_fields()
+        en = int(fields.get("enable") or 0)
+        sv = str(fields.get("server") or "")
+        ac = str(fields.get("autoconfig") or "")
+        now = time.time()
+        modified = bool(self.st.get("system_proxy_modified"))
+        repair = self.st.get("proxy_repair") if isinstance(self.st.get("proxy_repair"), dict) else None
+        diag = {
+            "checked_at": _now(),
+            "current": {"enable": en, "server": sv, "autoconfig": ac},
+            "modified_by_panel": modified,
+            "repair": repair,
+            "can_restore_repair": bool(repair and isinstance(repair.get("original"), dict)),
+            "local": False, "host": "", "port": None,
+            "listening": None, "conclusion": "not_applicable",
+            "confirmations": 0, "retry_after_s": 0,
+            "reason": "", "suggested_action": "", "can_disable": False,
+        }
+        if modified:
+            self._proxy_dead_track = None
+            diag.update(conclusion="managed_by_panel",
+                        reason="系统代理当前由本项目设置（PAC分流），不属于外部失效本地代理")
+            return diag
+        if en != 1:
+            self._proxy_dead_track = None
+            diag.update(conclusion="disabled", reason="系统代理未启用（ProxyEnable=0）")
+            return diag
+        if ac:
+            self._proxy_dead_track = None
+            diag.update(conclusion="pac", reason="系统代理使用 AutoConfigURL(PAC)，不按本地固定端口处理")
+            return diag
+        lp = self._parse_local_proxy(sv)
+        if not lp:
+            self._proxy_dead_track = None
+            diag.update(conclusion="remote_or_other", reason="系统代理不指向本机端口（远程代理或格式不属于本地代理）")
+            return diag
+        host, port = lp
+        diag.update(local=True, host=host, port=port)
         try:
-            en, sv, ac = self._read_proxy()
-        except Exception:
-            return
-        if int(en or 0) != 1 or str(ac or "") or self.st.get("system_proxy_modified"):
-            return
-        hostport = str(sv or "").strip()
-        m = re.match(r"^(?:[a-z0-9]+://)?([^:/]+):(\d+)(?:/.*)?$", hostport, re.I)
-        if not m:
-            return
-        host, port = m.group(1).lower(), int(m.group(2))
-        if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
-            return
-        try:
-            if self.port_open(port, timeout=0.3):
-                return                      # 端口有人听：那是用户在用的本地代理，不动
-        except Exception:
-            return
-        try:
-            self._write_proxy(0, "", ac)
+            listening = bool(self.port_open(port, timeout=0.3))
         except Exception as e:  # noqa: BLE001
-            self.log(f"坏代理自愈失败：{e}")
-            return
-        self.st["bad_proxy_fixed"] = {"at": _now(), "server": hostport}
-        self._save_state()
-        self.log(f"检测到系统代理指向无服务端口 {hostport}：已自动关闭（不是本项目写的，不动PAC）")
+            diag.update(conclusion="unknown", listening=None, reason=f"端口探测异常：{e}")
+            return diag
+        key = f"{host}:{port}"
+        if listening:
+            self._proxy_dead_track = None
+            diag.update(listening=True, conclusion="ok",
+                        reason=f"本机代理 {key} 端口有监听")
+            return diag
+        tr = getattr(self, "_proxy_dead_track", None)
+        if (not isinstance(tr, dict) or tr.get("key") != key
+                or now - float(tr.get("last_at") or 0) > 30.0):
+            tr = {"key": key, "first_at": now, "count": 0}
+        tr["count"] = int(tr.get("count") or 0) + 1
+        tr["last_at"] = now
+        self._proxy_dead_track = tr
+        elapsed = max(0.0, now - float(tr.get("first_at") or now))
+        confirmed = tr["count"] >= 2 and elapsed >= float(self.PROXY_DEAD_CONFIRM_SECONDS)
+        diag.update(
+            listening=False,
+            confirmations=tr["count"],
+            retry_after_s=max(0.0, round(float(self.PROXY_DEAD_CONFIRM_SECONDS) - elapsed, 1)),
+            reason=(f"本机代理 {key} 端口当前没有监听" +
+                    ("" if confirmed else
+                     f"（复检中：连续两次且持续 {self.PROXY_DEAD_CONFIRM_SECONDS:.1f} 秒后才建议关闭）")),
+            conclusion="unreachable" if confirmed else "unverified",
+            suggested_action=(
+                "可点「关闭失效本地代理」关闭 ProxyEnable（保留 ProxyServer 原值并记录完整原始状态，随时可恢复）"
+                if confirmed else
+                "端口暂未监听，不会自动修改系统代理；等待复检，或确认该本地代理程序确实已退出后手动关闭"),
+        )
+        diag["can_disable"] = bool(confirmed)
+        return diag
+
+    def _try_restore_proxy_fields(self, fields):
+        """尝试把代理写回给定快照，返回 (是否成功, 说明)。"""
+        try:
+            self._restore_orig_proxy(fields)
+        except Exception as e:  # noqa: BLE001
+            return False, f"写回失败：{e}"
+        cur = self._read_proxy_fields()
+        if not self._proxy_fields_equal(cur, fields):
+            return False, "写回后回读与原始值不一致"
+        return True, "ok"
+
+    @_locked
+    def disable_dead_local_proxy(self, confirm=False):
+        """用户确认后关闭失效本地代理：只把 ProxyEnable 置 0，保存完整原始状态供恢复。
+
+        - 必须 confirm=True（前端弹窗确认后才发）；
+        - 只处理「ProxyEnable=1 + 无PAC + 未被本项目修改 + 指向本机无监听端口」；
+        - ProxyServer / AutoConfigURL 原样保留，并把三键的原始值与存在性存进 state.proxy_repair。
+        """
+        if not confirm:
+            return {"ok": False, "error": "需要用户确认（confirm=true）后才能修改系统代理"}
+        with self.lock:
+            diag = self.proxy_diagnostic()
+            if diag.get("conclusion") == "ok":
+                return {"ok": False, "error": f"本机代理端口 {diag.get('port')} 现在有监听，未修改系统代理"}
+            if diag.get("conclusion") in ("managed_by_panel", "disabled", "pac", "remote_or_other"):
+                return {"ok": False, "error": "当前系统代理不属于「失效本地代理」，未修改：" + str(diag.get("reason"))}
+            if diag.get("conclusion") == "unknown":
+                return {"ok": False, "error": "端口探测失败，未修改系统代理：" + str(diag.get("reason"))}
+            if diag.get("listening") is not False:
+                return {"ok": False, "error": "未能确认端口无监听，未修改系统代理"}
+            fields = self._read_proxy_fields()
+            orig = {k: fields.get(k) for k in (
+                "enable", "server", "autoconfig", "has_enable", "has_server", "has_autoconfig")}
+            host, port = diag.get("host"), diag.get("port")
+            target = dict(orig)
+            target["enable"] = 0
+            target["has_enable"] = True
+            prev_repair = self.st.get("proxy_repair")
+            repair = {"at": _now(), "original": orig, "target": target,
+                      "server": orig.get("server") or "", "host": host, "port": port,
+                      "state": "pending"}
+            self.st["proxy_repair"] = repair
+            try:
+                self._save_state()
+            except Exception as e:  # noqa: BLE001
+                self.st["proxy_repair"] = prev_repair
+                self.log(f"保存修复前系统代理失败，未修改注册表：{e}")
+                return {"ok": False, "error": f"保存原始系统代理失败，未修改系统代理：{e}"}
+            try:
+                self._restore_orig_proxy(target)
+            except Exception as e:  # noqa: BLE001
+                cur = self._read_proxy_fields()
+                if self._proxy_fields_equal(cur, orig):
+                    self.st["proxy_repair"] = prev_repair
+                    try:
+                        self._save_state()
+                    except Exception:
+                        pass
+                    self.log(f"关闭失效本地代理写入失败（注册表未变）：{e}")
+                    return {"ok": False, "error": f"写入系统代理失败：{e}"}
+                rb_ok, rb_msg = self._try_restore_proxy_fields(orig)
+                if rb_ok:
+                    self.st["proxy_repair"] = prev_repair
+                    try:
+                        self._save_state()
+                    except Exception:
+                        pass
+                    self.log(f"关闭失效本地代理写入失败，已回滚原值：{e}")
+                    return {"ok": False, "error": f"写入系统代理失败：{e}；已回滚为原值"}
+                repair["state"] = "write_failed_rollback_failed"
+                repair["error"] = str(e)
+                try:
+                    self._save_state()
+                except Exception:
+                    pass
+                self.log(f"关闭失效本地代理写入失败且回滚失败：{e}；{rb_msg}")
+                return {"ok": False,
+                        "error": f"写入系统代理失败：{e}；回滚也失败：{rb_msg}。修复前原值已保存，可点「恢复修改前的系统代理」重试",
+                        "repair": repair}
+            cur = self._read_proxy_fields()
+            if not self._proxy_fields_equal(cur, target):
+                rb_ok, rb_msg = self._try_restore_proxy_fields(orig)
+                if rb_ok:
+                    self.st["proxy_repair"] = prev_repair
+                    try:
+                        self._save_state()
+                    except Exception:
+                        pass
+                    self.log("关闭失效本地代理后回读不一致，已回滚为原值")
+                    return {"ok": False, "error": "写入后回读不一致（可能被外部程序改动），已回滚为原值"}
+                repair["state"] = "readback_mismatch_rollback_failed"
+                repair["current"] = {k: cur.get(k) for k in ("enable", "server", "autoconfig")}
+                try:
+                    self._save_state()
+                except Exception:
+                    pass
+                self.log(f"关闭失效本地代理后回读不一致且回滚失败：{rb_msg}")
+                return {"ok": False,
+                        "error": f"写入后回读不一致且回滚失败：{rb_msg}。修复前原值已保存，可点「恢复修改前的系统代理」重试",
+                        "repair": repair}
+            repair["state"] = "applied"
+            repair["applied"] = {k: cur.get(k) for k in (
+                "enable", "server", "autoconfig", "has_enable", "has_server", "has_autoconfig")}
+            self.st["proxy_repair"] = repair
+            warning = ""
+            try:
+                self._save_state()
+            except Exception as e:  # noqa: BLE001
+                warning = f"系统代理已关闭，但修复记录写盘失败：{e}"
+                self.log(warning)
+            self._proxy_dead_track = None
+            self.log(f"已按用户确认关闭失效本地代理 {host}:{port}（ProxyServer 原值保留并已记录，可恢复）")
+            out = {"ok": True, "disabled": True, "server": orig.get("server") or "",
+                   "host": host, "port": port, "original": orig, "repair": repair,
+                   "message": f"已将 ProxyEnable 置 0，保留 ProxyServer={orig.get('server') or '(空)'}；可随时恢复原值"}
+            if warning:
+                out["warning"] = warning
+            return out
+
+    @_locked
+    def restore_repaired_proxy(self):
+        """恢复「关闭失效本地代理」前的原始系统代理（逐字段精确还原）。"""
+        with self.lock:
+            rec = self.st.get("proxy_repair")
+            if not isinstance(rec, dict) or not isinstance(rec.get("original"), dict):
+                return {"ok": True, "restored": False, "detail": "没有保存的修复前系统代理记录"}
+            orig = dict(rec.get("original") or {})
+            try:
+                self._restore_orig_proxy(orig)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"恢复修改前的系统代理失败：{e}")
+                return {"ok": False, "error": f"恢复系统代理失败：{e}", "repair": rec}
+            cur = self._read_proxy_fields()
+            if not self._proxy_fields_equal(cur, orig):
+                self.log("恢复修改前的系统代理后回读不一致")
+                return {"ok": False, "error": "恢复后回读与原始值不一致，请核对系统代理设置",
+                        "expected": orig, "current": cur, "repair": rec}
+            self.st["proxy_repair"] = None
+            warning = ""
+            try:
+                self._save_state()
+            except Exception as e:  # noqa: BLE001
+                warning = f"注册表已恢复，但状态文件保存失败：{e}"
+                self.log(warning)
+            self._proxy_dead_track = None
+            self.log("已恢复修改前的系统代理：" +
+                     f"ProxyEnable={orig.get('enable', 0)} " +
+                     f"ProxyServer={orig.get('server') or '(空)'} " +
+                     f"AutoConfigURL={orig.get('autoconfig') or '(空)'}")
+            out = {"ok": True, "restored": True,
+                   "restored_values": {"enable": orig.get("enable", 0),
+                                       "server": orig.get("server", "") or "",
+                                       "autoconfig": orig.get("autoconfig", "") or ""}}
+            if warning:
+                out["warning"] = warning
+            return out
 
     def _repair_pac_after_revive(self, port):
         """自愈起回内核后，若HKCU已不再指向本项目PAC（例如中途被别的工具改过），重新挂上。
@@ -1681,38 +1984,128 @@ class Core:
         return self.set_active_objects(ids)
 
     def set_active_objects(self, ids):
-        """多选切换：把active_objects设为给定id集合，内核不重启（差异对齐）。"""
-        ids = [str(x) for x in (ids or [])]
-        px = self.config.get("proxy") or {}
-        objs = {o.get("id"): o for o in (px.get("objects") or [])}
-        norm = []
-        for i in ids:
-            if i == "none":
-                norm = []  # 仅内核：清掉其它
-                break
-            if i == "system":
-                i = "tun"      # 旧调用兼容：系统全局卡已由TUN取代
-            if i == "tun" or i in objs:
-                if i not in norm:
-                    norm.append(i)
-        # TUN 是「全局接管」这一档：选它就得把引擎真正拉起来，拉不起来就不改选择
-        want_tun = "tun" in norm
-        tun_running = bool(self.tun is not None and self.tun.st.get("state") == "running")
-        if want_tun and not tun_running:
-            tr = self.tun_set_enabled(True)
-            if not tr.get("ok"):
-                detail = tr.get("error") or "；".join(
-                    [str(x.get("detail")) for x in (tr.get("checks") or []) if not x.get("ok")]) or "未知原因"
-                self.log(f"TUN 未启动，选择未生效：{detail}")
-                return {"ok": False, "error": "TUN启动失败：" + str(detail), "tun": tr}
-        elif not want_tun and tun_running:
-            ts = self.tun_stop("取消TUN卡片")
-            if not ts.get("ok"):
-                detail = "；".join(ts.get("problems") or []) or str(ts.get("error") or "未知原因")
-                self.log(f"TUN 未确认关闭，本次对象切换已取消：{detail}")
-                return {"ok": False, "error": "TUN未确认关闭，已取消本次切换：" + detail,
-                        "tun": ts, "active_objects": list(self.config.get("proxy", {}).get("active_objects") or [])}
+        """多选切换：把active_objects设为给定id集合，内核不重启（差异对齐）。
+
+        整个事务在 self.lock 内完成（服务端串行保证）：保存选择 → 启/停 TUN →
+        按需起/切内核 → 应用作用域。返回值同时给出「选择是否保存(saved)」与
+        「代理是否真的生效(applied)」：内核启动失败会回滚选择并返回 ok=false；
+        选择已保存但部分对象没跑起来时返回 ok=true、applied=false、status=partial，
+        绝不把「选择保存成功」谎报成「代理已生效」。
+        """
         with self.lock:
+            ids = [str(x) for x in (ids or [])]
+            px = self.config.get("proxy") or {}
+            objs = {o.get("id"): o for o in (px.get("objects") or [])}
+            norm = []
+            for i in ids:
+                if i == "none":
+                    norm = []  # 仅内核：清掉其它
+                    break
+                if i == "system":
+                    i = "tun"      # 旧调用兼容：系统全局卡已由TUN取代
+                if i == "tun" or i in objs:
+                    if i not in norm:
+                        norm.append(i)
+            prev_active = list(px.get("active_objects") or [])
+            prev_scope = px.get("scope", "none")
+
+            def _result(ok, error="", warning="", soft_fail=False, rolled_back=False):
+                kpid = self.st.get("kernel_pid")
+                kalive = bool(kpid) and proc_info(kpid)[1]
+                actual = list((self.config.get("proxy") or {}).get("active_objects") or [])
+                bpids = self.st.get("browser_pids") or []
+                alive_objs = {}
+                for b in bpids:
+                    oid = b.get("obj_id")
+                    if oid and proc_info(b.get("pid"))[1]:
+                        alive_objs[oid] = b.get("pid")
+                tun_up = bool(self.tun is not None and self.tun.st.get("state") == "running")
+                req_b = [x for x in actual if x not in ("tun", "none", "system")]
+                missing_b = [x for x in req_b if x not in alive_objs]
+                missing_tun = ("tun" in actual) and not tun_up
+                if not actual:
+                    applied = True
+                else:
+                    applied = bool(kalive and not missing_b and not missing_tun)
+                if not ok:
+                    status = "failed"
+                elif not actual:
+                    status = "off"
+                elif not applied or soft_fail:
+                    status = "partial"
+                else:
+                    status = "applied"
+                bits = []
+                if not kalive and actual:
+                    bits.append("出口内核未运行")
+                if missing_tun:
+                    bits.append("TUN 未运行")
+                if missing_b:
+                    all_objs = (self.config.get("proxy") or {}).get("objects") or []
+                    labels = {o.get("id"): o.get("name") or o.get("id") for o in all_objs}
+                    bits.append("未启动的浏览器对象：" + "、".join(labels.get(x, x) for x in missing_b))
+                if warning:
+                    bits.append(warning)
+                detail = "；".join([x for x in bits if x])
+                if status == "applied":
+                    names = []
+                    all_objs = (self.config.get("proxy") or {}).get("objects") or []
+                    for x in actual:
+                        if x == "tun":
+                            names.append("TUN全局接管")
+                        else:
+                            hit = next((o for o in all_objs if o.get("id") == x), None)
+                            names.append((hit or {}).get("name") or x)
+                    status_text = "已生效：" + (" · ".join(names) if names else "无")
+                elif status == "partial":
+                    status_text = "已记住选择，但代理尚未完全生效" + (("：" + detail) if detail else "")
+                elif status == "off":
+                    status_text = "代理已关闭（无代理对象）"
+                else:
+                    status_text = error or detail or "操作失败"
+                return {
+                    "ok": bool(ok), "saved": bool((not rolled_back) and actual == norm),
+                    "applied": bool(applied and status in ("applied", "off")),
+                    "status": status, "status_text": status_text,
+                    "active_objects": actual, "requested": norm,
+                    "kernel_running": bool(kalive), "kernel_pid": kpid if kalive else None,
+                    "browser_running": bool(alive_objs),
+                    "browser_pids": [{"obj_id": k, "pid": v} for k, v in alive_objs.items()],
+                    "tun_running": tun_up, "missing": missing_b + (["tun"] if missing_tun else []),
+                    "error": error or "", "warning": detail,
+                    "rolled_back": bool(rolled_back),
+                }
+
+            # TUN 是「全局接管」这一档：选它就得把引擎真正拉起来，拉不起来就不改选择
+            want_tun = "tun" in norm
+            tun_running = bool(self.tun is not None and self.tun.st.get("state") == "running")
+            tun_started_here = False
+            if want_tun and not tun_running:
+                tr = self.tun_set_enabled(True)
+                if not tr.get("ok"):
+                    detail = tr.get("error") or "；".join(
+                        [str(x.get("detail")) for x in (tr.get("checks") or []) if not x.get("ok")]) or "未知原因"
+                    self.log(f"TUN 未启动，选择未生效：{detail}")
+                    kpid = self.st.get("kernel_pid")
+                    return {"ok": False, "saved": False, "applied": False, "status": "failed",
+                            "error": "TUN启动失败：" + str(detail), "status_text": "TUN启动失败：" + str(detail),
+                            "tun": tr, "active_objects": prev_active, "requested": norm,
+                            "kernel_running": bool(kpid and proc_info(kpid)[1]),
+                            "warning": ""}
+                tun_started_here = True
+            elif not want_tun and tun_running:
+                ts = self.tun_stop("取消TUN卡片")
+                if not ts.get("ok"):
+                    detail = "；".join(ts.get("problems") or []) or str(ts.get("error") or "未知原因")
+                    self.log(f"TUN 未确认关闭，本次对象切换已取消：{detail}")
+                    kpid = self.st.get("kernel_pid")
+                    return {"ok": False, "saved": False, "applied": False, "status": "failed",
+                            "error": "TUN未确认关闭，已取消本次切换：" + detail,
+                            "status_text": "TUN未确认关闭，已取消本次切换：" + detail,
+                            "tun": ts, "active_objects": prev_active, "requested": norm,
+                            "kernel_running": bool(kpid and proc_info(kpid)[1]),
+                            "warning": ""}
+
             cfg = json.loads(json.dumps(self.config))
             cfg["proxy"]["active_objects"] = norm
             # 兼容旧字段：根据active反推scope
@@ -1720,37 +2113,73 @@ class Core:
                                      else (norm and "browser") or "none")
             r = self.save_config(cfg)
             if not r.get("ok"):
-                return r
+                rb_note = ""
+                if tun_started_here and "tun" not in prev_active:
+                    try:
+                        sr = self.tun_stop("选择保存失败回滚")
+                        rb_note = "；已尝试关闭本次启动的TUN" + ("" if sr.get("ok") else "（未确认关闭）")
+                    except Exception as e:  # noqa: BLE001
+                        rb_note = f"；关闭本次启动的TUN异常：{e}"
+                self.log(f"保存代理对象选择失败：{r.get('error')}")
+                kpid = self.st.get("kernel_pid")
+                return {"ok": False, "saved": False, "applied": False, "status": "failed",
+                        "error": "保存代理对象选择失败：" + str(r.get("error")) + rb_note,
+                        "status_text": "保存代理对象选择失败：" + str(r.get("error")) + rb_note,
+                        "active_objects": prev_active, "requested": norm,
+                        "kernel_running": bool(kpid and proc_info(kpid)[1]),
+                        "warning": ""}
+
             kpid = self.st.get("kernel_pid")
             kalive = bool(kpid) and proc_info(kpid)[1]
-        # 锁外：启停职责在本页。选了对象就把代理挂上去——
-        # 内核没跑→起「内核页选中的核」；正在跑的核≠选中核→切到选中的；一致→直接挂代理。
-        # start / switch_kernel内部都会按已保存的active_objects应用作用域。
-        warn = ""
-        sel = self._selected_kernel_id()
-        if norm and not kalive:
-            if not sel:
-                warn = "没有可用内核预设，无法自动启动内核"
-            else:
-                sr = self.start(sel)
+            warn = ""
+            soft_fail = False
+            sel = self._selected_kernel_id()
+            hard_fail = ""
+            if norm and not kalive:
+                if not sel:
+                    hard_fail = "没有可用内核预设，无法启动代理"
+                else:
+                    sr = self.start(sel)
+                    if not sr.get("ok"):
+                        hard_fail = "内核启动失败：" + (sr.get("error") or "未知原因")
+                    else:
+                        kalive = True
+            elif norm and kalive and sel and self.st.get("kernel_preset") != sel:
+                sr = self.switch_kernel(sel)
                 if not sr.get("ok"):
-                    warn = "内核启动失败：" + (sr.get("error") or "")
+                    warn = "切换到选中内核失败：" + (sr.get("error") or "未知原因")
+                    soft_fail = True
                 else:
                     kalive = True
-        elif norm and kalive and sel and self.st.get("kernel_preset") != sel:
-            sr = self.switch_kernel(sel)
-            if not sr.get("ok"):
-                warn = "切换到选中内核失败：" + (sr.get("error") or "")
-            else:
-                kalive = True
-        if kalive:
-            protocol = str(self.st.get("protocol") or "mixed")
-            _, scope_warn = self._apply_scope(int(self.config["proxy"]["unified_port"]), protocol)
-            if scope_warn:
-                warn = (warn + "；" if warn else "") + scope_warn
-        self.log(f"切换代理对象 -> {norm}（内核运行={kalive}）")
-        return {"ok": True, "active_objects": norm, "kernel_running": kalive,
-                "warning": warn}
+            if hard_fail:
+                rb = {"ok": False, "error": ""}
+                try:
+                    cfg2 = json.loads(json.dumps(self.config))
+                    cfg2["proxy"]["active_objects"] = prev_active
+                    cfg2["proxy"]["scope"] = prev_scope
+                    rb = self.save_config(cfg2)
+                except Exception as e:  # noqa: BLE001
+                    rb = {"ok": False, "error": str(e)}
+                rb_tun = ""
+                if tun_started_here and "tun" not in prev_active:
+                    try:
+                        ts = self.tun_stop("选择回滚")
+                        rb_tun = "；已尝试关闭本次启动的TUN" + (
+                            "" if ts.get("ok") else "（但未确认关闭：" + "；".join(ts.get("problems") or []) + "）")
+                    except Exception as e:  # noqa: BLE001
+                        rb_tun = f"；关闭本次启动的TUN异常：{e}"
+                self.log(f"切换代理对象失败并回滚 -> {prev_active}：{hard_fail}")
+                err = hard_fail + "；选择已回滚为 " + ("、".join(prev_active) or "无") + rb_tun
+                if not rb.get("ok"):
+                    err += "（但回滚写盘失败：" + str(rb.get("error")) + "）"
+                return _result(False, error=err, warning="", rolled_back=True)
+            if kalive:
+                protocol = str(self.st.get("protocol") or "mixed")
+                _, scope_warn = self._apply_scope(int(self.config["proxy"]["unified_port"]), protocol)
+                if scope_warn:
+                    warn = (warn + "；" if warn else "") + scope_warn
+            self.log(f"切换代理对象 -> {norm}（内核运行={kalive}）")
+            return _result(True, warning=warn, soft_fail=soft_fail)
 
     def object_add(self, obj):
         """新建一个具名代理对象（浏览器 + 独立profile + 自定义名字）。"""
@@ -2102,14 +2531,17 @@ class Core:
             "steps": steps, "chain_text": chain_text, "next_action": next_action,
         }
 
-    def state(self):
-        self._heal_dead_local_proxy()
-        pid = self.st.get("kernel_pid")
-        alive = bool(pid) and proc_info(pid)[1]
-        # 内核进程已死（Ctrl+C / 外部杀掉）：还原系统代理并把代理对象切回「关闭」，
-        # 避免面板仍把上次选中的对象高亮成「生效中」而其实什么都没在代理。
-        # 清空kernel_pid让这里只触发一次；stop() 正常停止时本来就会清pid，不受影响。
-        if not alive and pid:
+    def reconcile_dead_kernel(self):
+        """后台看门狗调用：内核进程已死后做清理（停 TUN / 还原本项目改过的系统代理 / 清空选择）。
+
+        刻意不放在 state() 里：/api/state 每 3 秒被轮询，读取状态必须保持只读，
+        不能因为一次读取就去写注册表或改配置。这里由 server.py 的看门狗线程按需触发，
+        与角色为「明确动作」的 stop() 分开。
+        """
+        with self.lock:
+            pid = self.st.get("kernel_pid")
+            if not pid or proc_info(pid)[1]:
+                return {"changed": False}
             tun_was = self._tun_running()
             tun_res = None
             if tun_was and self.tun is not None:
@@ -2120,24 +2552,33 @@ class Core:
                 self.st["kernel_exe"] = ""
                 self._save_state()
                 self.log("出口内核已退出且 TUN 未确认关闭：保留代理对象选择，请手动关闭 TUN")
-            else:
-                if self.st.get("system_proxy_modified"):
-                    self.restore_proxy()
-                self._clear_active_objects("内核进程已退出")
-                self.st["kernel_pid"] = None
-                self.st["kernel_exe"] = ""
-                self._save_state()
-                self.log(f"内核进程pid={pid} 已不存在，系统代理已还原、代理对象切回「关闭」")
+                return {"changed": True, "tun_stop_failed": True}
+            if self.st.get("system_proxy_modified"):
+                self.restore_proxy()
+            self._clear_active_objects("内核进程已退出")
+            self.st["kernel_pid"] = None
+            self.st["kernel_exe"] = ""
+            self._save_state()
+            self.log(f"内核进程pid={pid} 已不存在，系统代理已还原、代理对象切回「关闭」")
+            return {"changed": True}
+
+    def state(self):
+        # 读取状态严格只读：不启停进程、不改 HKCU、不写 state.json。
+        # （内核意外退出的清理已移到 reconcile_dead_kernel()，由 server 看门狗触发。）
+        pid = self.st.get("kernel_pid")
+        alive = bool(pid) and proc_info(pid)[1]
         bpid = self.st.get("browser_pid")
         balive = bool(bpid) and proc_info(bpid)[1]
         px = self.config.get("proxy") or {}
         cur_browser = px.get("browser") or {}
         bpath = str(cur_browser.get("path") or "")
         cur_en, cur_sv, cur_ac = self._read_proxy()
+        proxy_diag = self.proxy_diagnostic()
         return {
             "service": "online",
             "kernels_running": 1 if alive else 0,
             "pid": pid if alive else None,
+            "kernel_dead": bool(pid and not alive),
             "port": (self._preset(self.st.get("kernel_preset")) or {}).get("port")
                     or self.config["proxy"]["unified_port"],
             "unified_port": self.config["proxy"]["unified_port"],
@@ -2152,7 +2593,9 @@ class Core:
             "system_proxy_modified": bool(self.st.get("system_proxy_modified")),
             "bad_proxy_fixed": self.st.get("bad_proxy_fixed") or None,
             "proxy_original": self.st.get("proxy_original") or {},
-            "proxy_current": {"enable": cur_en, "server": cur_sv},
+            "proxy_current": {"enable": cur_en, "server": cur_sv, "autoconfig": cur_ac},
+            "proxy_repair": self.st.get("proxy_repair") or None,
+            "proxy_diag": proxy_diag,
             "service_bind": self.config["service"].get("bind"),
             "service_port": self.config["service"].get("port"),
             # 逐内核状态、浏览器状态、源站状态、最近一次出口探测（均为第二/三轮补全）
@@ -2300,6 +2743,7 @@ class Core:
         label = f"{src['id']}/{tpl['id']}/slot{slot}"
         return tpl, src, label, text
 
+    @_locked
     def _mark_source(self, source_id, ok, err=""):
         changed = False
         for s in self.config.get("sources", []):
@@ -2315,6 +2759,7 @@ class Core:
             except Exception:
                 pass
 
+    @_locked
     def source_test(self, template_id, slot):
         try:
             _tpl, src, label, text = self._fetch(template_id, slot)
@@ -2326,6 +2771,7 @@ class Core:
             self.log(f"源站测试失败template={template_id} slot={slot} 原因={e}")
             return {"ok": False, "error": str(e)}
 
+    @_locked
     def prepare_fetch(self, template_id, slot, preset_id):
         """两阶段事务第一段：只下载到staging，不覆盖任何生效配置。"""
         preset = self._preset(preset_id)
@@ -2357,6 +2803,7 @@ class Core:
                 "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 "size": len(text.encode("utf-8"))}
 
+    @_locked
     def commit(self, token):
         """两阶段事务第二段：必须持prepare返回的一次性令牌才落盘。"""
         with self.lock:
@@ -2768,6 +3215,7 @@ class Core:
             raw = resp.read().decode("utf-8", "replace")
         return json.loads(raw) if raw.strip() else {}
 
+    @_locked
     def pool_select(self, tag=None):
         """手动指定出口：让pool.json里selector proxy指向某条节点（tag为空则回到auto）。"""
         if node_pool is None:
@@ -2795,6 +3243,7 @@ class Core:
             self.log("写meta.manual_tag失败: %s" % exc)
         return {"ok": True, "mode": "manual" if tag else "auto", "tag": tag, "now": now}
 
+    @_locked
     def nodes_test(self, workers=8, timeout=5000, url=None):
         """经clash_api全量测速（默认8并发、单点5 s），写回nodes.json的delay/last_*。"""
         mod = self._pool()
@@ -2835,6 +3284,7 @@ class Core:
         return {"ok": True, "tested": len(targets), "ok_count": ok_n,
                 "fail": len(targets) - ok_n, "elapsed_s": meta["elapsed_s"], "meta": meta}
 
+    @_locked
     def nodes_add(self, rec):
         """加一条节点：只收分享链接原文，解析后落nodes.json（凭据只进那个文件）。"""
         mod = self._pool()
@@ -2860,6 +3310,7 @@ class Core:
         self.log(f"节点池新增节点tag={tag} type={p['type']}")
         return {"ok": True, "tag": tag, "node": self._node_public(item)}
 
+    @_locked
     def nodes_delete(self, tag):
         """删一条节点：只按tag，节点内容与凭据不出现在日志里。"""
         mod = self._pool()
@@ -2875,6 +3326,7 @@ class Core:
         self.log(f"节点池删除节点tag={tag} 剩余={len(keep)}")
         return {"ok": True, "tag": tag, "left": len(keep)}
 
+    @_locked
     def nodes_patch(self, tag, patch):
         """改单节点的启用 / 备注；链接与凭据不允许通过接口修改。"""
         mod = self._pool()
@@ -2909,6 +3361,7 @@ class Core:
         self.log(f"已同步active/{active.name}（{src.stat().st_size} bytes）")
         return active
 
+    @_locked
     def nodes_update(self):
         """更新订阅：重抓4个免费源 + 旧库，重建nodes.json与pool.json（会联网，约1分钟）。"""
         mod = self._pool()
@@ -2925,6 +3378,7 @@ class Core:
                 "stats": dict(stats), "outbounds": len(pool["outbounds"]),
                 "elapsed_s": round(time.time() - t0, 1)}
 
+    @_locked
     def pool_build(self):
         """仅生成配置：按现有nodes.json重建pool.json，不联网、不启停内核。"""
         mod = self._pool()
@@ -2964,6 +3418,7 @@ class Core:
             time.sleep(0.2)
         return not self.port_open(int(port))
 
+    @_locked
     def pool_apply(self, full=False):
         """一键生成并应用：先出配置，再停掉在跑的内核，最后起pool预设。
 
@@ -3011,6 +3466,7 @@ class Core:
                 "rolled_back_to": cur if (back or {}).get("ok") else None,
                 "rollback": back, "build": build}
 
+    @_locked
     def kernel_apply(self, preset_id):
         """切到某个原有内核：停掉另一条线的内核后再起这一条（两条线共用17890，不能同时跑）。"""
         preset_id = str(preset_id or "").strip()
@@ -3296,8 +3752,7 @@ class Core:
         prev = (rb or {}).get("proxy_prev")
         if prev is not None:
             try:
-                self._write_proxy(prev.get("enable", 0), prev.get("server", ""),
-                                  prev.get("autoconfig", ""))
+                self._restore_orig_proxy(prev)
                 self.st["system_proxy_modified"] = True
                 self.st["proxy_original"] = prev
                 self._save_state()
@@ -3359,6 +3814,7 @@ class Core:
             self._save_state()
         return {"ok": True}
 
+    @_locked
     def tun_preflight(self, preset_id=None):
         """只读预检：不启内核、不动系统代理、不建网卡。
 
@@ -3442,6 +3898,7 @@ class Core:
             except Exception as e:  # noqa: BLE001
                 self.log(f"写回 tun.enabled 失败：{e}")
 
+    @_locked
     def tun_stop(self, reason="用户关闭TUN"):
         """关闭TUN：停引擎 -> 校验网卡/路由回收 -> 系统代理保持用户原值（不自动重挂PAC）。
 
@@ -3459,6 +3916,7 @@ class Core:
             self.log("TUN未确认关闭，tun.enabled保持true：" + "；".join(r.get("problems") or []))
         return r
 
+    @_locked
     def tun_recover(self):
         """把「上次没退干净」的现场收拾掉：停残留引擎、禁残留网卡、核对路由、回到 off。"""
         if self.tun is None:
@@ -3468,6 +3926,7 @@ class Core:
         self.log(f"TUN 复位：{r.get('detail') or r.get('state')}")
         return r
 
+    @_locked
     def tun_set_enabled(self, on, preset_id=None):
         """面板开关：启停TUN并记住意图（只改tun.enabled，不碰代理对象选择）。"""
         if self.tun is None:
@@ -3500,6 +3959,7 @@ class Core:
             r["warnings"] = (r.get("warnings") or []) + ["运行态已切换，但写config.json失败：" + str(saved.get("error"))]
         return r
 
+    @_locked
     def tun_outlet_sync(self, preset_id=None):
         """出口内核变了：端点未变就不碰TUN；类型变了只切selector（不重建网卡）。"""
         if self.tun is None:
@@ -3561,15 +4021,9 @@ class Core:
                                "kernel_preset": self.st.get("kernel_preset") or "",
                                "port": outlet.get("port")}
         if st.get("state") == "running" and not (kernel_alive and port_ok):
-            if not getattr(self, "_tun_outlet_guard", False):
-                self._tun_outlet_guard = True
-                self.log("TUN 出口不可用（内核存活=%s，端口可连=%s）：立即关闭 TUN，避免流量进黑洞"
-                         % (kernel_alive, port_ok))
-                threading.Thread(target=self._tun_outlet_guard_stop,
-                                 name="tun-outlet-guard", daemon=True).start()
             st["state"] = "degraded"
             st["warnings"] = (st.get("warnings") or []) + [
-                "出口内核已不可用：TUN 正在被关闭（否则流量会进黑洞）"]
+                "出口内核已不可用：将自动关闭 TUN（否则流量会进黑洞）"]
         # 面板进程是否已提权：TUN 的前置条件里最容易忘的一条，直接摆在状态里
         try:
             st["elevated"] = bool(self.tun.probe.is_admin())
@@ -3610,6 +4064,25 @@ class Core:
         st["rules_user"] = tun.get("rules") or []
         self._tun_cache = (now, st)
         return st
+
+    def tun_outlet_guard(self):
+        """看门狗调用：TUN 在跑但出口不可用时自动关闭 TUN（读取状态接口本身不做这个动作）。"""
+        if self.tun is None:
+            return {"ok": True, "changed": False}
+        st = self.tun_status(force=True)
+        if st.get("state") != "degraded":
+            return {"ok": True, "changed": False}
+        health = st.get("outlet_health") or {}
+        if health.get("kernel_alive") and health.get("port_listening"):
+            return {"ok": True, "changed": False}
+        if getattr(self, "_tun_outlet_guard", False):
+            return {"ok": True, "changed": False, "already": True}
+        self._tun_outlet_guard = True
+        self.log("TUN 出口不可用（内核存活=%s，端口可连=%s）：立即关闭 TUN，避免流量进黑洞"
+                 % (health.get("kernel_alive"), health.get("port_listening")))
+        threading.Thread(target=self._tun_outlet_guard_stop,
+                         name="tun-outlet-guard", daemon=True).start()
+        return {"ok": True, "changed": True}
 
     def _tun_outlet_guard_stop(self):
         try:

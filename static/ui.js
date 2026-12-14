@@ -75,14 +75,14 @@
   function syncSvc() {
     var t = svcEl ? (svcEl.textContent || "") : "";
     var online = t.indexOf("服务在线") >= 0;
-    var offline = t.indexOf("未连接") >= 0;
+    var offline = t.indexOf("未连接") >= 0 || t.indexOf("暂时不可用") >= 0;
     if (svcEl) {
       svcEl.classList.toggle("online", online);
       svcEl.classList.toggle("offline", offline);
     }
     var dot = $("side-dot");
     if (dot) { dot.classList.toggle("on", online); dot.classList.toggle("off", offline); }
-    setText("side-status-text", online ? "服务在线" : (offline ? "服务未连接" : "正在连接服务"));
+    setText("side-status-text", online ? "服务在线" : (offline ? "状态暂时不可用（正在重连）" : "正在连接服务"));
   }
 
   /* ------------------------------------------------------------ 绑定 */

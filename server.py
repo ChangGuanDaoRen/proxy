@@ -9,6 +9,8 @@ import json
 import mimetypes
 import socket
 import sys
+import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,6 +44,8 @@ def dispatch(name, params):
         "kernel.stop": lambda: C.stop(),
         "all.off": lambda: C.all_off(),
         "proxy.restore": lambda: C.restore_proxy(),
+        "proxy.disable_dead": lambda: C.disable_dead_local_proxy(bool(p.get("confirm"))),
+        "proxy.restore_repair": lambda: C.restore_repaired_proxy(),
         "proxy.scope": lambda: C.set_scope(p.get("scope"), p.get("browser")),
         "config.text": lambda: C.config_text(p.get("preset_id")),
         "config.save_text": lambda: C.config_save_text(p.get("preset_id"), p.get("text", "")),
@@ -220,6 +224,24 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, C.save_config(body))
 
 
+def _start_watchdog(core_obj):
+    """后台看门狗：内核进程被外部杀掉时做清理（不放在 /api/state 里，读取接口保持只读）。"""
+    def _loop():
+        while True:
+            time.sleep(2.0)
+            try:
+                core_obj.reconcile_dead_kernel()
+            except Exception:
+                pass
+            try:
+                core_obj.tun_outlet_guard()
+            except Exception:
+                pass
+    t = threading.Thread(target=_loop, name="dead-kernel-watchdog", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     svc = C.config["service"]
     bind = "0.0.0.0" if svc.get("allow_lan") else svc.get("bind", "127.0.0.1")
@@ -255,6 +277,7 @@ def main():
         probe.close()
 
     atexit.register(C.shutdown)
+    _start_watchdog(C)
     try:
         srv = ThreadingHTTPServer((bind, port), Handler)
     except OSError as e:

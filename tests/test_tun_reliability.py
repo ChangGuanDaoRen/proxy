@@ -253,8 +253,14 @@ class CoreHarness(unittest.TestCase):
         self._real_stop = core.Core.stop          # 打桩前抓住真实实现
         self.hkcu_writes = []                     # 记录「本会写到注册表」的值，绝不真写
         for patcher in (
+            mock.patch.object(core.Core, "_read_proxy_fields",
+                              staticmethod(lambda: {"enable": 0, "server": "", "autoconfig": "",
+                                                   "has_enable": True, "has_server": False,
+                                                   "has_autoconfig": False})),
             mock.patch.object(core.Core, "_write_proxy",
                               staticmethod(lambda en, sv, ac=None: self.hkcu_writes.append((en, sv, ac)))),
+            mock.patch.object(core.Core, "_write_proxy_fields_exact",
+                              staticmethod(lambda f: self.hkcu_writes.append(dict(f or {})))),
             mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 999, "port": 17890}),
             mock.patch.object(core.Core, "stop", return_value={"ok": True}),
             mock.patch.object(core.Core, "stop_kernel_only", return_value={"ok": True}),
@@ -382,37 +388,158 @@ class TestPreflightWhileRunning(CoreHarness):
 
 
 class TestBadProxyHeal(CoreHarness):
-    def test_dead_local_proxy_is_closed(self):
+    def _fake_proxy(self, c, fields, listening=False, writes=None):
+        """给 Core 装一份内存版 HKCU 代理三键（绝不碰真实注册表）。"""
+        store = {"fields": dict(fields)}
+        if writes is None:
+            writes = []
+        def read():
+            return dict(store["fields"])
+        def write_exact(f):
+            writes.append(dict(f or {}))
+            store["fields"] = dict(f or {})
+        c._read_proxy_fields = read
+        c._write_proxy_fields_exact = write_exact
+        c._write_proxy = lambda en, sv, ac=None: writes.append((en, sv, ac))
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: bool(listening))):
+            pass
+        return store, writes
+
+    def _fields(self, en=1, sv="127.0.0.1:8080", ac="", has_server=True, has_ac=False):
+        return {"enable": en, "server": sv, "autoconfig": ac,
+                "has_enable": True, "has_server": has_server, "has_autoconfig": has_ac}
+
+    def test_dead_local_proxy_diagnostic_only_never_writes(self):
         c = self.make()
-        written = []
-        c._read_proxy = lambda: (1, "127.0.0.1:8080", "")
-        c._write_proxy = lambda en, sv, ac=None: written.append((en, sv, ac))
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
-            c._heal_dead_local_proxy()
-        self.assertEqual(written, [(0, "", "")])
-        self.assertEqual(c.st["bad_proxy_fixed"]["server"], "127.0.0.1:8080")
+        store, writes = self._fake_proxy(c, self._fields())
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "PROXY_DEAD_CONFIRM_SECONDS", 0):
+            c.proxy_diagnostic()
+            st = c.state()
+            st2 = c.state()
+        self.assertEqual(writes, [], "状态读取不得写注册表")
+        self.assertEqual(store["fields"]["server"], "127.0.0.1:8080")
+        d = st["proxy_diag"]
+        self.assertEqual(d["current"]["server"], "127.0.0.1:8080")
+        self.assertEqual(d["port"], 8080)
+        self.assertFalse(d["listening"])
+        self.assertEqual(d["conclusion"], "unreachable")
+        self.assertTrue(d["checked_at"])
+        self.assertTrue(d["suggested_action"])
+        self.assertEqual(st2["proxy_diag"]["current"]["server"], "127.0.0.1:8080")
 
     def test_live_local_proxy_is_left_alone(self):
         c = self.make()
-        written = []
-        c._read_proxy = lambda: (1, "127.0.0.1:8080", "")
-        c._write_proxy = lambda en, sv, ac=None: written.append((en, sv, ac))
+        store, writes = self._fake_proxy(c, self._fields())
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)):
-            c._heal_dead_local_proxy()
-        self.assertEqual(written, [])
+            d = c.proxy_diagnostic()
+            r = c.disable_dead_local_proxy(True)
+        self.assertEqual(d["conclusion"], "ok")
+        self.assertFalse(d["can_disable"])
+        self.assertFalse(r["ok"])
+        self.assertEqual(writes, [])
 
     def test_remote_proxy_and_pac_are_never_touched(self):
         c = self.make()
-        written = []
-        c._write_proxy = lambda en, sv, ac=None: written.append((en, sv, ac))
-        for en, sv, ac in ((1, "10.0.0.1:8080", ""), (1, "127.0.0.1:8080", "http://127.0.0.1:8767/x.pac"),
-                           (0, "127.0.0.1:8080", "")):
-            c._read_proxy = lambda e=en, s=sv, a=ac: (e, s, a)
-            c._heal_dead_local_proxy()
+        cases = (
+            ("remote", self._fields(sv="10.0.0.1:8080"), "remote_or_other"),
+            ("pac", self._fields(ac="http://127.0.0.1:8767/x.pac", has_ac=True), "pac"),
+            ("off", self._fields(en=0), "disabled"),
+        )
+        for name, fields, want in cases:
+            store, writes = self._fake_proxy(c, fields)
+            with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+                d = c.proxy_diagnostic()
+                r = c.disable_dead_local_proxy(True)
+            self.assertEqual(d["conclusion"], want, name)
+            self.assertFalse(d["can_disable"], name)
+            self.assertFalse(r["ok"], name)
+            self.assertEqual(writes, [], name)
+        store, writes = self._fake_proxy(c, self._fields())
         c.st["system_proxy_modified"] = True
-        c._read_proxy = lambda: (1, "127.0.0.1:8080", "")
-        c._heal_dead_local_proxy()
-        self.assertEqual(written, [])
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+            d = c.proxy_diagnostic()
+            r = c.disable_dead_local_proxy(True)
+        self.assertEqual(d["conclusion"], "managed_by_panel")
+        self.assertFalse(r["ok"])
+        self.assertEqual(writes, [])
+
+    def test_transient_unreachable_needs_confirmation_window(self):
+        c = self.make()
+        store, writes = self._fake_proxy(c, self._fields())
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+            d1 = c.proxy_diagnostic()
+            self.assertEqual(d1["conclusion"], "unverified")
+            self.assertFalse(d1["can_disable"])
+            with mock.patch.object(core.Core, "PROXY_DEAD_CONFIRM_SECONDS", 0):
+                d2 = c.proxy_diagnostic()
+            self.assertEqual(d2["conclusion"], "unreachable")
+            self.assertTrue(d2["can_disable"])
+        self.assertEqual(writes, [])
+
+    def test_disable_requires_confirm_and_preserves_original(self):
+        c = self.make()
+        f = self._fields(sv="127.0.0.1:8080", has_server=True)
+        store, writes = self._fake_proxy(c, f)
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+            r0 = c.disable_dead_local_proxy(False)
+            self.assertFalse(r0["ok"])
+            self.assertEqual(writes, [])
+            r = c.disable_dead_local_proxy(True)
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertFalse(store["fields"]["enable"])
+        self.assertEqual(store["fields"]["server"], "127.0.0.1:8080")       # 不再丢失 ProxyServer
+        self.assertFalse(store["fields"]["has_autoconfig"])
+        self.assertEqual(c.st["proxy_repair"]["original"]["server"], "127.0.0.1:8080")
+        # 恢复：逐字段还原原始值（包括原始存在性）
+        rr = c.restore_repaired_proxy()
+        self.assertTrue(rr["ok"], rr.get("error"))
+        self.assertEqual(store["fields"]["enable"], 1)
+        self.assertEqual(store["fields"]["server"], "127.0.0.1:8080")
+        self.assertFalse(store["fields"]["has_autoconfig"])
+        self.assertIsNone(c.st.get("proxy_repair"))
+
+    def test_restore_exact_when_original_field_absent(self):
+        c = self.make()
+        store, writes = self._fake_proxy(c, self._fields())
+        c.st["proxy_repair"] = {
+            "at": "2026-12-14 18:00:00",
+            "original": {"enable": 1, "server": "", "autoconfig": "",
+                         "has_enable": True, "has_server": False, "has_autoconfig": False},
+            "state": "applied",
+        }
+        rr = c.restore_repaired_proxy()
+        self.assertTrue(rr["ok"], rr.get("error"))
+        self.assertFalse(store["fields"]["has_server"])
+        self.assertEqual(store["fields"]["enable"], 1)
+
+    def test_disable_write_failure_is_reported_and_no_lie(self):
+        c = self.make()
+        store, writes = self._fake_proxy(c, self._fields())
+        def boom(f):
+            raise OSError("拒绝访问")
+        c._write_proxy_fields_exact = boom
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+            r = c.disable_dead_local_proxy(True)
+        self.assertFalse(r["ok"])
+        self.assertIn("写入系统代理失败", r["error"])
+        self.assertIsNone(c.st.get("proxy_repair"))
+        self.assertEqual(store["fields"]["enable"], 1)
+
+    def test_restore_failure_keeps_record_for_retry(self):
+        c = self.make()
+        store, writes = self._fake_proxy(c, self._fields())
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+            self.assertTrue(c.disable_dead_local_proxy(True)["ok"])
+        orig_write = c._write_proxy_fields_exact
+        c._write_proxy_fields_exact = lambda f: (_ for _ in ()).throw(OSError("写入失败"))
+        rr = c.restore_repaired_proxy()
+        self.assertFalse(rr["ok"])
+        self.assertIsNotNone(c.st.get("proxy_repair"))
+        c._write_proxy_fields_exact = orig_write
+        rr2 = c.restore_repaired_proxy()
+        self.assertTrue(rr2["ok"], rr2.get("error"))
+        self.assertIsNone(c.st.get("proxy_repair"))
 
 
 class TestStopGuard(CoreHarness):
@@ -473,11 +600,15 @@ class TestStopGuard(CoreHarness):
                 mock.patch.object(core.Core, "tun_stop", return_value={"ok": True}) as ts, \
                 mock.patch.object(core.Core, "tun_rule_set", return_value={"rules": [], "warnings": []}):
             st = c.tun_status(force=True)
+            # 读取状态只报 degraded，不自己关 TUN
             import time as _t
+            _t.sleep(0.2)
+            self.assertFalse(ts.called, "tun_status 只读，不应自己触发 tun_stop")
+            c.tun_outlet_guard()
             _t.sleep(0.2)
         self.assertEqual(st["state"], "degraded")
         self.assertFalse(st["outlet_health"]["kernel_alive"])
-        self.assertTrue(ts.called)                                 # 出口不可用 → 关 TUN
+        self.assertTrue(ts.called)                                 # 看门狗触发 → 关 TUN
 
 
 class TestAdapterEndpoints(unittest.TestCase):

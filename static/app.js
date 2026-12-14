@@ -16,7 +16,12 @@ let PIPELINE = null, PIPELINE_STEP = 3;
 let NODES = null;        // 最近一次 /api/nodes：{ meta, gen, clash_api, nodes[] }
 let NODES_OPEN = false;  // 当前是否停在「节点管理」页（只看这个页的3秒轻刷新）
 let NODES_KERNEL = null; // 最近一次 /api/nodes.kernel：{ running, preset, pid, pool }
-let LAST_BAD_PROXY = "";  // 已经提示过的「外部坏代理已自动关闭」事件时间
+let LAST_STATE = null;    // 最后一次成功读取的 /api/state（断连时保留，仅标记过期）
+let LAST_OK_AT = "";     // 最后一次成功读取状态的时间
+let SVC_STALE = false;    // 当前展示的是否为「过期状态」
+let FAIL_COUNT = 0;       // 连续请求失败次数（用于防抖）
+let STALE_SINCE = 0;      // 连续失败开始的时间戳
+let STALE_TOASTED = false;
 
 const KERNEL_FIELDS = [
   ["id", "ID"], ["label", "名称"], ["exe", "exe路径"],
@@ -58,11 +63,16 @@ function toast(msg) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => { t.style.display = "none"; }, 4200);
 }
-/* ---------------------------------------------------------------- 长操作进度条
+/* ---------------------------------------------------------------- 长操作进度条与统一协调
    toast 4.2 秒就消失，而测速/更新订阅/重建配置要几十秒到几分钟。这里给一个常驻条：
-   操作名 + 当前阶段 + 已经过的真实秒数（不编造百分比，也没有假进度）。 */
+   操作名 + 当前阶段 + 已经过的真实秒数（不编造百分比，也没有假进度）。
+   协调器：同一时刻只有一个长操作占用（COORD.active = 名称/作用域/拥有者/状态）；
+   互斥操作用 runOp 进入；浏览器对象队列用 coordClaim(owner="objects-queue") 进入，
+   允许连续点击把最新意图合并进 OBJ_WANT，但不允许与 TUN/内核切换/关闭代理并发。 */
 const OP = { name: "", t0: 0, timer: null };
 let OP_BUSY = 0;
+const COORD = { active: null };   // { id, name, scopes, owner, state, t0 }
+const LOCKS = {};                 // scope -> Set(持有者 token id)
 function opEl(id) { return document.getElementById(id); }
 function opDetail(text) { const d = opEl("op-detail"); if (d) d.textContent = text || ""; }
 function opShow(name, detail) {
@@ -83,32 +93,75 @@ function opHide() {
   clearInterval(OP.timer); OP.timer = null; OP.t0 = 0; OP.name = "";
   const bar = opEl("op-bar"); if (bar) bar.hidden = true;
 }
-function setLock(scope, on) {
-  document.querySelectorAll('[data-lock="' + scope + '"]').forEach(function (el) {
-    if (on) {
-      el.dataset.lockWas = el.disabled ? "1" : "0";
-      el.disabled = true;
-    } else if (el.dataset.lockWas !== "1") {
-      el.disabled = false;
+function lockHas(scope) { return !!(LOCKS[scope] && LOCKS[scope].size); }
+/* 把锁状态同步到所有带 data-lock 的控件（含动态生成的卡片/行内按钮）：
+   - data-base-disabled="1" 表示控件自身不可用（如缺配置的内核），锁释放后也不能启用；
+   - data-lock-merge="1" 的控件在「对象队列自己占用」时仍然允许点击（合并多选意图）。 */
+function applyLocks() {
+  if (!document.querySelectorAll) return;
+  document.querySelectorAll("[data-lock]").forEach(function (el) {
+    const raw = el.getAttribute("data-lock") || "";
+    const scopes = raw.split(/\s+/).filter(Boolean);
+    let locked = scopes.some(function (s) { return lockHas(s); });
+    const merge = el.getAttribute("data-lock-merge") === "1";
+    if (locked && merge) {
+      locked = !!(COORD.active && COORD.active.owner !== "objects-queue");
     }
+    const base = el.getAttribute("data-base-disabled") === "1";
+    el.disabled = base || locked;
+    el.classList.toggle("is-locked", locked);
+    if (locked) el.setAttribute("aria-disabled", "true");
+    else if (!base) el.removeAttribute("aria-disabled");
   });
+}
+function setLock(scope, on, token) {
+  if (!LOCKS[scope]) LOCKS[scope] = new Set();
+  const tk = token || "lock";
+  if (on) LOCKS[scope].add(tk); else LOCKS[scope].delete(tk);
+  applyLocks();
+}
+function coordClaim(name, scopes, owner) {
+  if (COORD.active) return null;
+  const token = {
+    id: "op-" + Date.now() + "-" + Math.random().toString(36).slice(2),
+    name: name || "处理", scopes: (scopes || []).slice(), owner: owner || name || "op",
+    state: "running", t0: Date.now()
+  };
+  COORD.active = token;
+  OP_BUSY = 1;
+  token.scopes.forEach(function (sc) { setLock(sc, true, token.id); });
+  return token;
+}
+function coordRelease(token) {
+  if (!token) return;
+  if (COORD.active === token) COORD.active = null;
+  OP_BUSY = 0;
+  token.scopes.forEach(function (sc) { setLock(sc, false, token.id); });
+  applyLocks();
+}
+function coordInfo() {
+  const a = COORD.active;
+  return a ? { name: a.name, scopes: a.scopes.slice(), owner: a.owner, state: a.state } : null;
+}
+function coordBusyMsg() {
+  return COORD.active ? ("正在「" + (COORD.active.name || "处理") + "」，请等它结束…") : "";
 }
 /* 同一个互斥域里只允许一个长操作；重复点击直接提示，不发第二个请求。 */
 async function runOp(name, detail, locks, fn) {
-  if (OP_BUSY > 0) {
-    toast("正在「" + (OP.name || "处理") + "」，请等它结束…");
-    return { ok: false, busy: true };
+  if (COORD.active) {
+    toast(coordBusyMsg());
+    return { ok: false, busy: true, busy_with: COORD.active.name };
   }
-  OP_BUSY++;
-  const scopes = locks || [];
-  scopes.forEach(function (sc) { setLock(sc, true); });
+  const token = coordClaim(name, locks || [], name);
+  if (!token) { toast(coordBusyMsg()); return { ok: false, busy: true }; }
   opShow(name, detail);
   try {
     return await fn(opDetail);
+  } catch (e) {
+    return { ok: false, error: String(e) };
   } finally {
-    scopes.forEach(function (sc) { setLock(sc, false); });
+    coordRelease(token);
     opHide();
-    OP_BUSY--;
   }
 }
 
@@ -248,8 +301,14 @@ function logAutoOff() {
 async function refreshState() {
   try {
     const r = await jget("/api/state");
+    if (!r || r.ok === false) throw new Error((r && r.error) || "状态接口返回失败");
     const s = r.state || {};
+    const wasStale = SVC_STALE;
+    FAIL_COUNT = 0; STALE_SINCE = 0; SVC_STALE = false; STALE_TOASTED = false;
     SVC_ONLINE = true;
+    LAST_STATE = s;
+    LAST_OK_AT = new Date().toTimeString().slice(0, 8);
+    setStaleUi(false);
     document.getElementById("svc").textContent =
       "服务在线 " + (s.service_bind || "") + ":" + (s.service_port || "");
     // 实时日志页「原始状态（调试用）」字段表
@@ -270,76 +329,59 @@ async function refreshState() {
     const rawEl = document.getElementById("state-raw");
     if (rawEl) rawEl.textContent = JSON.stringify(s, null, 2);
     PICKS = s.picks || null;
-    const bpf = s.bad_proxy_fixed;
-    if (bpf && bpf.at && bpf.at !== LAST_BAD_PROXY) {
-      LAST_BAD_PROXY = bpf.at;
-      toast("检测到系统代理指向无服务的 " + bpf.server + "，已自动关闭它（否则浏览器会整页报代理错误）");
-    }
     renderRichState(s);
+    renderProxyDiag(s.proxy_diag);
     renderObjects();
     renderKernelPicks(s.picks);
     renderTun(s.tun);
     renderKernelUpdates();
     if (NODES_OPEN) refreshNodesLight();
+    if (wasStale) toast("已重新连接面板服务，状态已刷新");
   } catch (e) {
-    renderOffline(e);
+    onStateFailure(e);
   }
 }
 
-/* 面板服务离线（最常见：控制台按了Ctrl+C）。
-   后端shutdown() 已经停内核、还原系统代理、清空active_objects；
-   这里把已经打开的页面同步成「关闭」，避免页面停留在旧的高亮上骗人。 */
-function renderOffline(e) {
-  const was = SVC_ONLINE;
+/* 面板服务暂时不可达 ≠ 代理已关闭。
+   单次失败：保持上次成功读取的状态与卡片，不做任何推断；
+   连续失败（防抖后）：标记为「状态暂时不可用 / 正在重新连接」，保留 LAST_STATE；
+   绝不把 PICKS 清空、不把内核/TUN 标成关闭、不声称系统代理已还原。 */
+function setStaleUi(on, msg) {
+  const banner = document.getElementById("status-stale");
+  if (banner) {
+    banner.hidden = !on;
+    if (on && msg) banner.textContent = msg;
+  }
+}
+function prefixStaleText(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const cur = el.textContent || "";
+  if (!cur.startsWith("状态暂时不可用")) el.dataset.staleOrig = cur;
+  el.textContent = "状态暂时不可用（正在重连）· " + (el.dataset.staleOrig || "");
+}
+function onStateFailure(e) {
+  FAIL_COUNT++;
   SVC_ONLINE = false;
+  if (!STALE_SINCE) STALE_SINCE = Date.now();
+  const elapsed = Date.now() - STALE_SINCE;
+  // 防抖：单次网络抖动不弹错、不改界面；连续两次失败或持续超过 5 秒才标记过期
+  const showStale = FAIL_COUNT >= 2 || elapsed >= 5000;
+  if (!showStale) return;
+  SVC_STALE = true;
   const svc = document.getElementById("svc");
-  if (svc) svc.textContent = "服务未连接 · 代理已关闭";
-
-  // 清空激活集合并抹掉运行徽章，让「关闭」块高亮、对象卡片全部不高亮
-  const p = Object.assign({}, PICKS || {});
-  p.active_objects = [];
-  p.kernel_running = false;
-  p.browser_running = false;
-  p.targets = (p.targets || []).map(x => Object.assign({}, x, { running: false, pid: null }));
-  p.kernels = (p.kernels || []).map(k => Object.assign({}, k, { running: false }));
-  PICKS = p;
-  renderObjects();
-  renderKernelPicks(p);
-
-  const note = document.getElementById("objects-note");
-  if (note) note.textContent = "面板服务已停止 · 系统代理已还原 · 代理对象已切回「关闭」";
-  const kn = document.getElementById("kernel-picks-note-k");
-  if (kn) kn.textContent = "面板服务已停止 · 内核未运行";
-
-  const stEl = document.getElementById("state");
-  if (stEl) stEl.innerHTML = '<div><div class="k">面板服务</div><div class="v">未连接（内核已停）</div></div>';
-  const rawEl = document.getElementById("state-raw");
-  if (rawEl) rawEl.textContent = "面板服务未连接：" + String(e);
-  const extra = document.getElementById("status-extra");
-  if (extra) extra.innerHTML = statusItem("面板服务", badge("未连接", "badge-dim"),
-    "Ctrl+C后已自动停止内核、还原系统代理、把代理对象切回「关闭」");
-  const chain = document.getElementById("pipeline-chain");
-  if (chain) chain.textContent = "面板服务已停止 · 代理链路关闭";
-  const steps = document.getElementById("pipeline-steps");
-  if (steps) steps.innerHTML = "";
-  const nx = document.getElementById("pipeline-next");
-  if (nx) nx.textContent = "重新启动go面板后可再次选择代理对象";
-  const out = document.getElementById("outlet-result");
-  if (out) out.textContent = "面板服务未连接，出口探测不可用";
-  const tech = document.getElementById("status-tech");
-  if (tech) tech.innerHTML = statusItem("系统代理（HKCU 当前值）", "未读取", "面板服务未连接");
-  // TUN 区同样不能停留在旧读数上
-  const tb = document.getElementById("tun-badge");
-  if (tb) tb.innerHTML = badge("服务未连接", "badge-bad");
-  const ts = document.getElementById("tun-status");
-  if (ts) ts.innerHTML = '<p class="hint">面板服务未连接：TUN 状态不可读。重新启动 go 面板后再启用。</p>';
-  setText("tun-note", "");
-  const tgl = document.getElementById("tun-toggle");
-  if (tgl) { tgl.disabled = true; tgl.textContent = "启用 TUN"; }
-  const tm = document.getElementById("tun-matrix");
-  if (tm) tm.innerHTML = "";
-
-  if (was) toast("面板服务已停止（Ctrl+C）：系统代理已还原，代理对象已自动切回「关闭」");
+  if (svc) svc.textContent = "状态暂时不可用 · 正在重连";
+  const when = LAST_OK_AT || "从未成功读取";
+  const msg = "状态暂时不可用（最后一次成功读取 " + when + "），正在重新连接面板服务。" +
+    "界面保留最后一次状态并标记为过期；代理是否关闭、系统代理是否还原当前未知，不代表已关闭。";
+  setStaleUi(true, msg);
+  prefixStaleText("objects-note");
+  prefixStaleText("kernel-picks-note-k");
+  prefixStaleText("tun-note");
+  if (!STALE_TOASTED) {
+    STALE_TOASTED = true;
+    toast("暂时无法连接面板服务，正在重新连接；界面保留最后一次状态，不代表代理已关闭");
+  }
 }
 function setText(id, v) { const el = document.getElementById(id); if (el) el.textContent = v; }
 
@@ -449,6 +491,190 @@ function renderRichState(s) {
     }
   }
 }
+/* ---------------------------------------------------------------- 弹窗可访问性与焦点管理 */
+const MODAL_FOCUS = {};
+function modalFocusables(bd) {
+  if (!bd || !bd.querySelectorAll) return [];
+  const sel = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.prototype.slice.call(bd.querySelectorAll(sel)).filter(function (el) {
+    return !el.hidden && !(el.style && el.style.display === "none") && el.getAttribute("aria-hidden") !== "true";
+  });
+}
+function anyModalOpen() {
+  if (!document.querySelectorAll) return false;
+  return document.querySelectorAll(".modal-backdrop.is-open").length > 0;
+}
+function showModal(backdropId, focusSelector) {
+  const bd = document.getElementById(backdropId);
+  if (!bd) return;
+  if (!bd.classList.contains("is-open")) {
+    const ae = document.activeElement;
+    MODAL_FOCUS[backdropId] = (ae && ae !== document.body) ? ae : null;
+  }
+  bd.classList.add("is-open");
+  const shell = document.getElementById("app-shell");
+  if (shell) { shell.inert = true; shell.setAttribute("aria-hidden", "true"); }
+  let target = null;
+  if (focusSelector && bd.querySelector) target = bd.querySelector(focusSelector);
+  if (!target && bd.querySelector) target = bd.querySelector(".modal");
+  if (!target) target = document.getElementById(backdropId + "-ok");
+  if (target && target.focus) { try { target.focus(); } catch (e) { } }
+}
+function hideModal(backdropId) {
+  const bd = document.getElementById(backdropId);
+  if (!bd) return;
+  bd.classList.remove("is-open");
+  if (!anyModalOpen()) {
+    const shell = document.getElementById("app-shell");
+    if (shell) { shell.inert = false; shell.removeAttribute("aria-hidden"); }
+  }
+  const prev = MODAL_FOCUS[backdropId];
+  MODAL_FOCUS[backdropId] = null;
+  if (prev && prev.focus) { try { prev.focus(); } catch (e) { } }
+}
+if (document.addEventListener) {
+  document.addEventListener("keydown", function (e) {
+    if (!document.querySelectorAll) return;
+    const open = Array.prototype.slice.call(document.querySelectorAll(".modal-backdrop.is-open"));
+    if (!open.length) return;
+    const top = open[open.length - 1];
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (top.id === "tun-backdrop") closeTunModal();
+      else if (top.id === "obj-backdrop") closeObjModal();
+      else if (top.id === "addnode-backdrop") closeAddNodeModal();
+      else if (top.id === "confirm-backdrop") closeConfirmModal();
+      return;
+    }
+    if (e.key === "Tab") {
+      const f = modalFocusables(top);
+      if (!f.length) { e.preventDefault(); const d = top.querySelector && top.querySelector(".modal"); if (d && d.focus) d.focus(); return; }
+      const first = f[0], last = f[f.length - 1], active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !top.contains(active)) { e.preventDefault(); last.focus(); }
+      } else {
+        if (active === last || !top.contains(active)) { e.preventDefault(); first.focus(); }
+      }
+    }
+  });
+}
+
+/* ---------------------------------------------------------------- 系统代理诊断与人工修复 */
+function renderProxyDiag(d) {
+  const box = document.getElementById("proxy-diag");
+  const note = document.getElementById("proxy-diag-note");
+  const fixBtn = document.getElementById("proxy-fix-btn");
+  const restoreBtn = document.getElementById("proxy-restore-btn");
+  if (!box) return;
+  if (!d || !d.current) {
+    box.innerHTML = statusItem("系统代理检测", badge("暂无数据", "badge-dim"),
+      "等待面板返回诊断结果（只读检测，不会自动修改系统代理）");
+    if (fixBtn) fixBtn.style.display = "none";
+    if (restoreBtn) restoreBtn.style.display = "none";
+    if (note) note.textContent = "";
+    return;
+  }
+  const cur = d.current || {};
+  const cn = ({
+    ok: "正常（端口有监听）", unreachable: "失效本地代理（已确认端口无监听）",
+    unverified: "端口暂未监听（复检中）", managed_by_panel: "本项目设置的PAC分流（不处理）",
+    disabled: "系统代理未启用", pac: "使用PAC自动配置（不处理）",
+    remote_or_other: "远程代理/其它（不处理）", not_applicable: "不适用", unknown: "未知"
+  })[d.conclusion] || (d.conclusion || "—");
+  const rows = [
+    statusItem("ProxyEnable", String(cur.enable == null ? "—" : cur.enable), "0=关闭；1=启用"),
+    statusItem("ProxyServer", esc(cur.server || "(空)"), "原值会保留并记录，不丢失"),
+    statusItem("AutoConfigURL", esc(cur.autoconfig || "(空)"), "PAC 地址（不按本地固定端口处理）"),
+    statusItem("本地代理检测",
+      badge(cn, d.conclusion === "ok" ? "badge-ok" : (d.conclusion === "unreachable" ? "badge-bad" : "badge-dim")),
+      (d.local ? ((d.host || "") + ":" + (d.port == null ? "" : d.port) + " · ") : "") +
+      (d.listening === true ? "端口有监听" : (d.listening === false ? "端口无监听" : "未探测端口")) +
+      " · 检测时间 " + (d.checked_at || "—")),
+    statusItem("检测结论", d.reason || "—", d.suggested_action || "只读检测，不会自动修改系统代理"),
+  ];
+  if (d.repair && d.repair.original) {
+    const o = d.repair.original;
+    rows.push(statusItem("已保存的修复前原值", "ProxyEnable=" + o.enable + " · " + (o.server || "(空)"),
+      "记录时间 " + (d.repair.at || "—") + " · 可逐字段恢复"));
+  }
+  box.innerHTML = rows.join("");
+  if (fixBtn) fixBtn.style.display = d.can_disable ? "" : "none";
+  if (restoreBtn) restoreBtn.style.display = d.can_restore_repair ? "" : "none";
+  if (note) note.textContent = d.can_disable
+    ? "检测到失效本地代理；不会自动关闭，点按钮确认后才会修改注册表。"
+    : (d.can_restore_repair ? "有修改前的原始系统代理记录，可点「恢复修改前的系统代理」逐字段还原。" : "");
+  applyLocks();
+}
+let CONFIRM_CB = null;
+function openConfirmModal(opts) {
+  CONFIRM_CB = opts.onOk || null;
+  setText("confirm-title", opts.title || "确认操作");
+  setText("confirm-lead", opts.lead || "");
+  const d = document.getElementById("confirm-detail");
+  if (d) {
+    if (opts.detail) { d.textContent = opts.detail; d.style.display = "block"; }
+    else { d.textContent = ""; d.style.display = "none"; }
+  }
+  const ok = document.getElementById("confirm-ok");
+  if (ok) {
+    ok.textContent = opts.okText || "确认";
+    ok.className = opts.danger === false ? "btn-primary" : "btn-danger";
+  }
+  showModal("confirm-backdrop", "#confirm-ok");
+}
+function closeConfirmModal() {
+  CONFIRM_CB = null;
+  hideModal("confirm-backdrop");
+}
+function confirmModalOk() {
+  const cb = CONFIRM_CB;
+  closeConfirmModal();
+  if (cb) cb();
+}
+function disableDeadProxy() {
+  if (COORD.active) { toast(coordBusyMsg()); return; }
+  const d = (LAST_STATE && LAST_STATE.proxy_diag) || null;
+  if (!d || !d.current) { toast("还没有可用的本地代理检测结果"); return; }
+  const cur = d.current || {};
+  openConfirmModal({
+    title: "关闭失效本地代理",
+    lead: "检测到系统代理指向本机 " + (d.host || "?") + ":" + (d.port || "?") + "，端口当前没有监听。" +
+      "关闭只会把 ProxyEnable 设为 0，不会删除或改写 ProxyServer 与 AutoConfigURL；完整原始状态会保存下来，" +
+      "之后可用「恢复修改前的系统代理」逐字段还原。",
+    detail: "当前 ProxyEnable=" + cur.enable + "\n当前 ProxyServer=" + (cur.server || "(空)") +
+      "\n当前 AutoConfigURL=" + (cur.autoconfig || "(空)") + "\n检测时间=" + (d.checked_at || "—"),
+    okText: "确认关闭失效本地代理",
+    danger: true,
+    onOk: async function () {
+      const r = await runOp("关闭失效本地代理", "正在保存原始状态并关闭 ProxyEnable…", ["objects"],
+        async function () { return await api("proxy.disable_dead", { confirm: true }); });
+      if (!r || r.busy) return;
+      if (r.ok) toast("已关闭失效本地代理（原 ProxyServer 已保留并记录，可随时恢复）");
+      else toast("关闭失败：" + (r.error || "未知原因"));
+      await refreshState();
+    }
+  });
+}
+function restoreRepairedProxy() {
+  if (COORD.active) { toast(coordBusyMsg()); return; }
+  const d = (LAST_STATE && LAST_STATE.proxy_diag) || null;
+  openConfirmModal({
+    title: "恢复修改前的系统代理",
+    lead: "将把 ProxyEnable、ProxyServer、AutoConfigURL 逐字段恢复为关闭失效本地代理之前的原始值（包括原值是否存在）。",
+    okText: "确认恢复原始系统代理",
+    danger: false,
+    onOk: async function () {
+      const r = await runOp("恢复修改前的系统代理", "正在把注册表写回修复前的原始值…", ["objects"],
+        async function () { return await api("proxy.restore_repair", {}); });
+      if (!r || r.busy) return;
+      if (r.ok && r.restored === false) toast(r.detail || "没有需要恢复的原始系统代理记录");
+      else if (r.ok) toast("已恢复修改前的系统代理（逐字段还原）");
+      else toast("恢复失败：" + (r.error || "未知原因"));
+      await refreshState();
+    }
+  });
+}
+
 async function probeOutlet() {
   const u = (document.getElementById("probe-url") || {}).value || "";
   const params = { timeout: 6 };
@@ -469,14 +695,25 @@ function pickCard(o) {
   const state = o.on ? '<span class="pick-state">' + (o.running ? "选中 · 运行中" : "已选中") + "</span>" :
     (o.running ? '<span class="pick-state pick-state-run">运行中</span>' : "");
   // 不可用＝真的点不动（disabled 属性），不是只加个灰掉的 class
-  return '<button type="button" class="' + cls + '"' +
+  return '<button type="button" class="' + cls + '" data-focus-key="kernel:' + esc(o.id) + '"' +
+    ' aria-pressed="' + (o.on ? "true" : "false") + '"' +
     (fn ? ' data-lock="kernel"' : "") +
-    (o.disabled ? ' disabled aria-disabled="true"' : (fn ? ' onclick="' + fn + "('" + pickArg(o.id) + "')\"" : "")) +
+    (o.disabled ? ' data-base-disabled="1" disabled aria-disabled="true"' : (fn ? ' onclick="' + fn + "('" + pickArg(o.id) + "')\"" : "")) +
     ' title="' + esc(o.tip || "") + '">' +
     '<span class="pick-top"><span class="pick-name">' + esc(o.name) + "</span>" + state + "</span>" +
     '<span class="pick-meta">' + esc(o.meta) + "</span>" +
     '<span class="pick-foot">' + esc(o.foot) + "</span>" +
     "</button>";
+}
+function captureFocusKey(box) {
+  const a = document.activeElement;
+  if (!a || !box || !box.contains || !box.contains(a)) return "";
+  return (a.getAttribute && a.getAttribute("data-focus-key")) || "";
+}
+function restoreFocusKey(box, key) {
+  if (!key || !box || !box.querySelector) return;
+  const el = box.querySelector('[data-focus-key="' + String(key).replace(/"/g, '\\"') + '"]');
+  if (el && !el.disabled && el.focus) { try { el.focus(); } catch (e) { } }
 }
 function renderKernelPicks(p) {
   if (!p) return;
@@ -493,7 +730,11 @@ function renderKernelPicks(p) {
     });
   }).join("");
   const el = document.getElementById("kernel-picks-k");
-  if (el && el.dataset.sig !== kg) { el.dataset.sig = kg; el.innerHTML = kg; }
+  if (el && el.dataset.sig !== kg) {
+    const fk = captureFocusKey(el);
+    el.dataset.sig = kg; el.innerHTML = kg;
+    applyLocks(); restoreFocusKey(el, fk);
+  }
   const sel = p.selected_kernel || "";
   const kn = "共 " + (p.kernels || []).length + " 个内核 · 选中：" + (sel || "无") +
     (p.kernel_running ? " · 运行中：" + (p.current_kernel || sel)
@@ -517,7 +758,7 @@ function markSwitching(id) {
 async function selectKernel(id) {
   if (SWITCHING) { toast("正在切到 " + SWITCHING + "，请稍候…"); return; }
   const r = await runOp("切换出口内核", "正在停当前内核并启动 " + id + "（端口 17890 会短暂断开）…",
-    ["kernel"], async function (step) {
+    ["kernel", "objects"], async function (step) {
       SWITCHING = id;
       markSwitching(id);
       try {
@@ -569,9 +810,14 @@ function objLabel(id) {
   const x = ((PICKS && PICKS.targets) || []).find(t => t.id === id);
   return (x && x.label) || id;
 }
-function objCellButton(inner, cls, onclick, tip) {
-  return '<button type="button" class="' + cls + '" onclick="' + onclick +
-    '" title="' + esc(tip || "") + '">' + inner + "</button>";
+function objCellButton(inner, cls, onclick, tip, opts) {
+  opts = opts || {};
+  const attrs = ['data-lock="' + esc(opts.lock || "objects") + '"'];
+  if (opts.merge) attrs.push('data-lock-merge="1"');
+  if (opts.focusKey) attrs.push('data-focus-key="' + esc(opts.focusKey) + '"');
+  if (opts.pressed !== undefined) attrs.push('aria-pressed="' + (opts.pressed ? "true" : "false") + '"');
+  return '<button type="button" class="' + cls + '" ' + attrs.join(" ") +
+    ' onclick="' + onclick + '" title="' + esc(tip || "") + '">' + inner + "</button>";
 }
 
 function renderObjects() {
@@ -589,12 +835,12 @@ function renderObjects() {
   const offCard = objCellButton(
     '<span class="pick-top"><span class="pick-name">关闭代理</span>' +
     (offOn ? '<span class="pick-state">' + (offBusy ? "关闭中…" : "已关闭") + "</span>"
-            : '<span class="pick-state pick-state-run">运行中</span>') +
-    "</span>" +
+            : '<span class="pick-state pick-state-run">运行中</span>') + "</span>" +
     '<span class="pick-meta">点此关闭代理</span>' +
     '<span class="pick-foot">停内核与 TUN，系统代理还原</span>',
     "pick-card obj-off" + (offOn ? " is-on" : ""), "turnOffProxy()",
-    "关闭代理：停掉内核与 TUN，并把系统代理还原成你原来的设置");
+    "关闭代理：停掉内核与 TUN，并把系统代理还原成你原来的设置",
+    { merge: true, focusKey: "obj:off", pressed: offOn });
 
   const cards = items.map(x => {
     const on = (x.kind === "tun") ? (!!x.running || want.has(x.id)) : want.has(x.id);
@@ -620,7 +866,8 @@ function renderObjects() {
         '<span class="pick-meta">' + esc(meta) + "</span>" +
         '<span class="pick-foot">' + esc(foot) + "</span>",
         "pick-card obj-tun" + (on ? " is-on" : ""), "tunCardFlow()",
-        x.desc || "TUN 全局接管：先预检并确认，再接管整台机器的流量");
+        x.desc || "TUN 全局接管：先预检并确认，再接管整台机器的流量",
+        { lock: "tun objects", focusKey: "obj:tun", pressed: on });
     }
     const state = x.running ? badge("运行中 PID " + x.pid, "badge-ok") : badge("未运行", "badge-dim");
     const meta = x.path || "未配置路径";
@@ -631,42 +878,57 @@ function renderObjects() {
       '<span class="pick-meta">' + esc("浏览器 · " + meta) + "</span>" +
       '<span class="pick-foot">' + esc(foot) + "</span>",
       "pick-card" + (on ? " is-on" : ""), "toggleObjectCard('" + esc(x.id) + "')",
-      "点此代理/取消代理这个浏览器（可多选）") +
+      "点此代理/取消代理这个浏览器（可多选）",
+      { merge: true, focusKey: "obj:" + x.id, pressed: on }) +
       '<div class="obj-actions">' +
-      '<button type="button" class="mini-btn" onclick="editObject(\'' + esc(x.id) + '\')">编辑</button>' +
-      '<button type="button" class="mini-btn mini-danger" onclick="deleteObject(\'' + esc(x.id) + '\')">删除</button>' +
+      '<button type="button" class="mini-btn" data-lock="objects" data-focus-key="obj-edit:' + esc(x.id) +
+      '" onclick="editObject(\'' + esc(x.id) + '\')">编辑</button>' +
+      '<button type="button" class="mini-btn mini-danger" data-lock="objects" data-focus-key="obj-del:' + esc(x.id) +
+      '" onclick="deleteObject(\'' + esc(x.id) + '\')">删除</button>' +
       "</div></div>";
   }).join("");
   const addCard = objCellButton(
     '<span class="pick-top"><span class="pick-name">＋ 新建代理对象</span></span>' +
     '<span class="pick-meta">点击开始配置</span>',
-    "pick-card obj-add", "openNewObject()", "新建一个只代理某个浏览器的对象");
+    "pick-card obj-add", "openNewObject()", "新建一个只代理某个浏览器的对象",
+    { focusKey: "obj:add" });
   const sig = JSON.stringify([Array.from(want).sort(), Array.from(active).sort(),
     items.map(x => [x.id, x.running, x.pid, x.tun_state, x.elevated, x.exists, x.last_error]),
     OBJ_INFLIGHT, !!OBJ_WANT]);
   if (box.dataset.sig === sig) return;      // 内容没变：保持 DOM，避免焦点与滚动被重置
+  const fk = captureFocusKey(box);
   box.dataset.sig = sig;
   box.innerHTML = offCard + cards + addCard;
+  applyLocks();
+  restoreFocusKey(box, fk);
 
   const note = document.getElementById("objects-note");
   if (note) {
     const selCount = want.size;
     const cur = Array.from(want).map(objLabel).join(" · ") || "无";
+    const notRun = items.filter(x => active.has(x.id) && !x.running).map(x => x.label || x.id);
     note.textContent = "共 " + items.length + " 个对象 · " +
       (OBJ_INFLIGHT ? ("正在应用，最新选择：" + cur)
                     : (offOn ? "代理已关闭" : ("生效中 " + selCount + " 个：" + cur +
+                       (notRun.length ? ("（其中 " + notRun.length + " 个尚未运行：" + notRun.join("、") + "）") : "") +
                        (tunRunning ? " · TUN 正在接管全机" : ""))));
   }
 }
 
 /* 点一张卡片 = 改本地期望状态，然后交给串行泵提交 */
 function toggleObjectCard(id) {
+  if (COORD.active && COORD.active.owner !== "objects-queue") {
+    toast(coordBusyMsg()); return;
+  }
   if (id === "tun") { tunCardFlow(); return; }   // TUN 走统一的「预检 + 确认」流程
   const cur = objWantSet();
   if (cur.has(id)) cur.delete(id); else cur.add(id);
   queueObjects(cur);
 }
 function queueObjects(set) {
+  if (COORD.active && COORD.active.owner !== "objects-queue") {
+    toast(coordBusyMsg()); return;
+  }
   OBJ_WANT = new Set(set || []);
   OBJ_LAST = new Set(set || []);
   renderObjects();
@@ -674,79 +936,120 @@ function queueObjects(set) {
 }
 async function pumpObjects() {
   if (OBJ_INFLIGHT) return;            // 在飞：等它回来再取最新意图
+  if (COORD.active && COORD.active.owner !== "objects-queue") {
+    toast(coordBusyMsg());
+    OBJ_WANT = null; OBJ_LAST = null;
+    renderObjects();
+    return;
+  }
   OBJ_INFLIGHT = true;
-  OP_BUSY++;                            // 与其它长操作互斥：不并发改代理状态
+  const token = coordClaim("应用代理对象", ["objects", "kernel", "tun", "nodes"], "objects-queue");
+  if (!token) {
+    OBJ_INFLIGHT = false; OBJ_WANT = null; OBJ_LAST = null;
+    renderObjects();
+    return;
+  }
   try {
     while (OBJ_WANT) {
       const want = Array.from(OBJ_WANT);
       OBJ_WANT = null;
-      if (want.length === 0) { await doTurnOff(); continue; }
-      await applyObjects(want);
+      COORD.active.name = want.length ? "应用代理对象" : "关闭代理";
+      let ok;
+      if (want.length === 0) ok = await doTurnOff();
+      else ok = await applyObjects(want);
+      if (!ok) { OBJ_WANT = null; OBJ_LAST = null; break; }
       if (!OBJ_WANT) OBJ_LAST = null;   // 最新意图已落库：之后以服务端状态为准
     }
+  } catch (e) {
+    OBJ_WANT = null; OBJ_LAST = null;
+    toast("操作异常，已按服务端状态恢复：" + String(e));
   } finally {
+    coordRelease(token);
     OBJ_INFLIGHT = false;
-    OP_BUSY--;
     renderObjects();
   }
 }
 async function applyObjects(ids) {
   const label = ids.map(objLabel).join(" · ");
   opShow("应用代理对象", "正在应用：" + label);
-  let r;
+  let ok = false;
   try {
-    if (PICKS && !PICKS.kernel_running) {
-      const preset = PICKS.selected_kernel ||
-        ((PICKS.kernels || []).find(k => k.usable !== false) || {}).id || "";
-      if (!preset) {
-        toast("没有可用内核：请先到「出口内核」页选一个");
-        return;
+    let r = null;
+    try {
+      if (PICKS && !PICKS.kernel_running) {
+        const preset = PICKS.selected_kernel ||
+          ((PICKS.kernels || []).find(k => k.usable !== false) || {}).id || "";
+        if (!preset) {
+          r = { ok: false, error: "没有可用内核：请先到「出口内核」页选一个" };
+          toast("没有可用内核：已按服务端状态回滚");
+          return false;
+        }
+        opDetail("正在启动出口内核 " + preset + " …");
+        const kr = await api("kernel.start", { preset_id: preset });
+        if (!kr || !kr.ok) {
+          r = { ok: false, error: "内核启动失败：" + ((kr && kr.error) || "未知原因") };
+          toast("内核启动失败：" + ((kr && kr.error) || "未知原因") + "；已按服务端状态回滚");
+          return false;
+        }
       }
-      opDetail("正在启动出口内核 " + preset + " …");
-      const kr = await api("kernel.start", { preset_id: preset });
-      if (!kr || !kr.ok) {
-        toast("内核启动失败：" + ((kr && kr.error) || "未知原因"));
-        return;
-      }
+      opDetail("正在写入选择：" + label + "（后端会按差异启停浏览器）");
+      r = await api("targets.set_active", { ids: ids });
+    } catch (e) {
+      r = { ok: false, error: String(e) };
     }
-    opDetail("正在写入选择：" + label + "（后端会按差异启停浏览器）");
-    r = await api("targets.set_active", { ids: ids });
-  } catch (e) {
-    r = { ok: false, error: String(e) };
-  }
-  if (!r || !r.ok) {
-    OBJ_WANT = null; OBJ_LAST = null;    // 回滚：不再保留任何本地意图
-    toast("没应用成功：" + ((r && r.error) || "未知原因") + "；已按服务端状态回滚");
-  } else {
+    if (!r || !r.ok) {
+      toast("没应用成功：" + ((r && r.error) || "未知原因") + "；已按服务端状态回滚");
+      return false;
+    }
     const got = (r.active_objects || []).map(objLabel).join(" · ");
-    toast("已生效：" + (got || "无") + (r.warning ? "（" + r.warning + "）" : ""));
+    const partial = (r.applied === false) || r.status === "partial";
+    const detail = r.status_text || r.error || r.warning || "";
+    if (partial) {
+      toast("已记住选择，但代理尚未生效：" + (detail || "请查看状态区"));
+    } else if (got) {
+      toast("已生效：" + got + (r.warning ? "（" + r.warning + "）" : ""));
+    } else {
+      toast("已清空代理对象选择" + (r.warning ? "（" + r.warning + "）" : ""));
+    }
+    ok = true;
+    return true;
+  } finally {
+    if (!ok) { OBJ_WANT = null; OBJ_LAST = null; }   // 回滚：不留下过期的本地意图
+    try { await refreshState(); } catch (e) { }      // 以服务端为准
+    opHide();
   }
-  await refreshState();               // 以服务端为准
-  opHide();
 }
 async function doTurnOff() {
   opShow("关闭代理", "正在停内核与 TUN、还原系统代理…");
-  let r;
-  try { r = await api("kernel.stop", {}); } catch (e) { r = { ok: false, error: String(e) }; }
-  if (!r || !r.ok) {
-    // TUN 没确认关闭时后端会中止后续动作：这里绝不能提示成功
-    toast("关闭失败：" + ((r && r.error) || "未知原因") + "（出口内核保持运行，网络仍在接管）");
-    opHide(); await refreshState(); return;
+  let ok = false;
+  try {
+    let r;
+    try { r = await api("kernel.stop", {}); } catch (e) { r = { ok: false, error: String(e) }; }
+    if (!r || !r.ok) {
+      // TUN 没确认关闭时后端会中止后续动作：这里绝不能提示成功
+      toast("关闭失败：" + ((r && r.error) || "未知原因") + "（出口内核保持运行，网络仍在接管）");
+      return false;
+    }
+    if (r.tun && r.tun.ok === false) {
+      toast("TUN 未确认关闭：" + ((r.tun.problems || []).join("；") || "未知原因"));
+      return false;
+    }
+    opDetail("正在清空代理对象选择…");
+    let r2;
+    try { r2 = await api("targets.set_active", { ids: [] }); } catch (e) { r2 = { ok: false, error: String(e) }; }
+    if (!r2 || !r2.ok) {
+      toast("关闭失败：" + ((r2 && r2.error) || "未知原因"));
+      return false;
+    }
+    if (!OBJ_WANT) OBJ_LAST = null;   // 关闭期间若又点了对象，保留新意图交给泵继续
+    toast("代理已关闭（内核已停，系统代理已还原，TUN 已关闭）");
+    ok = true;
+    return true;
+  } finally {
+    if (!ok) { OBJ_WANT = null; OBJ_LAST = null; }
+    try { await refreshState(); } catch (e) { }
+    opHide();
   }
-  if (r.tun && r.tun.ok === false) {
-    toast("TUN 未确认关闭：" + ((r.tun.problems || []).join("；") || "未知原因"));
-    opHide(); await refreshState(); return;
-  }
-  opDetail("正在清空代理对象选择…");
-  let r2;
-  try { r2 = await api("targets.set_active", { ids: [] }); } catch (e) { r2 = { ok: false, error: String(e) }; }
-  if (!r2 || !r2.ok) {
-    toast("关闭失败：" + ((r2 && r2.error) || "未知原因"));
-    opHide(); await refreshState(); return;
-  }
-  OBJ_WANT = null; OBJ_LAST = null;
-  toast("代理已关闭（内核已停，系统代理已还原）");
-  opHide(); await refreshState();
 }
 function openNewObject() {
   resetObjForm();
@@ -755,12 +1058,10 @@ function openNewObject() {
   showObjModal();
 }
 function showObjModal() {
-  const bd = document.getElementById("obj-backdrop");
-  if (bd) bd.classList.add("is-open");
+  showModal("obj-backdrop", "#obj-name");
 }
 function closeObjModal() {
-  const bd = document.getElementById("obj-backdrop");
-  if (bd) bd.classList.remove("is-open");
+  hideModal("obj-backdrop");
 }
 function deleteObjectFromModal() {
   const id = (document.getElementById("obj-id") || {}).value || "";
@@ -822,7 +1123,7 @@ async function saveObject() {
   await loadCfg(); await refreshState();
 }
 async function deleteObject(id) {
-  if (!confirm("确定删除该代理对象？（正在代理它的话会同时停止这个浏览器对象）")) return;
+  if (!confirm("确定删除该代理对象？\n删除会从配置中移除这个对象；若它正在代理，会同时立即关闭它拉起的浏览器。\n不会删除浏览器本身、profile 目录或其它配置外的文件。")) return;
   const r = await runOp("删除代理对象", "正在删除并摘掉它的浏览器进程…", ["objects"],
     async function () { return await api("object.delete", { id: id }); });
   if (!r || r.busy) return;
@@ -855,7 +1156,11 @@ function renderKernelUpdates() {
   if (!t || !MATRIX) return;
   const cur = (PICKS && (PICKS.selected_kernel || PICKS.current_kernel)) || "";
   const k = (MATRIX.kernels || []).find(x => x.id === cur);
-  if (!k) { t.innerHTML = "<tbody><tr><td class='empty-row'>先在上方选中一个内核，再看它的更新方式</td></tr></tbody>"; return; }
+  if (!k) {
+    const empty = "<tbody><tr><td class='empty-row'>先在上方选中一个内核，再看它的更新方式</td></tr></tbody>";
+    if (t.dataset.sig !== empty) { t.dataset.sig = empty; t.innerHTML = empty; applyLocks(); }
+    return;
+  }
   let rows = "";
   if (!k.ways.length) {
     rows = '<tr><td colspan="6" class="empty-row">该内核没有外部配置文件，不提供更新方式（端口由程序内部决定）。</td></tr>';
@@ -886,7 +1191,8 @@ function renderKernelUpdates() {
         "</td></tr>";
     }
   }
-  t.innerHTML = "<thead><tr><th>源站</th><th>通道</th><th>槽位</th><th>目标文件</th><th>状态</th><th>操作</th></tr></thead><tbody>" + rows + "</tbody>";
+  const html = "<thead><tr><th>源站</th><th>通道</th><th>槽位</th><th>目标文件</th><th>状态</th><th>操作</th></tr></thead><tbody>" + rows + "</tbody>";
+  if (t.dataset.sig !== html) { t.dataset.sig = html; t.innerHTML = html; applyLocks(); }
 }
 
 /* ---------------------------------------------------------------- TUN全局接管
@@ -984,13 +1290,11 @@ function openTunModal(opts) {
     ok.textContent = opts.okText || "确认启用（全局接管）";
     ok.style.display = opts.canDo === false ? "none" : "";
   }
-  const bd = document.getElementById("tun-backdrop");
-  if (bd) bd.classList.add("is-open");
-  if (ok && opts.canDo !== false) { try { ok.focus(); } catch (e) { } }
+  const canDo = opts.canDo !== false;
+  showModal("tun-backdrop", canDo ? "#tun-modal-ok" : ".modal");
 }
 function closeTunModal() {
-  const bd = document.getElementById("tun-backdrop");
-  if (bd) bd.classList.remove("is-open");
+  hideModal("tun-backdrop");
   TUN_MODAL = { mode: "" };
 }
 async function tunModalConfirm() {
@@ -1002,7 +1306,7 @@ async function tunModalConfirm() {
 
 /* 卡片 / 「启用 TUN」按钮 / TUN 卡点击都走这里：先读状态，再决定是确认启用还是确认关闭 */
 async function tunCardFlow() {
-  if (OP_BUSY > 0) { toast("正在「" + (OP.name || "处理") + "」，请稍候…"); return; }
+  if (COORD.active) { toast(coordBusyMsg()); return; }
   let t = null;
   try {
     const r = await fetch("/api/tun");
@@ -1195,8 +1499,9 @@ function nodeRow(n, cur) {
   const remark = esc(n.remark || n.tag);
   const isCur = !!(cur && n.tag === cur);
   return '<tr data-tag="' + esc(n.tag) + '">' +
-    '<td><input type="checkbox" ' + (n.enabled ? "checked" : "") +
-      ' onchange="saveNode(\'' + esc(n.tag) + '\',{enabled:this.checked})"></td>' +
+    '<td><input type="checkbox" data-lock="nodes" data-focus-key="node-en:' + esc(n.tag) + '" ' +
+      (n.enabled ? "checked" : "") +
+      ' onchange="saveNode(\'' + esc(n.tag) + '\',{enabled:this.checked},this)"></td>' +
     '<td title="' + remark + '">' + remark + "</td>" +
     "<td>" + esc(n.type) + "</td>" +
     "<td>" + esc((n.server || "") + ":" + (n.port == null ? "" : n.port)) + "</td>" +
@@ -1205,9 +1510,10 @@ function nodeRow(n, cur) {
     '<td title="' + esc(n.last_test || "") + '">' + esc(nodeTime(n.last_test)) + "</td>" +
     '<td class="cur-cell">' + (isCur ? badge("当前", "badge-ok") : "") + "</td>" +
     '<td class="ops-cell">' +
-      '<button type="button" class="mini-btn" onclick="useNode(\'' + esc(n.tag) + '\')">使用</button>' +
-      '<button type="button" class="mini-btn mini-danger" onclick="delNode(\'' +
-      esc(n.tag) + '\')">删除</button></td></tr>';
+      '<button type="button" class="mini-btn" data-lock="nodes" data-focus-key="node-use:' + esc(n.tag) +
+      '" onclick="useNode(\'' + esc(n.tag) + '\')">使用</button>' +
+      '<button type="button" class="mini-btn mini-danger" data-lock="nodes" data-focus-key="node-del:' + esc(n.tag) +
+      '" onclick="delNode(\'' + esc(n.tag) + '\')">删除</button></td></tr>';
 }
 function renderNodesMeta(r) {
   const m = (r && r.meta) || {}, all = (r && r.nodes) || [];
@@ -1251,9 +1557,12 @@ async function renderNodes() {
     const bv = (b.delay_ms == null || b.delay_ms === "") ? Infinity : Number(b.delay_ms);
     return av === bv ? 0 : (av < bv ? -1 : 1);
   });
+  const fk = captureFocusKey(t);
   t.innerHTML = "<thead><tr><th>启用</th><th>备注</th><th>协议</th><th>服务器:端口</th>" +
     "<th>来源</th><th>延迟</th><th>最近测速</th><th>当前</th><th>操作</th></tr></thead><tbody>" +
     list.map(n => nodeRow(n, r.current)).join("") + "</tbody>";
+  applyLocks();
+  restoreFocusKey(t, fk);
   renderNodesMeta(r);
   renderNodesRaw(r);
   applyNodeKernel(r);
@@ -1287,7 +1596,7 @@ async function togglePool() {
   const name = act === "stop" ? "停止节点池" : (act === "switch" ? "切换到节点池" : "启动节点池");
   const r = await runOp(name,
     act === "stop" ? "正在停节点池内核…" : "正在启动节点池内核（不重建配置，秒起）…",
-    ["nodes"], async function () {
+    ["nodes", "kernel", "objects"], async function () {
       if (act === "stop") return await api("kernel.stop", {});
       if (act === "switch") return await api("kernel.apply", { preset: "pool" });
       return await api("kernel.start", { preset_id: "pool" });
@@ -1326,7 +1635,7 @@ async function refreshNodesLight() {
 /* 手动指定出口：tag为空 = 切回自动（urltest每5分钟挑最快） */
 async function useNode(tag) {
   if (!needPool(tag ? "切换节点" : "自动选择")) return;
-  const r = await runOp(tag ? "切换到指定节点" : "切回自动选择", "正在通过 clash_api 切换出口…", ["nodes"],
+  const r = await runOp(tag ? "切换到指定节点" : "切回自动选择", "正在通过 clash_api 切换出口…", ["nodes", "kernel", "objects"],
     async function () { return await api("pool.select", { tag: tag || "" }); });
   if (!r || r.busy) return;
   if (!r.ok) { toast(r.error || "切换失败"); return; }
@@ -1335,38 +1644,103 @@ async function useNode(tag) {
         : "已切到 " + ((rec && rec.remark) || tag) + "（当前出口：" + (r.now || tag) + "）");
   await renderNodes();
 }
-async function saveNode(tag, patch) {
-  const r = await api("nodes.patch", { tag: tag, patch: patch || {} });
+async function saveNode(tag, patch, el) {
+  const r = await runOp("保存节点设置", "正在写入 nodes.json（只改启用/备注）…", ["nodes", "objects", "kernel"],
+    async function () { return await api("nodes.patch", { tag: tag, patch: patch || {} }); });
+  if (!r || r.busy) { await renderNodes(); return; }
   if (!r.ok) toast("保存失败：" + (r.error || ""));
-  else toast("已保存 " + tag + "（配置需重新生成才生效）");
+  else {
+    const nm = (r.node && r.node.remark) ? (r.node.remark + "（" + tag + "）") : tag;
+    toast("已保存 " + nm + "（配置需重新生成才生效）");
+  }
   await renderNodes();
 }
 async function delNode(tag) {
-  if (!confirm("确定删除节点 " + tag + " ？（只动 nodes.json，不会启停内核）")) return;
-  const r = await api("nodes.delete", { tag: tag });
-  toast(r.ok ? "已删除 " + tag : "删除失败：" + (r.error || ""));
+  if (COORD.active) { toast(coordBusyMsg()); return; }
+  if (!confirm("确定删除节点 " + tag + " ？\n只会从 nodes.json 移除这条节点，不会启停内核；\n需要重新生成配置并重启节点池后才会生效。")) return;
+  const r = await runOp("删除节点", "正在从 nodes.json 删除 " + tag + "…", ["nodes", "objects", "kernel"],
+    async function () { return await api("nodes.delete", { tag: tag }); });
+  if (!r || r.busy) return;
+  toast(r.ok ? "已删除 " + tag + "（配置需重新生成才生效）" : "删除失败：" + (r.error || ""));
   await renderNodes();
 }
-async function addNodeForm() {
-  const uri = prompt("粘贴节点分享链接（vmess:// / vless:// / trojan:// / ss://）：", "");
-  if (!uri || !uri.trim()) return;
-  const r = await runOp("解析并添加节点", "正在解析分享链接、写入 nodes.json…", ["nodes"],
-    async function () { return await api("nodes.add", { node: { uri: uri.trim() } }); });
-  if (!r || r.busy) return;
-  toast(r.ok ? "已加入：" + r.tag : "添加失败：" + (r.error || ""));
+function showAddNodeMsg(kind, text) {
+  const err = document.getElementById("addnode-error");
+  const st = document.getElementById("addnode-status");
+  if (err) {
+    if (kind === "error") { err.textContent = text || ""; err.hidden = false; } else { err.textContent = ""; err.hidden = true; }
+  }
+  if (st) {
+    if (kind === "status" || kind === "ok") { st.textContent = text || ""; st.hidden = false; st.dataset.kind = kind; }
+    else { st.textContent = ""; st.hidden = true; st.dataset.kind = ""; }
+  }
+}
+function addNodeForm() {
+  if (COORD.active) { toast(coordBusyMsg()); return; }
+  const ta = document.getElementById("addnode-uri");
+  if (ta) ta.value = "";
+  showAddNodeMsg("", "");
+  const ok = document.getElementById("addnode-ok");
+  if (ok) { ok.disabled = false; ok.textContent = "解析并添加"; }
+  showModal("addnode-backdrop", "#addnode-uri");
+}
+function closeAddNodeModal() {
+  hideModal("addnode-backdrop");
+}
+async function submitAddNode() {
+  const ta = document.getElementById("addnode-uri");
+  const raw = ((ta && ta.value) || "").trim();
+  showAddNodeMsg("", "");
+  if (!raw) {
+    showAddNodeMsg("error", "链接不能为空：请粘贴节点分享链接");
+    if (ta && ta.focus) { try { ta.focus(); } catch (e) { } }
+    return;
+  }
+  const m = /^([a-z0-9+.-]+):\/\//i.exec(raw);
+  const supported = ["vmess", "vless", "trojan", "ss", "anytls"];
+  if (!m || supported.indexOf(m[1].toLowerCase()) < 0) {
+    showAddNodeMsg("error", "链接格式不对：仅支持 " + supported.map(x => x + "://").join("、") + " 开头的分享链接");
+    if (ta && ta.focus) { try { ta.focus(); } catch (e) { } }
+    return;
+  }
+  const okBtn = document.getElementById("addnode-ok");
+  if (okBtn) { okBtn.disabled = true; okBtn.textContent = "解析中…"; }
+  showAddNodeMsg("status", "正在解析分享链接并写入 nodes.json…");
+  let r;
+  try {
+    r = await runOp("解析并添加节点", "正在解析分享链接、写入 nodes.json…", ["nodes", "objects", "kernel"],
+      async function () { return await api("nodes.add", { node: { uri: raw } }); });
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  if (okBtn) { okBtn.disabled = false; okBtn.textContent = "解析并添加"; }
+  if (r && r.busy) {
+    showAddNodeMsg("error", "正在「" + (r.busy_with || "处理其他操作") + "」，请稍后再试");
+    return;
+  }
+  if (!r || !r.ok) {
+    showAddNodeMsg("error", "添加失败：" + ((r && r.error) || "未知原因"));
+    return;
+  }
+  const node = r.node || {};
+  const name = node.remark || r.tag || "新节点";
+  showAddNodeMsg("ok", "已加入：" + name + "（tag " + (r.tag || "—") + " · 协议 " + (node.type || "—") +
+    "）· 需在「配置操作」里重新生成配置并重启节点池后生效");
+  if (ta) ta.value = "";
+  toast("已加入节点：" + name + "（" + (r.tag || "") + "）");
   await renderNodes();
 }
 async function testNodes() {
   if (!needPool("全量测速")) return;
   const r = await runOp("全量测速", "正在经 clash_api 测速（8 并发，可能需要几分钟；有节点超时属正常）…",
-    ["nodes"], async function () { return await api("nodes.test", {}); });
+    ["nodes", "kernel", "objects"], async function () { return await api("nodes.test", {}); });
   if (!r || r.busy) return;
   toast(r.ok ? "测速完成：可用 " + r.ok_count + " / " + r.tested + "，耗时 " + r.elapsed_s + "s"
              : "测速失败：" + (r.error || ""));
   await renderNodes();
 }
 async function updateSubs() {
-  const r = await runOp("更新订阅", "正在联网拉取订阅并重建节点池（约 1 分钟）…", ["nodes"],
+  const r = await runOp("更新订阅", "正在联网拉取订阅并重建节点池（约 1 分钟）…", ["nodes", "kernel", "objects"],
     async function () { return await api("nodes.update", {}); });
   if (!r || r.busy) return;
   toast(r.ok ? "订阅已更新：共 " + r.total + " 条、启用 " + r.enabled + "，耗时 " + r.elapsed_s + "s"
@@ -1374,7 +1748,7 @@ async function updateSubs() {
   await renderNodes();
 }
 async function buildOnly() {
-  const r = await runOp("仅生成配置", "正在按现有 nodes.json 重建 pool.json（不启停内核）…", ["nodes"],
+  const r = await runOp("仅生成配置", "正在按现有 nodes.json 重建 pool.json（不启停内核）…", ["nodes", "kernel", "objects"],
     async function () { return await api("pool.build", {}); });
   if (!r || r.busy) return;
   toast(r.ok ? "已重建：outbounds " + r.outbounds + "（" + r.gen.before + " B → " + r.gen.after + " B）"
@@ -1383,11 +1757,12 @@ async function buildOnly() {
 }
 async function applyPool() {
   const running = poolRunningNow();
+  if (COORD.active) { toast(coordBusyMsg()); return; }
   if (!confirm("这个按钮会做完整四步：\n" +
       "1) 重抓订阅；2) 重建 pool.json；3) 停掉正在运行的内核" +
       (running ? "（当前：" + ((NODES_KERNEL && NODES_KERNEL.preset) || "?") + "）" : "（当前没有内核在跑）") +
-      "；4) 以节点池启动。\n\n期间会断网十几秒。继续？")) return;
-  const r = await runOp("重建并应用到节点池", "正在重抓订阅 → 重建配置 → 停当前内核 → 起节点池…", ["nodes"],
+      "；4) 以节点池启动。\n\n期间会断网十几秒，并停止其它出口内核。继续？")) return;
+  const r = await runOp("重建并应用到节点池", "正在重抓订阅 → 重建配置 → 停当前内核 → 起节点池…", ["nodes", "kernel", "objects"],
     async function (step) {
       step("重抓订阅并重建 pool.json…");
       return await api("pool.apply", { full: true });

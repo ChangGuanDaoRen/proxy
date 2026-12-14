@@ -555,6 +555,16 @@ html[data-theme="dark"] .pick-card.is-on .pick-state { color: #061a26; }
   font-size: 12px; color: var(--fg);
 }
 .op-bar[hidden] { display: none; }
+.stale-bar {
+  position: sticky; top: 62px; z-index: 19;
+  margin: 0 0 12px; padding: 9px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--warn);
+  border-radius: var(--radius-control); box-shadow: var(--shadow);
+  font-size: 12px; color: var(--fg);
+}
+.stale-bar[hidden] { display: none; }
+[data-lock].is-locked { opacity: .55; cursor: not-allowed; }
+.modal:focus { outline: none; }
 .op-spin {
   width: 13px; height: 13px; flex: 0 0 auto; border-radius: 50%;
   border: 2px solid var(--accent-soft); border-top-color: var(--accent);

@@ -30,7 +30,7 @@
   <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13"/></symbol>
 </svg>
 
-<div class="shell">
+<div class="shell" id="app-shell">
 
   <aside class="sidebar" id="sidebar">
     <div class="brand">
@@ -77,6 +77,8 @@
         <span class="op-detail" id="op-detail"></span>
         <span class="op-time" id="op-time">0s</span>
       </div>
+      <!-- 状态过期提示：服务暂时不可达时保留最后已知状态，不误报代理已关闭 -->
+      <div class="stale-bar" id="status-stale" role="status" aria-live="polite" hidden></div>
 
       <!-- ============ 内核 ============ -->
       <section class="view" id="sec-kernels">
@@ -220,6 +222,17 @@
           <p class="hint">出口探测只在点击时联网一次；用 Python TLS 栈判定（curl 在此链路会假阴性）。</p>
         </div>
 
+        <div class="card" id="proxy-diag-card">
+          <h2>系统代理与本地代理检测 <span class="pick-hint">只读检测，不会自动修改</span></h2>
+          <div class="status-grid" id="proxy-diag"></div>
+          <div class="btns">
+            <button class="btn-danger" id="proxy-fix-btn" data-lock="objects" style="display:none" onclick="disableDeadProxy()">关闭失效本地代理</button>
+            <button id="proxy-restore-btn" data-lock="objects" style="display:none" onclick="restoreRepairedProxy()">恢复修改前的系统代理</button>
+            <span class="hint" id="proxy-diag-note"></span>
+          </div>
+          <p class="hint">检测只读取 HKCU 的 ProxyEnable、ProxyServer、AutoConfigURL 并探测本机端口；远程代理、PAC 和本项目设置的 PAC 不会处理。关闭前会保存完整原始状态并再次确认，可逐字段恢复。</p>
+        </div>
+
         <!-- TUN 诊断：默认折叠，但状态与三个维护入口都真实可用 -->
         <details class="card card-debug" id="tun-diag">
           <summary>TUN 全局接管与诊断（预检 / 兼容性 / 清理残留）</summary>
@@ -243,54 +256,6 @@
           <p class="hint"><b>TUN 全局接管</b>：系统全部流量进虚拟网卡，按统一规则分 DIRECT / PROXY / BLOCK，能覆盖不读系统代理的程序（游戏、命令行、WSL）；需要管理员权限与 <code>wintun.dll</code>，出口仍是当前内核，换内核不重建网卡。<b>浏览器对象</b>：只代理点中的那几个浏览器，各自独立 profile，走 <code>127.0.0.1:17890</code> 或 PAC；改动最小。<b>关闭</b>：停内核与 TUN，系统代理还原成你原本的设置。</p>
         </div>
       </section>
-
-      <!-- TUN 启用 / 关闭确认：预检结果先给人看，不通过就不发启用请求 -->
-      <div class="modal-backdrop" id="tun-backdrop" onclick="if(event.target===this)closeTunModal()">
-        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tun-modal-title">
-          <div class="modal-head">
-            <h2 id="tun-modal-title">TUN 全局接管</h2>
-            <button class="modal-x" onclick="closeTunModal()" aria-label="关闭">×</button>
-          </div>
-          <p class="hint" id="tun-modal-lead"></p>
-          <div class="tun-status" id="tun-modal-checks"></div>
-          <p class="hint" id="tun-modal-note"></p>
-          <div class="btns">
-            <button class="btn-primary" id="tun-modal-ok" onclick="tunModalConfirm()">确认启用（全局接管）</button>
-            <button onclick="closeTunModal()">取消</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 代理对象：新建 / 编辑 弹窗 -->
-      <div class="modal-backdrop" id="obj-backdrop" onclick="if(event.target===this)closeObjModal()">
-        <div class="modal" id="obj-modal">
-          <div class="modal-head">
-            <h2 id="obj-form-title">新建代理对象</h2>
-            <button class="modal-x" onclick="closeObjModal()" aria-label="关闭">×</button>
-          </div>
-          <div class="grid3">
-            <label>名称（自定义命名）<input id="obj-name" placeholder="例如：调试Edge"></label>
-            <label>exe路径
-              <select id="obj-select" onchange="onObjSelect()">
-                <option value="">— 手动填写或扫描后选择 —</option>
-              </select>
-            </label>
-            <label>手动填路径 <input id="obj-path" placeholder="C:\...\msedge.exe"></label>
-            <label>独立profile <input id="obj-profile" placeholder="留空自动在runtime\browser-profiles\ 生成"></label>
-            <label>--proxy-server <input id="obj-proxy" placeholder="留空按入站协议自动生成"></label>
-            <label>起始页 <input id="obj-home" value="about:blank"></label>
-            <label class="full">附加参数 <input id="obj-extra" placeholder="可选"></label>
-          </div>
-          <p class="hint">每个对象有自己固定的profile目录，启动即带 <code>--user-data-dir</code> + <code>--proxy-server</code>，互不干扰；这正是「先建这个profile、再配置该profile的代理」。</p>
-          <div class="btns">
-            <input type="hidden" id="obj-id">
-            <button class="btn-primary" onclick="saveObject()">保存对象</button>
-            <button class="btn-danger" id="obj-del-btn" style="display:none" onclick="deleteObjectFromModal()">删除此对象</button>
-            <button onclick="resetObjForm()">清空表单</button>
-            <button onclick="closeObjModal()">取消</button>
-          </div>
-        </div>
-      </div>
 
       <!-- ============ 服务参数 ============ -->
       <section class="view" id="sec-service">
@@ -331,6 +296,90 @@
       </section>
 
     </main>
+  </div>
+</div>
+
+<!-- TUN 启用 / 关闭确认：预检结果先给人看，不通过就不发启用请求 -->
+<div class="modal-backdrop" id="tun-backdrop" onclick="if(event.target===this)closeTunModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tun-modal-title" aria-describedby="tun-modal-lead" tabindex="-1">
+    <div class="modal-head">
+      <h2 id="tun-modal-title">TUN 全局接管</h2>
+      <button class="modal-x" onclick="closeTunModal()" aria-label="关闭">×</button>
+    </div>
+    <p class="hint" id="tun-modal-lead"></p>
+    <div class="tun-status" id="tun-modal-checks"></div>
+    <p class="hint" id="tun-modal-note"></p>
+    <div class="btns">
+      <button class="btn-primary" id="tun-modal-ok" onclick="tunModalConfirm()">确认启用（全局接管）</button>
+      <button onclick="closeTunModal()">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 代理对象：新建 / 编辑 弹窗 -->
+<div class="modal-backdrop" id="obj-backdrop" onclick="if(event.target===this)closeObjModal()">
+  <div class="modal" id="obj-modal" role="dialog" aria-modal="true" aria-labelledby="obj-form-title" aria-describedby="obj-modal-hint" tabindex="-1">
+    <div class="modal-head">
+      <h2 id="obj-form-title">新建代理对象</h2>
+      <button class="modal-x" onclick="closeObjModal()" aria-label="关闭">×</button>
+    </div>
+    <div class="grid3">
+      <label>名称（自定义命名）<input id="obj-name" placeholder="例如：调试Edge"></label>
+      <label>exe路径
+        <select id="obj-select" onchange="onObjSelect()">
+          <option value="">— 手动填写或扫描后选择 —</option>
+        </select>
+      </label>
+      <label>手动填路径 <input id="obj-path" placeholder="C:\...\msedge.exe"></label>
+      <label>独立profile <input id="obj-profile" placeholder="留空自动在runtime\browser-profiles\ 生成"></label>
+      <label>--proxy-server <input id="obj-proxy" placeholder="留空按入站协议自动生成"></label>
+      <label>起始页 <input id="obj-home" value="about:blank"></label>
+      <label class="full">附加参数 <input id="obj-extra" placeholder="可选"></label>
+    </div>
+    <p class="hint" id="obj-modal-hint">每个对象有自己固定的profile目录，启动即带 <code>--user-data-dir</code> + <code>--proxy-server</code>，互不干扰；这正是「先建这个profile、再配置该profile的代理」。删除对象会从配置移除并立即关闭它拉起的浏览器，但不会删除 profile 目录。</p>
+    <div class="btns">
+      <input type="hidden" id="obj-id">
+      <button class="btn-primary" onclick="saveObject()">保存对象</button>
+      <button class="btn-danger" id="obj-del-btn" style="display:none" onclick="deleteObjectFromModal()">删除此对象</button>
+      <button onclick="resetObjForm()">清空表单</button>
+      <button onclick="closeObjModal()">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 添加节点：多行文本框粘贴分享链接 -->
+<div class="modal-backdrop" id="addnode-backdrop" onclick="if(event.target===this)closeAddNodeModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="addnode-title" aria-describedby="addnode-hint" tabindex="-1">
+    <div class="modal-head">
+      <h2 id="addnode-title">添加节点</h2>
+      <button class="modal-x" onclick="closeAddNodeModal()" aria-label="关闭">×</button>
+    </div>
+    <p class="hint" id="addnode-hint">粘贴节点分享链接（支持 vmess://、vless://、trojan://、ss://、anytls://）。解析成功后写入 nodes.json，需重新生成配置并重启节点池才生效。</p>
+    <label>分享链接
+      <textarea id="addnode-uri" rows="6" style="width:100%" placeholder="例如：vless://... 或 ss://..."></textarea>
+    </label>
+    <p class="hint" id="addnode-error" role="alert" hidden></p>
+    <p class="hint" id="addnode-status" role="status" aria-live="polite" hidden></p>
+    <div class="btns">
+      <button class="btn-primary" id="addnode-ok" onclick="submitAddNode()">解析并添加</button>
+      <button onclick="closeAddNodeModal()">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 通用确认弹窗（系统代理修复 / 恢复） -->
+<div class="modal-backdrop" id="confirm-backdrop" onclick="if(event.target===this)closeConfirmModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-lead" tabindex="-1">
+    <div class="modal-head">
+      <h2 id="confirm-title">确认操作</h2>
+      <button class="modal-x" onclick="closeConfirmModal()" aria-label="关闭">×</button>
+    </div>
+    <p class="hint" id="confirm-lead"></p>
+    <pre class="raw" id="confirm-detail" style="display:none"></pre>
+    <div class="btns">
+      <button class="btn-danger" id="confirm-ok" onclick="confirmModalOk()">确认</button>
+      <button onclick="closeConfirmModal()">取消</button>
+    </div>
   </div>
 </div>
 
