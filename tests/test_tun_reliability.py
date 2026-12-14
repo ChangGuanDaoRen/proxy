@@ -366,6 +366,17 @@ class TestStopGuard(CoreHarness):
         c.tun_stop("测试")
         self.assertTrue(c.config["tun"]["enabled"])                # 没关掉就别谎报
 
+    def test_closing_tun_drops_it_from_the_selection(self):
+        c = self.make()
+        c.config["proxy"]["active_objects"] = ["tun"]
+        c.config["proxy"]["scope"] = "tun"
+        c.tun = mock.Mock()
+        c.tun.stop.return_value = {"ok": True}
+        c.tun_stop("测试")
+        self.assertFalse(c.config["tun"]["enabled"])
+        self.assertEqual(c.config["proxy"]["active_objects"], [])
+        self.assertEqual(c.config["proxy"]["scope"], "none")
+
     def test_outlet_dead_marks_degraded_and_triggers_stop(self):
         c = self.make()
         c.tun = mock.Mock()

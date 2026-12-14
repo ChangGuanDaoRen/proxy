@@ -622,3 +622,25 @@ details.card:not([open]) > summary { border-bottom: none; margin-bottom: 0; padd
 .card-debug .tun-status > div { background: var(--panel); }
 .log-raw { min-height: 160px; }
 @media (max-width: 720px) { .op-bar { top: 62px; } }
+
+/* 探测地址那一行：size="42" 的输入框在 375px 窗口会顶出水平滚动条 */
+.card .btns label { flex-wrap: wrap; max-width: 100%; }
+#probe-url { flex: 1 1 200px; min-width: 0; width: 100%; max-width: 420px; }
+@media (max-width: 720px) {
+  .card .btns label { flex-basis: 100%; }
+  #probe-url { max-width: none; }
+}
+
+/* 窄屏：卡片标题与提示分两行，别把「代理对象」挤成两行；操作分组之间留出呼吸 */
+@media (max-width: 720px) {
+  .pick-head h2 { flex-wrap: wrap; }
+  .pick-head h2 .pick-hint { flex: 1 1 100%; }
+}
+.op-group { margin: 14px 0 8px; }
+.op-row { margin-bottom: 2px; }
+
+/* 卡片级标题（.card > h2）同理：窄屏把提示徽标放到第二行，别挤断标题 */
+@media (max-width: 720px) {
+  .card > h2 { flex-wrap: wrap; row-gap: 4px; }
+  .card > h2 .pick-hint { flex: 1 1 100%; }
+}

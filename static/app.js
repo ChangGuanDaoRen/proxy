@@ -548,10 +548,16 @@ let OBJ_LAST = null;        // Set：用户最近一次点出来的集合（含�
 let OBJ_INFLIGHT = false;   // 是否有一次提交在飞
 
 function objSelSet() { return new Set((PICKS && PICKS.active_objects) || []); }
+function tunRunningNow() {
+  const t = ((PICKS && PICKS.targets) || []).find(x => x.kind === "tun");
+  return !!(t && t.running);
+}
 function objWantSet() {
-  if (OBJ_WANT) return new Set(OBJ_WANT);
-  if (OBJ_LAST) return new Set(OBJ_LAST);   // 在飞期间：以最近一次意图为基，不退回旧 PICKS
-  return objSelSet();
+  const base = OBJ_WANT ? new Set(OBJ_WANT)
+             : (OBJ_LAST ? new Set(OBJ_LAST) : objSelSet());   // 在飞期间以最近一次意图为基
+  // 选中集里留着「已经停掉的 tun」是历史残留：下一次点击不该把它重新拉起来
+  if (!tunRunningNow()) base.delete("tun");
+  return base;
 }
 function objLabel(id) {
   const x = ((PICKS && PICKS.targets) || []).find(t => t.id === id);
@@ -570,7 +576,7 @@ function renderObjects() {
   const items = (PICKS.targets || []).filter(x => x.kind !== "none");
   const pend = (id) => (OBJ_INFLIGHT || OBJ_WANT) && (want.has(id) !== active.has(id));
   // TUN 在跑也算「正在接管」：不能因为 active_objects 里没写 tun 就显示成「已关闭」
-  const tunRunning = !!(((PICKS.targets || []).find(x => x.kind === "tun")) || {}).running;
+  const tunRunning = tunRunningNow();
   const offOn = want.size === 0 && !tunRunning;
   const offBusy = offOn && (OBJ_INFLIGHT || OBJ_WANT);
   // 「关闭」= 停内核与 TUN、还原系统代理；它不是错误状态，别用红色渲染成故障

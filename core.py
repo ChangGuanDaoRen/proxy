@@ -3385,11 +3385,20 @@ class Core:
         return r
 
     def _tun_flag(self, on):
-        """把 tun.enabled 与 tun_enabled 镜像写成 on（运行态与用户意图保持一致）。"""
+        """把 tun.enabled 与 tun_enabled 镜像写成 on（运行态与用户意图保持一致）。
+
+        TUN 确实关掉时，active_objects 里的 "tun" 也要摘掉：否则界面会一直显示
+        「生效中：TUN全局接管」，而实际早已回到 off。
+        """
         with self.lock:
             cfg = json.loads(json.dumps(self.config))
             cfg.setdefault("tun", {})["enabled"] = bool(on)
             cfg["tun_enabled"] = bool(on)
+            px = cfg.setdefault("proxy", {})
+            if not on:
+                act = [x for x in (px.get("active_objects") or []) if x != "tun"]
+                px["active_objects"] = act
+                px["scope"] = "tun" if "tun" in act else (("browser" if act else "none"))
             try:
                 self.save_config(cfg)
             except Exception as e:  # noqa: BLE001
