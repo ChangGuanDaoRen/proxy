@@ -99,8 +99,12 @@ def main() -> int:
             f.write_text(cb.dumps(cfg_tun), encoding="utf-8")
             r = subprocess.run([str(sb), "check", "-c", str(f)], capture_output=True,
                                text=True, timeout=60)
-            ok(any(":" in a for a in cfg_tun["inbounds"][0]["address"]),
-               "生成的TUN配置含IPv6地址", str(cfg_tun["inbounds"][0]["address"]))
+            # 地址列表必须与 config 的 tun.ipv6 一致：开=True 挂 v4+v6，关=False 只挂 v4
+            # （2026-12-15 本机关掉 IPv6 接管：宿主没有 v6 出口，接了只会让每个 AAAA 目标白等 5 秒）
+            want_v6 = bool(eng.get("ipv6"))
+            addrs = cfg_tun["inbounds"][0]["address"]
+            ok(any(":" in a for a in addrs) == want_v6,
+               "生成的TUN地址与 tun.ipv6 一致", f"ipv6={want_v6} address={addrs}")
             ok(r.returncode == 0, "生成的TUN配置通过sing-box check",
                (r.stdout or "") + (r.stderr or ""))
             for x in tmp.glob("*"):
@@ -117,7 +121,7 @@ def main() -> int:
         ok(isinstance(tun_cfg.get("enabled"), bool), "tun.enabled是布尔值")
         ok(int(tun_cfg.get("api_port") or 0) != 9090,
            "TUN引擎的clash_api端口避开节点池的9090", str(tun_cfg.get("api_port")))
-        ok(bool(tun_cfg.get("ipv6")), "tun.ipv6默认开启（IPv6也接管）", str(tun_cfg.get("ipv6")))
+        ok(isinstance(tun_cfg.get("ipv6"), bool), "tun.ipv6 是布尔值", str(tun_cfg.get("ipv6")))
     except Exception as e:  # noqa: BLE001
         ok(False, "读取config.json的tun段", str(e))
 

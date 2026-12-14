@@ -165,7 +165,8 @@ class TestStructure(unittest.TestCase):
     def test_dns_direct_domains_use_local(self):
         r = self.cfg["dns"]["rules"][0]
         self.assertEqual(r["server"], "local-dns")
-        self.assertTrue(any(".baidu.com" in s for s in r["domain_suffix"]))
+        self.assertTrue(any(s == "baidu.com" for s in r["domain_suffix"]),
+                        "域名后缀出网必须不带前导点（带点就匹配不上裸域名）")
 
     def test_blacklist_mode_dns_and_final(self):
         """默认直连（黑名单代理）：只有代理域名吃假地址，其余问本地 DNS，兜底直连。"""
@@ -176,7 +177,7 @@ class TestStructure(unittest.TestCase):
         self.assertEqual(cfg["dns"]["final"], "local-dns")
         dns_rules = cfg["dns"]["rules"]
         self.assertEqual(dns_rules[0]["server"], "fakeip")
-        self.assertTrue(any(".google.com" in x for x in dns_rules[0]["domain_suffix"]),
+        self.assertTrue(any(x == "google.com" for x in dns_rules[0]["domain_suffix"]),
                         "代理域名必须走假地址（节点侧解析）")
         self.assertEqual(dns_rules[-1], {"query_type": ["A", "AAAA"], "server": "local-dns"})
         # 国内域名表在这种模式下不该再出现在 DNS 规则里（默认就是直连）
@@ -196,6 +197,22 @@ class TestStructure(unittest.TestCase):
                                      policy)["action"], "proxy")
         self.assertEqual(rules.match(rs["rules"], {"domain": "www.youtube.com", "port": 443},
                                      policy)["action"], "proxy")
+
+    def test_emitted_suffixes_have_no_leading_dot(self):
+        """回归：rules.py 内部带前导点，出网必须剥掉，否则 sing-box 匹配不上裸域名。"""
+        rs = rules.build_rule_set({
+            "use_builtin_rules": False, "default_policy": "direct",
+            "rules": [{"id": "u1", "action": "proxy", "domain_suffix": [".github.com", "chatgpt.com"]}],
+        })
+        cfg = cb.build(rs, {}, OUTLET)
+        emitted = [x for r in cfg["route"]["rules"] for x in (r.get("domain_suffix") or [])]
+        self.assertIn("github.com", emitted)
+        self.assertIn("chatgpt.com", emitted)
+        self.assertFalse(any(x.startswith(".") for x in emitted),
+                         "sing-box domain_suffix 不能带前导点")
+        dns_emitted = [x for r in cfg["dns"]["rules"] for x in (r.get("domain_suffix") or [])]
+        self.assertIn("github.com", dns_emitted)
+        self.assertFalse(any(x.startswith(".") for x in dns_emitted))
 
     def test_ipv6_taken_over_by_default(self):
         """2026-12-14 起默认接管 IPv6：v4 与 v6 两个地址都挂在 TUN 上。"""

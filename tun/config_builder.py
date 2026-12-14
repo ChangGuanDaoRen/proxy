@@ -25,6 +25,20 @@ class ConfigError(ValueError):
     """配置生成失败：参数不合法或出口端点不可用。"""
 
 
+def _bare_suffix(v):
+    """domain_suffix 出网前剥掉前导点。
+
+    rules.py 内部把后缀规范成带前导点（.google.com）供自己的匹配器用；
+    但 sing-box 的 domain_suffix 语义是「以该字符串结尾」，带前导点就只匹配子域名，
+    裸域名（github.com 本身）匹配不上——2026-12-15 实测：github.com 因此落直连、超时。
+    """
+    out = []
+    for x in _list(v):
+        t = str(x)
+        out.append(t[1:] if t.startswith(".") else t)
+    return out
+
+
 def _list(v):
     if v is None:
         return []
@@ -154,7 +168,7 @@ def _rule_fields(rule):
     out = {}
     for key in ("domain", "domain_suffix", "domain_keyword", "ip_cidr",
                 "network", "process_name", "process_path"):
-        vals = _list(rule.get(key))
+        vals = _bare_suffix(rule.get(key)) if key == "domain_suffix" else _list(rule.get(key))
         if vals:
             out[key] = vals
     if _list(rule.get("port")):
@@ -211,7 +225,7 @@ def to_dns_block(rule_set, tun, outlet):
     for r in rule_set.get("rules", []):
         if not r.get("enabled", True) or r.get("action") != want:
             continue
-        suffixes += _list(r.get("domain_suffix"))
+        suffixes += _bare_suffix(r.get("domain_suffix"))
         domains += _list(r.get("domain"))
         keywords += _list(r.get("domain_keyword"))
     block = list(_list(tun.get("dns_block") or []))

@@ -107,11 +107,81 @@ def probe(host, path="/generate_204", port=443, timeout=20):
             pass
 
 
+def _panel_pid(port):
+    """谁在监听这个端口（用 netstat -ano，不依赖 PowerShell 的中文输出）。"""
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=20).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[3].upper() == "LISTENING" \
+                and parts[1].endswith(f":{port}"):
+            try:
+                return int(parts[4])
+            except ValueError:
+                continue
+    return None
+
+
+def _proc_start_epoch(pid):
+    """进程启动时刻（epoch 秒）。拿不到返回 None。"""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        return int(out.splitlines()[0]) / 1e7 - 11644473600
+    except Exception:
+        return None
+
+
+def _newest_source_mtime():
+    """源码与配置里最新的修改时刻：比面板启动还新，说明面板内存里是过期的东西。"""
+    files = [ROOT / n for n in ("config.json", "core.py", "rules.py", "server.py", "recover.py")]
+    tun_dir = ROOT / "tun"
+    if tun_dir.is_dir():
+        files += list(tun_dir.glob("*.py"))
+    mt = 0.0
+    for f in files:
+        try:
+            mt = max(mt, f.stat().st_mtime)
+        except OSError:
+            pass
+    return mt
+
+
 def main():
     log("=== recover 开始 ===")
     # 1) 面板（2026-12-14 PAC 下线：不再有 8767 服务要拉）
-    if port_open(PANEL_PORT):
-        log(f"面板已在 {PANEL_PORT} 监听，跳过")
+    #    面板在听但源码/配置比它新 → 它内存里是过期规则，先优雅停 TUN 再重启面板。
+    #    2026-12-15 就是这么翻的车：旧面板内存里的配置把新加的 35 条规则覆盖掉了。
+    pid = _panel_pid(PANEL_PORT) if port_open(PANEL_PORT) else None
+    if pid:
+        started = _proc_start_epoch(pid)
+        newest = _newest_source_mtime()
+        if started and newest > started + 1:
+            log(f"面板 pid={pid} 起于 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started))}，"
+                f"配置/源码改于 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(newest))} → 重启面板")
+            try:
+                action("tun.stop", {"reason": "recover: 面板过期，先停 TUN 再重启面板"})
+            except Exception as e:  # noqa: BLE001
+                log(f"停 TUN 失败（继续重启）：{type(e).__name__}: {e}")
+            time.sleep(2)
+            try:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                               capture_output=True, timeout=20)
+            except Exception as e:  # noqa: BLE001
+                log(f"taskkill 失败：{type(e).__name__}: {e}")
+            for _ in range(20):
+                if not port_open(PANEL_PORT):
+                    break
+                time.sleep(0.5)
+            log(f"旧面板已停止，端口 {PANEL_PORT} 空闲={not port_open(PANEL_PORT)}")
+            pid = None
+    if pid:
+        log(f"面板已在 {PANEL_PORT} 监听（pid={pid}，配置不旧），跳过")
     else:
         pid = spawn_detached([str(PYTHONW), str(ROOT / "server.py")], ROOT)
         ok = wait_port(PANEL_PORT, 40)

@@ -9,7 +9,7 @@
   },
   "proxy": {
     "unified_port": 17890,
-    "scope": "none",
+    "scope": "tun",
     "browser": {
       "path": "",
       "user_data_dir": "",
@@ -45,7 +45,9 @@
         "home_url": "about:blank"
       }
     ],
-    "active_objects": []
+    "active_objects": [
+      "tun"
+    ]
   },
   "kernels": [
     {
@@ -556,7 +558,7 @@
     "auto_route": true,
     "strict_route": false,
     "dns_hijack": true,
-    "ipv6": true,
+    "ipv6": false,
     "exclude_private_networks": true,
     "udp": "auto",
     "dns_local": "223.5.5.5",
@@ -581,6 +583,49 @@
           ".myhuaweicloud.com"
         ],
         "note": "WorkBuddy/CodeBuddy 网关的上游必须直连：走代理会暴露境外机房IP，账号会被熔断"
+      },
+      {
+        "id": "proxy-bookmarks",
+        "enabled": true,
+        "action": "proxy",
+        "domain_suffix": [
+          ".github.com",
+          ".github.io",
+          ".githubassets.com",
+          ".githubusercontent.com",
+          ".gmail.com",
+          ".chatgpt.com",
+          ".openai.com",
+          ".oaistatic.com",
+          ".oaiusercontent.com",
+          ".outlook.live.com",
+          ".m365.cloud.microsoft",
+          ".microsoftedge.microsoft.com",
+          ".steamcommunity.com",
+          ".store.steampowered.com",
+          ".mathworks.com",
+          ".photopea.com",
+          ".automeris.io",
+          ".dell.com",
+          ".dash.cloudflare.com",
+          ".chatanywhere.tech",
+          ".cline.bot",
+          ".fish.audio",
+          ".grok.com",
+          ".x.ai",
+          ".cursor.com",
+          ".cursor.sh",
+          ".huggingface.co",
+          ".hf.co",
+          ".sci-hub.in",
+          ".sci-hub.se",
+          ".sci-hub.st",
+          ".sci-hub.ru",
+          ".sciencedirect.com",
+          ".coursera.org",
+          ".maxo.top"
+        ],
+        "note": "Edge 收藏夹栏里所有境外站点（2026-12-14 逐条核对，35 个域名）；被旧面板的过期内存覆盖过一次，2026-12-15 补回"
       }
     ],
     "dns_remote_type": "tls",
