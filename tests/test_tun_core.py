@@ -379,6 +379,7 @@ class TestOutletPortWait(CoreTunCase):
             return calls["n"] > 2          # 前两次说没通，之后通
 
         with mock.patch.object(core.Core, "port_open", staticmethod(fake_open)), \
+                mock.patch.object(core.Core, "_probe_endpoint", return_value="socks5"), \
                 mock.patch.object(core.Core, "_wait_port_open", _REAL_WAIT_PORT_OPEN), \
                 mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 111}):
             ctx = c.tun_ctx(ensure_kernel=True)
@@ -428,6 +429,7 @@ class TestOrphanAndDesired(CoreTunCase):
         c = self.make()
         preset_exe = str((ROOT / "kernels" / "singbox" / "sing-box.exe").resolve())
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
                 mock.patch.object(core.Core, "port_owner",
                                   staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})):
             ctx = c.tun_ctx(ensure_kernel=True)

@@ -3344,12 +3344,16 @@ class Core:
         checks = list(static.get("checks") or [])
         cands = adapter.inbound_candidates(self._effective_config_path(adapter))
         listening = [c["port"] for c in cands if self.port_open(c["port"])]
-        checks.append({"key": "outlet", "ok": bool(listening), "required": True,
+        # 出口不要求现在就绪：启用TUN的阶段2会先把它拉起来。这里只如实报当前状态，
+        # 否则「内核没跑」会被误当成「不能启用」，把本来能自动完成的事挡在门外。
+        checks.append({"key": "outlet", "ok": bool(listening), "required": False,
                        "detail": (f"出口在听：{listening}" if listening else
                                   f"候选端口{ [c['port'] for c in cands] }都没在听；"
-                                  f"启用TUN时会先启动出口内核再检查")})
+                                  f"启用TUN时会先启动出口内核，再建卡")})
         failed = [c["key"] for c in checks if c["required"] and not c["ok"]]
         warns = []
+        if not listening:
+            warns.append("出口内核现在没在跑：启用时会先启动它，再建 TUN 网卡")
         udp = adapter.udp_state()
         if udp is None:
             warns.append("出口内核 UDP 未验证：TUN 下 UDP 可能不通")
