@@ -636,18 +636,33 @@ function disableDeadProxy() {
   const d = (LAST_STATE && LAST_STATE.proxy_diag) || null;
   if (!d || !d.current) { toast("还没有可用的本地代理检测结果"); return; }
   const cur = d.current || {};
+  // 确认弹窗展示的那份快照：用户确认后原样交给后端，让它在写注册表前核对
+  // 「现在还是不是我看到的那一份」——期间被别的程序改过就取消。
+  const src = (d.snapshot && typeof d.snapshot === "object") ? d.snapshot : cur;
+  const snap = {
+    enable: src.enable, server: src.server || "", autoconfig: src.autoconfig || "",
+    has_enable: src.has_enable !== false, has_server: src.has_server !== false,
+    has_autoconfig: src.has_autoconfig !== undefined ? !!src.has_autoconfig : !!(src.autoconfig),
+  };
+  const hasText = function (v) { return v ? "有" : "无"; };
   openConfirmModal({
     title: "关闭失效本地代理",
     lead: "检测到系统代理指向本机 " + (d.host || "?") + ":" + (d.port || "?") + "，端口当前没有监听。" +
       "关闭只会把 ProxyEnable 设为 0，不会删除或改写 ProxyServer 与 AutoConfigURL；完整原始状态会保存下来，" +
       "之后可用「恢复修改前的系统代理」逐字段还原。",
     detail: "当前 ProxyEnable=" + cur.enable + "\n当前 ProxyServer=" + (cur.server || "(空)") +
-      "\n当前 AutoConfigURL=" + (cur.autoconfig || "(空)") + "\n检测时间=" + (d.checked_at || "—"),
+      "\n当前 AutoConfigURL=" + (cur.autoconfig || "(空)") +
+      "\n注册表值存在性：ProxyEnable=" + hasText(snap.has_enable) +
+      " · ProxyServer=" + hasText(snap.has_server) + " · AutoConfigURL=" + hasText(snap.has_autoconfig) +
+      "\n检测时间=" + (d.checked_at || "—") +
+      "\n执行前会重新检测：注册表被改、或端口又开监听，都会取消。",
     okText: "确认关闭失效本地代理",
     danger: true,
     onOk: async function () {
       const r = await runOp("关闭失效本地代理", "正在保存原始状态并关闭 ProxyEnable…", ["objects"],
-        async function () { return await api("proxy.disable_dead", { confirm: true }); });
+        async function () {
+          return await api("proxy.disable_dead", { confirm: true, snapshot: snap });
+        });
       if (!r || r.busy) return;
       if (r.ok) toast("已关闭失效本地代理（原 ProxyServer 已保留并记录，可随时恢复）");
       else toast("关闭失败：" + (r.error || "未知原因"));

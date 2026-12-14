@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -212,6 +213,15 @@ class TestStopFailures(ManagerCase):
 
 
 class CoreHarness(unittest.TestCase):
+    def _arm_dead_track(self, c, host="127.0.0.1", port=8080, seconds_ago=5.0):
+        """把防抖状态推成「已持续无监听 seconds_ago 秒、已确认 1 次」。
+
+        下一次诊断就真实达到 PROXY_DEAD_CONFIRM_SECONDS 门槛；不 sleep、不改生产阈值。
+        """
+        now = time.time()
+        c._proxy_dead_track = {"key": f"{host}:{port}", "first_at": now - seconds_ago,
+                               "count": 1, "last_at": now - 1.0}
+
     MINIMAL = {
         "version": 1,
         "service": {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
@@ -412,8 +422,8 @@ class TestBadProxyHeal(CoreHarness):
     def test_dead_local_proxy_diagnostic_only_never_writes(self):
         c = self.make()
         store, writes = self._fake_proxy(c, self._fields())
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)), \
-                mock.patch.object(core.Core, "PROXY_DEAD_CONFIRM_SECONDS", 0):
+        self._arm_dead_track(c)
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
             c.proxy_diagnostic()
             st = c.state()
             st2 = c.state()
@@ -433,7 +443,7 @@ class TestBadProxyHeal(CoreHarness):
         store, writes = self._fake_proxy(c, self._fields())
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)):
             d = c.proxy_diagnostic()
-            r = c.disable_dead_local_proxy(True)
+            r = c.disable_dead_local_proxy(True, dict(store["fields"]))
         self.assertEqual(d["conclusion"], "ok")
         self.assertFalse(d["can_disable"])
         self.assertFalse(r["ok"])
@@ -448,18 +458,20 @@ class TestBadProxyHeal(CoreHarness):
         )
         for name, fields, want in cases:
             store, writes = self._fake_proxy(c, fields)
+            self._arm_dead_track(c)
             with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
                 d = c.proxy_diagnostic()
-                r = c.disable_dead_local_proxy(True)
+                r = c.disable_dead_local_proxy(True, dict(store["fields"]))
             self.assertEqual(d["conclusion"], want, name)
             self.assertFalse(d["can_disable"], name)
             self.assertFalse(r["ok"], name)
             self.assertEqual(writes, [], name)
         store, writes = self._fake_proxy(c, self._fields())
         c.st["system_proxy_modified"] = True
+        self._arm_dead_track(c)
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
             d = c.proxy_diagnostic()
-            r = c.disable_dead_local_proxy(True)
+            r = c.disable_dead_local_proxy(True, dict(store["fields"]))
         self.assertEqual(d["conclusion"], "managed_by_panel")
         self.assertFalse(r["ok"])
         self.assertEqual(writes, [])
@@ -471,8 +483,9 @@ class TestBadProxyHeal(CoreHarness):
             d1 = c.proxy_diagnostic()
             self.assertEqual(d1["conclusion"], "unverified")
             self.assertFalse(d1["can_disable"])
-            with mock.patch.object(core.Core, "PROXY_DEAD_CONFIRM_SECONDS", 0):
-                d2 = c.proxy_diagnostic()
+            # 让「第一次发现无监听」发生在 5 秒前，模拟真实复检窗口已经过去
+            c._proxy_dead_track["first_at"] = time.time() - 5.0
+            d2 = c.proxy_diagnostic()
             self.assertEqual(d2["conclusion"], "unreachable")
             self.assertTrue(d2["can_disable"])
         self.assertEqual(writes, [])
@@ -481,11 +494,12 @@ class TestBadProxyHeal(CoreHarness):
         c = self.make()
         f = self._fields(sv="127.0.0.1:8080", has_server=True)
         store, writes = self._fake_proxy(c, f)
+        self._arm_dead_track(c)
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
             r0 = c.disable_dead_local_proxy(False)
             self.assertFalse(r0["ok"])
             self.assertEqual(writes, [])
-            r = c.disable_dead_local_proxy(True)
+            r = c.disable_dead_local_proxy(True, dict(store["fields"]))
         self.assertTrue(r["ok"], r.get("error"))
         self.assertFalse(store["fields"]["enable"])
         self.assertEqual(store["fields"]["server"], "127.0.0.1:8080")       # 不再丢失 ProxyServer
@@ -519,8 +533,9 @@ class TestBadProxyHeal(CoreHarness):
         def boom(f):
             raise OSError("拒绝访问")
         c._write_proxy_fields_exact = boom
+        self._arm_dead_track(c)
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
-            r = c.disable_dead_local_proxy(True)
+            r = c.disable_dead_local_proxy(True, dict(store["fields"]))
         self.assertFalse(r["ok"])
         self.assertIn("写入系统代理失败", r["error"])
         self.assertIsNone(c.st.get("proxy_repair"))
@@ -529,8 +544,9 @@ class TestBadProxyHeal(CoreHarness):
     def test_restore_failure_keeps_record_for_retry(self):
         c = self.make()
         store, writes = self._fake_proxy(c, self._fields())
+        self._arm_dead_track(c)
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
-            self.assertTrue(c.disable_dead_local_proxy(True)["ok"])
+            self.assertTrue(c.disable_dead_local_proxy(True, dict(store["fields"]))["ok"])
         orig_write = c._write_proxy_fields_exact
         c._write_proxy_fields_exact = lambda f: (_ for _ in ()).throw(OSError("写入失败"))
         rr = c.restore_repaired_proxy()

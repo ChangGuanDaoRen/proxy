@@ -500,7 +500,10 @@ ok(toastTexts.some((t) => t.indexOf("已重新连接") >= 0), "恢复后应提�
 reset();
 state.proxy_diag = {
   checked_at: "2026-12-14 18:00:00",
-  current: { enable: 1, server: "127.0.0.1:8080", autoconfig: "" },
+  current: { enable: 1, server: "127.0.0.1:8080", autoconfig: "",
+             has_enable: true, has_server: true, has_autoconfig: false },
+  snapshot: { enable: 1, server: "127.0.0.1:8080", autoconfig: "",
+              has_enable: true, has_server: true, has_autoconfig: false },
   conclusion: "unreachable", local: true, host: "127.0.0.1", port: 8080,
   listening: false, can_disable: true, can_restore_repair: true,
   reason: "本机代理 127.0.0.1:8080 端口当前没有监听", suggested_action: "可点关闭失效本地代理",
@@ -518,6 +521,40 @@ h.confirmModalOk();
 await settle(250, () => callsOf("proxy.disable_dead").length === 1 && !h.COORD());
 const dd = callsOf("proxy.disable_dead");
 ok(dd.length === 1 && dd[0].params.confirm === true, "确认后才发 proxy.disable_dead 且带 confirm=true");
+const snapSent = dd[0].params.snapshot || {};
+ok(snapSent.server === "127.0.0.1:8080" && snapSent.enable === 1 && snapSent.has_server === true,
+  "确认请求必须带上弹窗展示的代理快照（含存在性），供后端核对期间是否被改写");
+ok(el("confirm-detail").textContent.indexOf("ProxyServer") >= 0, "确认弹窗要列出快照字段");
+// 弹窗打开后后端状态又变了：确认时仍提交「用户看到的那一份」，由后端拒绝
+state.proxy_diag = {
+  checked_at: "2026-12-14 18:10:00",
+  current: { enable: 1, server: "127.0.0.1:9099", autoconfig: "",
+             has_enable: true, has_server: true, has_autoconfig: false },
+  snapshot: { enable: 1, server: "127.0.0.1:9099", autoconfig: "",
+              has_enable: true, has_server: true, has_autoconfig: false },
+  conclusion: "unreachable", local: true, host: "127.0.0.1", port: 9099,
+  listening: false, can_disable: true, can_restore_repair: true,
+  reason: "本机代理 127.0.0.1:9099 端口当前没有监听", suggested_action: "可点关闭失效本地代理",
+  repair: null,
+};
+await h.refreshState();
+h.disableDeadProxy();
+state.proxy_diag = {
+  checked_at: "2026-12-14 18:11:00",
+  current: { enable: 1, server: "127.0.0.1:8080", autoconfig: "",
+             has_enable: true, has_server: true, has_autoconfig: false },
+  snapshot: { enable: 1, server: "127.0.0.1:8080", autoconfig: "",
+              has_enable: true, has_server: true, has_autoconfig: false },
+  conclusion: "unreachable", local: true, host: "127.0.0.1", port: 8080,
+  listening: false, can_disable: true, can_restore_repair: true,
+  reason: "本机代理 127.0.0.1:8080 端口当前没有监听", suggested_action: "可点关闭失效本地代理",
+  repair: null,
+};
+h.confirmModalOk();
+await settle(250, () => callsOf("proxy.disable_dead").length === 2 && !h.COORD());
+const dd2 = callsOf("proxy.disable_dead");
+ok(dd2.length === 2 && dd2[1].params.snapshot && dd2[1].params.snapshot.server === "127.0.0.1:9099",
+  "确认时提交的是弹窗打开那一刻的快照，不是刷新后的新状态（后端据此拒绝）");
 ok(el("confirm-backdrop").classList.contains("is-open") === false, "确认后弹窗关闭");
 h.restoreRepairedProxy();
 ok(callsOf("proxy.restore_repair").length === 0, "恢复也要先确认");

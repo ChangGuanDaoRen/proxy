@@ -44,7 +44,7 @@ def dispatch(name, params):
         "kernel.stop": lambda: C.stop(),
         "all.off": lambda: C.all_off(),
         "proxy.restore": lambda: C.restore_proxy(),
-        "proxy.disable_dead": lambda: C.disable_dead_local_proxy(bool(p.get("confirm"))),
+        "proxy.disable_dead": lambda: C.disable_dead_local_proxy(bool(p.get("confirm")), p.get("snapshot")),
         "proxy.restore_repair": lambda: C.restore_repaired_proxy(),
         "proxy.scope": lambda: C.set_scope(p.get("scope"), p.get("browser")),
         "config.text": lambda: C.config_text(p.get("preset_id")),

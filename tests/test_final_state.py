@@ -108,6 +108,21 @@ class Base(unittest.TestCase):
     def make(self):
         return core.Core()
 
+    def arm_dead_track(self, c, host="127.0.0.1", port=8080, seconds_ago=5.0):
+        """把防抖状态推成「无监听已持续 seconds_ago 秒、已确认 1 次」。
+
+        这样下一次诊断就真实达到 PROXY_DEAD_CONFIRM_SECONDS 门槛：
+        不 sleep、不改生产阈值，只改「第一次发现无监听的时间」。
+        """
+        now = time.time()
+        c._proxy_dead_track = {"key": f"{host}:{port}",
+                               "first_at": now - seconds_ago,
+                               "count": 1, "last_at": now - 1.0}
+
+    def snap(self):
+        """当前注册表代理快照（与诊断回给前端的那份同形）。"""
+        return dict(self.reg)
+
     def alive_proc(self, alive_pids):
         def fake(pid):
             try:
@@ -142,9 +157,8 @@ class TestStateReadOnly(Base):
     def test_confirmed_unreachable_is_diagnostic_only(self):
         self.set_reg()
         c = self.make()
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)), \
-                mock.patch.object(core.Core, "PROXY_DEAD_CONFIRM_SECONDS", 0):
-            c.proxy_diagnostic()
+        self.arm_dead_track(c)          # 无监听已持续 5 秒，下一次诊断即过门槛
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
             d = c.proxy_diagnostic()
             st = c.state()
         self.assertEqual(d["conclusion"], "unreachable")
@@ -223,14 +237,25 @@ class TestStateReadOnly(Base):
 
 
 class TestProxyRepair(Base):
+    """关闭失效本地代理的确认链：门槛、快照核对、写前复检，失败一律注册表零写入。
+
+    原来的写法靠「一次无监听检测 + confirm=True」就直接成功，等于把生产环境的
+    1.5 秒复检门槛压掉来迁就测试；这里改成用 arm_dead_track() 把「第一次发现
+    无监听的时间」推到过去，让真实门槛自己满足。
+    """
+
+    def _closed_ref(self):
+        return mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False))
+
     def test_disable_and_restore_exact_fields(self):
         self.set_reg(enable=1, server="127.0.0.1:8080", autoconfig="",
                      has_enable=True, has_server=True, has_autoconfig=False)
         c = self.make()
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+        self.arm_dead_track(c)
+        with self._closed_ref():
             self.assertFalse(c.disable_dead_local_proxy(False)["ok"])
             self.assertEqual(self.writes, [])
-            r = c.disable_dead_local_proxy(True)
+            r = c.disable_dead_local_proxy(True, self.snap())
         self.assertTrue(r["ok"], r.get("error"))
         self.assertEqual(self.reg["enable"], 0)
         self.assertEqual(self.reg["server"], "127.0.0.1:8080")     # 保留原值
@@ -242,6 +267,88 @@ class TestProxyRepair(Base):
         self.assertEqual(self.reg["server"], "127.0.0.1:8080")
         self.assertFalse(self.reg["has_autoconfig"])
         self.assertIsNone(c.st["proxy_repair"])
+
+    def test_single_check_below_threshold_refuses(self):
+        """只有一次无监听检测（未满 1.5 秒）：confirm + 快照齐全也不许写注册表。"""
+        self.set_reg()
+        c = self.make()
+        with self._closed_ref():
+            r = c.disable_dead_local_proxy(True, self.snap())
+        self.assertFalse(r["ok"], r)
+        self.assertIn("连续两次", r["error"])
+        self.assertIn("未修改系统代理", r["error"])
+        self.assertEqual(self.writes, [], "未达门槛时注册表必须零写入")
+        self.assertEqual(self.reg["enable"], 1)
+        self.assertIsNone(c.st.get("proxy_repair"), "未达门槛时也不得留下修复记录")
+
+    def test_confirmed_track_allows_disable(self):
+        """连续检测无监听且超过确认门槛：允许关闭，且只动 ProxyEnable。"""
+        self.set_reg()
+        c = self.make()
+        self.arm_dead_track(c, seconds_ago=float(core.Core.PROXY_DEAD_CONFIRM_SECONDS) + 1.0)
+        with self._closed_ref():
+            r = c.disable_dead_local_proxy(True, self.snap())
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(self.reg["enable"], 0)
+        self.assertEqual(self.reg["server"], "127.0.0.1:8080")
+        self.assertEqual(len(self.writes), 1, "只写一次，且只改 ProxyEnable")
+        self.assertEqual(self.writes[0][0], "exact")
+        self.assertEqual(self.writes[0][1]["enable"], 0)
+        self.assertTrue(self.writes[0][1]["has_server"])
+        self.assertFalse(self.writes[0][1]["has_autoconfig"])
+
+    def test_missing_snapshot_refuses(self):
+        """confirm=True 不能代替快照：没有快照就无从核对，直接拒绝。"""
+        self.set_reg()
+        c = self.make()
+        self.arm_dead_track(c)
+        with self._closed_ref():
+            r = c.disable_dead_local_proxy(True)
+        self.assertFalse(r["ok"])
+        self.assertIn("快照", r["error"])
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.reg["enable"], 1)
+
+    def test_snapshot_rewritten_by_outside_program_refuses(self):
+        """弹窗展示的是 127.0.0.1:8080，确认期间被外部程序改成 9099：拒绝执行。
+
+        这里把新目标的防抖状态也推过门槛（外部改写早于 1.5 秒发生），
+        好让拒绝真的发生在「快照比对」这一步，而不是因为门槛不足。
+        """
+        self.set_reg()
+        c = self.make()
+        shown = self.snap()                                 # 用户看到并确认的那一份
+        self.reg = dict(shown, server="127.0.0.1:9099")     # 外部程序改写
+        self.arm_dead_track(c, port=9099)
+        with self._closed_ref():
+            d = c.proxy_diagnostic()
+            self.assertEqual(d["conclusion"], "unreachable", d.get("reason"))
+            r = c.disable_dead_local_proxy(True, shown)
+        self.assertFalse(r["ok"], r)
+        self.assertIn("确认期间被改动", r["error"])
+        self.assertIn("127.0.0.1:9099", r["error"])
+        self.assertEqual(self.writes, [], "快照不一致时注册表零写入")
+        self.assertEqual(self.reg["enable"], 1)
+        self.assertIsNone(c.st.get("proxy_repair"))
+
+    def test_port_relistened_during_confirm_refuses(self):
+        """诊断那一刻无监听，写前复检时端口又活了：取消，注册表零写入。"""
+        self.set_reg()
+        c = self.make()
+        self.arm_dead_track(c)
+        probes = {"n": 0}
+
+        def fake_open(port, timeout=0.5):
+            probes["n"] += 1
+            return probes["n"] > 1          # 第 1 次（诊断）无监听，第 2 次（写前）有监听
+
+        with mock.patch.object(core.Core, "port_open", staticmethod(fake_open)):
+            r = c.disable_dead_local_proxy(True, self.snap())
+        self.assertEqual(probes["n"], 2, "必须真的在写前又探了一次")
+        self.assertFalse(r["ok"], r)
+        self.assertIn("恢复监听", r["error"])
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.reg["enable"], 1)
 
     def test_restore_exact_when_original_server_missing(self):
         c = self.make()
@@ -262,9 +369,9 @@ class TestProxyRepair(Base):
     def test_save_state_failure_aborts_before_registry_write(self):
         self.set_reg()
         c = self.make()
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)), \
-                mock.patch.object(c, "_save_state", side_effect=OSError("磁盘满")):
-            r = c.disable_dead_local_proxy(True)
+        self.arm_dead_track(c)
+        with self._closed_ref(), mock.patch.object(c, "_save_state", side_effect=OSError("磁盘满")):
+            r = c.disable_dead_local_proxy(True, self.snap())
         self.assertFalse(r["ok"])
         self.assertIn("保存原始系统代理失败", r["error"])
         self.assertEqual(self.writes, [])
@@ -274,11 +381,14 @@ class TestProxyRepair(Base):
     def test_write_failure_reports_and_keeps_original(self):
         self.set_reg()
         c = self.make()
+        self.arm_dead_track(c)
+
         def boom(f):
             raise OSError("拒绝访问")
+
         c._write_proxy_fields_exact = boom
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
-            r = c.disable_dead_local_proxy(True)
+        with self._closed_ref():
+            r = c.disable_dead_local_proxy(True, self.snap())
         self.assertFalse(r["ok"])
         self.assertIn("写入系统代理失败", r["error"])
         self.assertIsNone(c.st.get("proxy_repair"))
@@ -288,8 +398,9 @@ class TestProxyRepair(Base):
     def test_restore_failure_keeps_record(self):
         self.set_reg()
         c = self.make()
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
-            self.assertTrue(c.disable_dead_local_proxy(True)["ok"])
+        self.arm_dead_track(c)
+        with self._closed_ref():
+            self.assertTrue(c.disable_dead_local_proxy(True, self.snap())["ok"])
         real = c._write_proxy_fields_exact
         c._write_proxy_fields_exact = lambda f: (_ for _ in ()).throw(OSError("写不进去"))
         rr = c.restore_repaired_proxy()
@@ -300,6 +411,7 @@ class TestProxyRepair(Base):
         self.assertEqual(self.reg["enable"], 1)
 
     def test_remote_pac_modified_not_actionable(self):
+        """PAC、远程代理、本项目自设的代理都不能被误处理。"""
         c = self.make()
         for kw, want in (
             (dict(server="10.0.0.1:8080"), "remote_or_other"),
@@ -307,20 +419,36 @@ class TestProxyRepair(Base):
             (dict(enable=0), "disabled"),
         ):
             self.set_reg(**kw)
-            with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+            self.arm_dead_track(c)
+            with self._closed_ref():
                 d = c.proxy_diagnostic()
-                r = c.disable_dead_local_proxy(True)
+                r = c.disable_dead_local_proxy(True, self.snap())
             self.assertEqual(d["conclusion"], want)
             self.assertFalse(d["can_disable"])
             self.assertFalse(r["ok"])
             self.assertEqual(self.writes, [])
+            self.assertEqual(self.reg.get("enable"), kw.get("enable", 1))
         self.set_reg()
+        self.arm_dead_track(c)
         c.st["system_proxy_modified"] = True
-        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+        with self._closed_ref():
             d = c.proxy_diagnostic()
-            r = c.disable_dead_local_proxy(True)
+            r = c.disable_dead_local_proxy(True, self.snap())
         self.assertEqual(d["conclusion"], "managed_by_panel")
         self.assertFalse(r["ok"])
+        self.assertEqual(self.writes, [])
+
+    def test_diagnostic_exposes_presence_snapshot(self):
+        """诊断要带回快照（含存在性），前端才能把「用户看到的」原样交回后端。"""
+        self.set_reg()
+        c = self.make()
+        with self._closed_ref():
+            d = c.proxy_diagnostic()
+        snap = d["snapshot"]
+        self.assertEqual(snap["server"], "127.0.0.1:8080")
+        self.assertTrue(snap["has_server"])
+        self.assertFalse(snap["has_autoconfig"])
+        self.assertEqual(d["current"]["has_server"], True)
         self.assertEqual(self.writes, [])
 
 

@@ -1052,6 +1052,10 @@ class Core:
         - 连续复检确认端口无人监听后，才给出 can_disable=True 与建议操作，由用户确认后执行。
         """
         fields = self._read_proxy_fields()
+        # 完整快照（三个值 + 是否存在）随诊断一起回给前端：
+        # 用户点确认时把这份快照带回来，后端据此判断「确认期间注册表有没有被别的程序改写」。
+        snapshot = {k: fields.get(k) for k in (
+            "enable", "server", "autoconfig", "has_enable", "has_server", "has_autoconfig")}
         en = int(fields.get("enable") or 0)
         sv = str(fields.get("server") or "")
         ac = str(fields.get("autoconfig") or "")
@@ -1060,7 +1064,11 @@ class Core:
         repair = self.st.get("proxy_repair") if isinstance(self.st.get("proxy_repair"), dict) else None
         diag = {
             "checked_at": _now(),
-            "current": {"enable": en, "server": sv, "autoconfig": ac},
+            "current": {"enable": en, "server": sv, "autoconfig": ac,
+                        "has_enable": snapshot["has_enable"],
+                        "has_server": snapshot["has_server"],
+                        "has_autoconfig": snapshot["has_autoconfig"]},
+            "snapshot": snapshot,
             "modified_by_panel": modified,
             "repair": repair,
             "can_restore_repair": bool(repair and isinstance(repair.get("original"), dict)),
@@ -1136,30 +1144,83 @@ class Core:
             return False, "写回后回读与原始值不一致"
         return True, "ok"
 
+    def _disable_refuse_reason(self, diag):
+        """把「不允许关闭」的诊断结果翻成一句可读的拒绝理由（不写任何东西）。"""
+        concl = str((diag or {}).get("conclusion") or "")
+        reason = str((diag or {}).get("reason") or "")
+        if concl == "ok":
+            return f"本机代理端口 {(diag or {}).get('port')} 现在有监听，未修改系统代理"
+        if concl == "unverified":
+            count = (diag or {}).get("confirmations")
+            wait = (diag or {}).get("retry_after_s")
+            return ("端口一次无监听还不足以关闭：需连续两次且持续 "
+                    f"{self.PROXY_DEAD_CONFIRM_SECONDS:.1f} 秒。当前已检测 {count} 次"
+                    + (f"，还需等待 {wait} 秒；请刷新后再确认" if wait and float(wait) > 0 else "")
+                    + "。未修改系统代理")
+        if concl == "unknown":
+            return f"端口探测失败，无法确认本地代理已失效，未修改系统代理：{reason}"
+        if concl in ("managed_by_panel", "disabled", "pac", "remote_or_other", "not_applicable"):
+            return f"当前系统代理不属于「失效本地代理」，未修改：{reason}"
+        return f"诊断结论无法用于关闭（{concl or '空'}），未修改系统代理"
+
     @_locked
-    def disable_dead_local_proxy(self, confirm=False):
+    def disable_dead_local_proxy(self, confirm=False, snapshot=None):
         """用户确认后关闭失效本地代理：只把 ProxyEnable 置 0，保存完整原始状态供恢复。
 
-        - 必须 confirm=True（前端弹窗确认后才发）；
-        - 只处理「ProxyEnable=1 + 无PAC + 未被本项目修改 + 指向本机无监听端口」；
-        - ProxyServer / AutoConfigURL 原样保留，并把三键的原始值与存在性存进 state.proxy_repair。
+        门槛（缺一不可，任一不满足就取消，注册表零写入）：
+        - confirm=True：只代表「用户点了确认」，不代替任何后端诊断条件；
+        - snapshot=确认弹窗展示的代理快照（三值 + 是否存在），缺了直接拒绝（旧面板也能调但会被拦）；
+        - 重新诊断后 conclusion 必须就是 unreachable、can_disable is True：unverified（复检未到
+          1.5 秒门槛）、unknown（探测失败）、ok（又有监听）、PAC / 远程 / 本项目自设都拒绝；
+        - 诊断后重新读原始字段，三者必须都与快照一致：现在的注册表、诊断时的快照、用户看到的那份；
+        - 诊断目标（host:port）必须与当前 ProxyServer 解析出来的一致；
+        - 写前再探一次端口：确认期间本地代理又活过来就取消。
+
+        只处理「ProxyEnable=1 + 无PAC + 未被本项目修改 + 指向本机无监听端口」；
+        ProxyServer / AutoConfigURL 原样保留，并把三键的原始值与存在性存进 state.proxy_repair。
         """
         if not confirm:
             return {"ok": False, "error": "需要用户确认（confirm=true）后才能修改系统代理"}
+        if not isinstance(snapshot, dict) or not snapshot:
+            return {"ok": False,
+                    "error": "缺少确认弹窗展示的代理状态快照（snapshot），无法核对确认期间注册表是否被改动，"
+                             "已取消，未修改系统代理；请刷新面板后重新确认"}
         with self.lock:
             diag = self.proxy_diagnostic()
-            if diag.get("conclusion") == "ok":
-                return {"ok": False, "error": f"本机代理端口 {diag.get('port')} 现在有监听，未修改系统代理"}
-            if diag.get("conclusion") in ("managed_by_panel", "disabled", "pac", "remote_or_other"):
-                return {"ok": False, "error": "当前系统代理不属于「失效本地代理」，未修改：" + str(diag.get("reason"))}
-            if diag.get("conclusion") == "unknown":
-                return {"ok": False, "error": "端口探测失败，未修改系统代理：" + str(diag.get("reason"))}
-            if diag.get("listening") is not False:
-                return {"ok": False, "error": "未能确认端口无监听，未修改系统代理"}
-            fields = self._read_proxy_fields()
-            orig = {k: fields.get(k) for k in (
-                "enable", "server", "autoconfig", "has_enable", "has_server", "has_autoconfig")}
+            concl = diag.get("conclusion")
+            if concl != "unreachable" or diag.get("can_disable") is not True:
+                return {"ok": False, "error": self._disable_refuse_reason(diag)}
+            cur = self._read_proxy_fields()
+            # 1) 诊断之后、读原始字段之前，可能又被别的程序改了
+            if not self._proxy_fields_equal(cur, diag.get("snapshot") or diag.get("current")):
+                return {"ok": False,
+                        "error": "诊断之后系统代理又被改动（当前注册表与诊断结果不一致），已取消，未修改系统代理；"
+                                 "请刷新后重新确认"}
+            # 2) 用户看到并确认的那份快照必须仍然成立
+            if not self._proxy_fields_equal(cur, snapshot):
+                return {"ok": False,
+                        "error": "系统代理在确认期间被改动（当前注册表与确认弹窗展示的不一致："
+                                 f"ProxyEnable={int(cur.get('enable') or 0)} "
+                                 f"ProxyServer={str(cur.get('server') or '') or '(空)'} "
+                                 f"AutoConfigURL={str(cur.get('autoconfig') or '') or '(空)'})"
+                                 "，已取消，未修改系统代理；请刷新后重新确认"}
+            # 3) 诊断目标必须就是即将修改的那个目标
             host, port = diag.get("host"), diag.get("port")
+            lp = self._parse_local_proxy(cur.get("server"))
+            if not lp or (lp[0], lp[1]) != (host, port):
+                return {"ok": False,
+                        "error": f"诊断目标 {host}:{port} 与当前 ProxyServer 不一致，已取消，未修改系统代理"}
+            # 4) 写前再探一次：确认期间端口可能已经恢复监听
+            try:
+                relistened = bool(self.port_open(port, timeout=0.3))
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": f"写入前端口复检失败（{e}），未修改系统代理"}
+            if relistened:
+                self._proxy_dead_track = None
+                return {"ok": False,
+                        "error": f"本机代理 {host}:{port} 在确认期间已恢复监听，已取消，未修改系统代理"}
+            orig = {k: cur.get(k) for k in (
+                "enable", "server", "autoconfig", "has_enable", "has_server", "has_autoconfig")}
             target = dict(orig)
             target["enable"] = 0
             target["has_enable"] = True
