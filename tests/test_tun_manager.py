@@ -212,10 +212,13 @@ class TestStartStop(TunCase):
         self.assertTrue(ok, msg)
 
     def test_start_fails_when_no_adapter(self):
+        """失败后回到 off 并带 last_error（而不是留 error 让人误以为要手动收拾）。"""
         self.probe.result_adapter = False
         r = self.m.start(ctx())
         self.assertFalse(r["ok"])
-        self.assertEqual(self.m.st["state"], "error")
+        self.assertEqual(r.get("state"), "off")
+        self.assertTrue(r.get("retryable"))
+        self.assertEqual(self.m.st["state"], "off")
         self.assertIn("没建出网卡", self.m.st["last_error"])
 
     def test_start_refuses_when_already_running(self):
@@ -408,7 +411,7 @@ class TestAdapterRetry(TunCase):
                 mock.patch.object(TunManager, "check_config", return_value=(True, "ok")):
             r = m.start(ctx())
         self.assertFalse(r["ok"])
-        self.assertEqual(m.st["state"], "error")
+        self.assertEqual(m.st["state"], "off")
 
 
 class TestAutoRepair(TunCase):

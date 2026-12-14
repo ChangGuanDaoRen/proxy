@@ -298,7 +298,7 @@ class TunManager:
                             "routes_before": routes_before, "dns_before": dns_before,
                             "active_adapter": ad, "clean_exit": False})
             self._save()
-            ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=12)
+            ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=25)
             self._step("adapter", ok, f"第{attempt}次 {secs}s status={last or '无'}")
             alive = _proc_alive(proc.pid)
             if ok and alive:
@@ -308,20 +308,27 @@ class TunManager:
             self.probe.wait_adapter(iface, False, timeout=8)
             slow = "take too much time" in tail
             if attempt == 1 and (slow or not ok):
-                self.log(f"第1次建网卡失败（{'驱动慢' if slow else '网卡没出现'}），2秒后重试一次")
-                time.sleep(2)
+                # 实测：Wintun 驱动刚卸载后第一次 CreateAdapter 要 20~30 秒（甚至先失败一次），
+                # 第二次通常就好。所以这里给足等待时间，再重试一次。
+                self.log(f"第1次建网卡失败（{'驱动慢' if slow else '网卡没出现'}），3秒后重试一次")
+                time.sleep(3)
                 try:
                     self.engine_log.write_text("", encoding="utf-8")
                 except Exception:
                     pass
                 continue
-            self.st.update({"state": "error", "clean_exit": True, "pid": None,
+            # 失败后回到 off（带 last_error），不要留 error/degraded：
+            # 那些状态在面板上会被读成「上次未完整退出」，误导用户以为要手动收拾。
+            self.st.update({"state": "off", "clean_exit": True, "pid": None,
                             "last_error": ("引擎启动后没建出网卡（或立刻退出）："
-                                           + (tail[-600:] or "无日志"))})
+                                           + (tail[-600:] or "无日志")
+                                           + "。Wintun 驱动刚卸载时首次建卡可能要 20~30 秒，"
+                                             "等 10 秒再点一次通常就成功")})
             self._save()
-            self.log(f"TUN 启动失败：{self.st['last_error'][:200]}")
-            return {"ok": False, "error": self.st["last_error"],
-                    "steps": self.st["steps"], "engine_log": self.tail_engine_log(20)}
+            self.log(f"TUN 启动失败（已回到 off，可直接重试）：{self.st['last_error'][:200]}")
+            return {"ok": False, "error": self.st["last_error"], "state": "off",
+                    "retryable": True, "steps": self.st["steps"],
+                    "engine_log": self.tail_engine_log(20)}
         self.st["started_at"] = _now()
         self.st["ended_at"] = ""
         self._save()

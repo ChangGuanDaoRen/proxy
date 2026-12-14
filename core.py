@@ -3325,6 +3325,8 @@ class Core:
             st["elevated"] = bool(self.tun.probe.is_admin())
         except Exception:
             st["elevated"] = None
+        if st.get("state") in ("off", "error") and st.get("last_error"):
+            st["warnings"] = (st.get("warnings") or []) + ["上次启用失败：" + str(st["last_error"])[:180]]
         if st["desired"] and st.get("state") in ("off", "error"):
             st["warnings"] = (st.get("warnings") or []) + [
                 "已勾选启用但引擎没在跑（上次未完成或被关掉）：点TUN卡片重新启用，本项目不会自动接管"]

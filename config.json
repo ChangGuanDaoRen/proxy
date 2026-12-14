@@ -9,7 +9,7 @@
   },
   "proxy": {
     "unified_port": 17890,
-    "scope": "browser",
+    "scope": "none",
     "browser": {
       "path": "",
       "user_data_dir": "",
@@ -45,9 +45,7 @@
         "home_url": "about:blank"
       }
     ],
-    "active_objects": [
-      "obj-20261214-134632"
-    ]
+    "active_objects": []
   },
   "kernels": [
     {
@@ -223,7 +221,7 @@
       "base_url": "https://gitlab.com/free9999/ipupdate/-/raw/master",
       "enabled": true,
       "status": "可用",
-      "last_ok": "2026-12-14 14:28:34",
+      "last_ok": "2026-12-14 14:40:11",
       "last_error": "",
       "verify_tls": true
     },
