@@ -122,7 +122,11 @@ class CoreTunCase(unittest.TestCase):
         # 整轮打桩：测试绝不允许拉起真的内核进程。
         # 2026-12-14 踩过：某条用例走 set_active_objects 时没打桩，真起了 sing-box
         # 并留下孤儿进程占着 17890（配置在 temp/coretun-* 下）。
+        # 绝不允许测试写真实 HKCU：2026-12-14 踩过——某条用例把 proxy_original 设成
+        # 127.0.0.1:8080，restore_proxy 真写进了注册表，用户浏览器因此三次整页报错。
         for patcher in (
+            mock.patch.object(core.Core, "_write_proxy",
+                              staticmethod(lambda *a, **k: None)),
             mock.patch.object(core.Core, "start",
                               return_value={"ok": True, "pid": 999, "port": 17890}),
             mock.patch.object(core.Core, "stop", return_value={"ok": True}),

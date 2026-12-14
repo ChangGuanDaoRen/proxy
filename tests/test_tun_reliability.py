@@ -251,7 +251,10 @@ class CoreHarness(unittest.TestCase):
         core.CONFIG_PATH.write_text(json.dumps(self.MINIMAL, ensure_ascii=False), encoding="utf-8")
         self.probe = Probe()
         self._real_stop = core.Core.stop          # 打桩前抓住真实实现
+        self.hkcu_writes = []                     # 记录「本会写到注册表」的值，绝不真写
         for patcher in (
+            mock.patch.object(core.Core, "_write_proxy",
+                              staticmethod(lambda en, sv, ac=None: self.hkcu_writes.append((en, sv, ac)))),
             mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 999, "port": 17890}),
             mock.patch.object(core.Core, "stop", return_value={"ok": True}),
             mock.patch.object(core.Core, "stop_kernel_only", return_value={"ok": True}),
@@ -320,6 +323,34 @@ class TestStartRollback(CoreHarness):
         c._tun_rollback(ctxd["_rollback"], "模拟引擎启动失败")
         self.assertTrue(c.st.get("system_proxy_modified"))        # 回滚后恢复原状
         self.assertEqual(c.st["proxy_original"]["server"], "127.0.0.1:8080")
+
+    def test_rollback_case_never_touches_real_registry(self):
+        import winreg
+        def read():
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
+                en = winreg.QueryValueEx(k, "ProxyEnable")[0]
+                try:
+                    sv = winreg.QueryValueEx(k, "ProxyServer")[0]
+                except FileNotFoundError:
+                    sv = ""
+                return int(en or 0), str(sv or "")
+        before = read()
+        c = self.make()
+        c.st["system_proxy_modified"] = True
+        c.st["proxy_original"] = {"enable": 1, "server": "127.0.0.1:8080", "autoconfig": ""}
+        c._save_state()
+        c.tun = mock.Mock()
+        c.tun.preflight_static.return_value = {"ok": True, "checks": [], "failed": []}
+        c.tun.st = {"state": "off"}
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "_resolve_outlet_endpoint",
+                                  return_value=({"type": "socks", "host": "127.0.0.1", "port": 17890}, "")):
+            ctxd = c.tun_ctx(ensure_kernel=True)
+        c._tun_rollback(ctxd["_rollback"], "模拟失败")
+        self.assertEqual(read(), before, "测试写到了真实 HKCU 系统代理")
+        self.assertTrue(any(w[1] == "127.0.0.1:8080" for w in self.hkcu_writes),
+                        "该用例应该只写进打桩记录")
 
     def test_failure_before_proxy_touch_does_not_restore_it(self):
         c = self.make()
