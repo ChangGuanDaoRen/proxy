@@ -1,7 +1,7 @@
 # TUN接管架构审计（阶段一）
 
 > 时间：2026-12-14 12:5x～13:0x
-> 范围：本仓库（`C:\tools\proxy`，远端`ChangGuanDaoRen/proxy`）当前`release`分支
+> 范围：本仓库（`C:\tools\proxy`，远端`ChangGuanDaoRen/proxy`）当前`main`分支
 > 方法：读源码 + 读配置文件 + 跑只读命令与一次真实SOCKS5探测；**没有**启停任何内核、没有改系统代理
 
 ## 一、现有架构（改之前）
