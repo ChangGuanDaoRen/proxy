@@ -1602,8 +1602,8 @@ class Core:
         tid = str(target_id or "")
         if tid == "none":
             ids = []
-        elif tid == "system":
-            ids = ["tun"]      # 旧接口：系统全局已由TUN取代
+        elif tid in ("system", "tun"):
+            ids = ["tun"]      # 旧接口 system 与新的 tun 指向同一档：全局接管
         else:
             objs = {o.get("id") for o in (self.config.get("proxy", {}).get("objects") or [])}
             if tid not in objs:

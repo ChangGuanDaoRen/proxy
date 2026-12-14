@@ -216,6 +216,13 @@ class TestCardSwap(CoreTunCase):
         c = self.make()
         self.assertEqual(c.config["proxy"]["active_objects"], ["tun"])
 
+    def test_switch_target_accepts_tun(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "tun_set_enabled", return_value={"ok": True}):
+            r = c.switch_target("tun")
+        self.assertTrue(r.get("ok"), r.get("error"))
+        self.assertEqual(r["active_objects"], ["tun"])
+
     def test_selecting_system_maps_to_tun(self):
         c = self.make()
         with mock.patch.object(core.Core, "tun_set_enabled",
