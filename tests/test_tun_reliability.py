@@ -298,8 +298,10 @@ class TestStartRollback(CoreHarness):
         c.tun = mock.Mock()
         c.tun.preflight_static.return_value = {"ok": True, "checks": [], "failed": []}
         c.tun.st = {"state": "off"}
-        with mock.patch.object(core.Core, "_resolve_outlet_endpoint",
-                               return_value=({"type": "socks", "host": "127.0.0.1", "port": 17890}, "")):
+        with mock.patch.object(core.Core, "port_open",
+                               staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "_resolve_outlet_endpoint",
+                                  return_value=({"type": "socks", "host": "127.0.0.1", "port": 17890}, "")):
             ctxd = c.tun_ctx(ensure_kernel=True)
         self.assertTrue(ctxd.get("ok"), ctxd.get("error"))
         self.assertFalse(c.st.get("system_proxy_modified"))       # 进 TUN 前已还原
