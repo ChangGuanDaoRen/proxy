@@ -577,14 +577,14 @@ function renderProxyDiag(d) {
   const cur = d.current || {};
   const cn = ({
     ok: "正常（端口有监听）", unreachable: "失效本地代理（已确认端口无监听）",
-    unverified: "端口暂未监听（复检中）", managed_by_panel: "本项目设置的PAC分流（不处理）",
-    disabled: "系统代理未启用", pac: "使用PAC自动配置（不处理）",
+    unverified: "端口暂未监听（复检中）", managed_by_panel: "本项目设置的固定端口代理（不处理）",
+    disabled: "系统代理未启用", pac: "使用PAC自动配置（外部设置，不处理）",
     remote_or_other: "远程代理/其它（不处理）", not_applicable: "不适用", unknown: "未知"
   })[d.conclusion] || (d.conclusion || "—");
   const rows = [
     statusItem("ProxyEnable", String(cur.enable == null ? "—" : cur.enable), "0=关闭；1=启用"),
     statusItem("ProxyServer", esc(cur.server || "(空)"), "原值会保留并记录，不丢失"),
-    statusItem("AutoConfigURL", esc(cur.autoconfig || "(空)"), "PAC 地址（不按本地固定端口处理）"),
+    statusItem("AutoConfigURL", esc(cur.autoconfig || "(空)"), "PAC 地址（外部设置，不按本地固定端口处理）"),
     statusItem("本地代理检测",
       badge(cn, d.conclusion === "ok" ? "badge-ok" : (d.conclusion === "unreachable" ? "badge-bad" : "badge-dim")),
       (d.local ? ((d.host || "") + ":" + (d.port == null ? "" : d.port) + " · ") : "") +

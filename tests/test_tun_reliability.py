@@ -453,7 +453,7 @@ class TestBadProxyHeal(CoreHarness):
         c = self.make()
         cases = (
             ("remote", self._fields(sv="10.0.0.1:8080"), "remote_or_other"),
-            ("pac", self._fields(ac="http://127.0.0.1:8767/x.pac", has_ac=True), "pac"),
+            ("pac", self._fields(ac="http://192.168.1.5/proxy.pac", has_ac=True), "pac"),
             ("off", self._fields(en=0), "disabled"),
         )
         for name, fields, want in cases:

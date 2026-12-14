@@ -1,11 +1,11 @@
-"""统一分流规则模型：PAC与TUN共用的唯一规则源。
+"""统一分流规则模型：TUN 的唯一规则源。
 
-设计要点（与core.py / pac.py的分工）：
-- PAC是「浏览器级」分流，字符串里写死国内域名表（pac.template.js）；
-- TUN是「系统级」分流，需要结构化规则。
-两者若各维护一份域名表必然长期分叉，所以这里把pac.template.js里的两张表
-（forceProxy强制走代理 / domestic国内直连）解析成规则对象，作为内置规则；
-用户自定义规则另存config.json的tun.rules。
+设计要点：
+- 2026-12-14 PAC 下线，分流只剩 TUN 一条路；原 pac.template.js 的两张域名表
+  （forceProxy 强制代理 / domestic 国内直连）已内嵌为本模块的常量；
+- 域名表管不到「按 IP 直连、不带域名」的流量，另加一张手写的国内网段表
+  （CN_DIRECT_CIDRS）覆盖 QQ/微信这类客户端；
+- 用户自定义规则另存 config.json 的 tun.rules。
 
 规则语义（与sing-box route规则一致，避免转换时改意思）：
 - 同一条规则里多个字段之间是「且」（AND）；字段内部多个值是「或」（OR）；
@@ -27,7 +27,89 @@ import json
 import re
 from pathlib import Path
 
-TUN_FILE = Path(__file__).resolve().parent / "pac.template.js"
+# ---------------------------------------------------------------- 内置域名表
+#
+# 原 `pac.template.js` 里的两张表（2026-12-14 PAC 下线时迁到这里）。
+# 顺序与内容原样保留：改这里等于改分流，改完要重跑 tests/test_rules.py。
+
+# 强制走代理（Google 系等，境外且必须代理才通）
+
+FORCE_PROXY_SUFFIXES = (
+    # PAC forceProxy 14 条
+    "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "youtube.com", "ytimg.com", "ggpht.com", "twitter.com",
+    "x.com", "t.co", "twimg.com", "telegram.org", "t.me", "githubusercontent.com",
+)
+
+# 国内直连（父域回退，子域自动覆盖）
+
+DOMESTIC_SUFFIXES = (
+    # PAC domestic 去重后 327 条
+    "cn", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "mil.cn",
+    "qq.com", "weixin.qq.com", "wechat.com", "163.com", "126.com", "yeah.net", "188.com", "sina.com",
+    "sohu.com", "baidu.com", "bilibili.com", "biligame.com", "zhihu.com", "bilivideo.com", "bilivideo.cn", "hdslb.com",
+    "biliapi.net", "biliapi.com", "bstarstatic.com", "douyin.com", "ixigua.com", "kuaishou.com", "xiaohongshu.com", "weibo.com",
+    "youku.com", "iqiyi.com", "le.com", "alipay.com", "alibaba.com", "aliyun.com", "aliyuncs.com", "1688.com",
+    "taobao.com", "tmall.com", "jd.com", "pddpic.com", "pinduoduo.com", "meituan.com", "dianping.com", "ctrip.com",
+    "qunar.com", "fliggy.com", "xiaomi.com", "mi.com", "huawei.com", "huaweicloud.com", "honor.com", "oppo.com",
+    "vivo.com", "meizu.com", "bytedance.com", "doubao.com", "dingtalk.com", "feishu.cn", "csdn.net", "jianshu.com",
+    "toutiao.com", "gitee.com", "coding.net", "oschina.net", "58.com", "ganji.com", "autohome.com", "bitauto.com",
+    "dongchedi.com", "amap.com", "eastmoney.com", "hexun.com", "xueqiu.com", "tianyancha.com", "qcc.com", "360.com",
+    "so.com", "sogou.com", "4399.com", "7k7k.com", "5173.com", "douyu.com", "huya.com", "yy.com",
+    "ke.com", "lianjia.com", "anjuke.com", "fang.com", "sf-express.com", "zto.com", "unionpay.com", "95516.com",
+    "10010.com", "10086.cn", "189.cn", "kingsoft.com", "wps.cn", "deepseek.com", "moonshot.cn", "kimi.com",
+    "zhipuai.cn", "bigmodel.cn", "chatglm.cn", "tongyi.aliyun.com", "wenxin.baidu.com", "cnki.net", "wanfangdata.com.cn", "cqvip.com",
+    "chaoxing.com", "zhihuishu.com", "icourse163.org", "thepaper.cn", "jiemian.com", "yicai.com", "caixin.com", "stcn.com",
+    "bdstatic.com", "baidustatic.com", "qhimg.com", "qhres.com", "qhstat.com", "alicdn.com", "tbcdn.cn", "tbcache.com",
+    "qlogo.cn", "qpic.cn", "gtimg.com", "gtimg.cn", "sinaimg.cn", "sinajs.cn", "pstatp.com", "bytecdn.com",
+    "workbuddy.ai", "workbuddy.cn", "codebuddy.cn", "codebuddy.ai", "copilot.tencent.com", "tencent.com", "myhuaweicloud.com", "sina.com.cn",
+    "sina.cn", "ifeng.com", "people.com.cn", "xinhuanet.com", "news.cn", "chinanews.com", "cctv.com", "cnr.cn",
+    "gmw.cn", "ce.cn", "10jqka.com.cn", "cls.cn", "wallstreetcn.com", "36kr.com", "huxiu.com", "tmtpost.com",
+    "ithome.com", "cnbeta.com", "mydrivers.com", "pconline.com.cn", "zol.com.cn", "yesky.com", "chinadaily.com.cn", "huanqiu.com",
+    "mgtv.com", "tudou.com", "acfun.cn", "zhanqi.tv", "migu.cn", "wasu.cn", "music.163.com", "y.qq.com",
+    "kugou.com", "kuwo.cn", "xiami.com", "qingting.fm", "ximalaya.com", "lizhi.fm", "suning.com", "vip.com",
+    "dangdang.com", "yhd.com", "gome.com.cn", "kaola.com", "ele.me", "douban.com", "maoyan.com", "taopiaopiao.com",
+    "ly.com", "tuniu.com", "didiglobal.com", "didichuxing.com", "zhuanzhuan.com", "zhaopin.com", "51job.com", "zhipin.com",
+    "lagou.com", "nowcoder.com", "soufun.com", "autohome.com.cn", "yiche.com", "pcauto.com.cn", "meituan.net", "dianping.net",
+    "hupu.com", "178.com", "tianya.cn", "cnblogs.com", "segmentfault.com", "51cto.com", "chinaunix.net", "iteye.com",
+    "tenpay.com", "cmbchina.com", "icbc.com.cn", "ccb.com", "abchina.com", "boc.cn", "bankofchina.com", "psbc.com",
+    "spdb.com.cn", "cib.com.cn", "citicbank.com", "cebbank.com", "pingan.com", "pa18.com", "jrj.com.cn", "chinaunicom.com.cn",
+    "chinatelecom.com.cn", "chinamobile.com", "chinatax.gov.cn", "mps.gov.cn", "customs.gov.cn", "stats.gov.cn", "moe.gov.cn", "most.gov.cn",
+    "nsfc.gov.cn", "xuetangx.com", "baidumap.com", "moji.com", "qcloud.com", "tencentcloud.com", "volcengine.com", "baidubce.com",
+    "jdcloud.com", "ucloud.cn", "qiniu.com", "upyun.com", "myqcloud.com", "weiyun.com", "lanzou.com", "lanzoui.com",
+    "lanzoux.com", "aliyundrive.com", "jianguoyun.com", "123pan.com", "baichuan-ai.com", "minimax.chat", "sensetime.com", "iflytek.com",
+    "netease.com", "mihoyo.com", "yuanshen.com", "17173.com", "gamersky.com", "3dmgame.com", "ali213.net", "perfectworld.com",
+    "changyou.com", "sdo.com", "xunlei.com", "onlinedown.net", "crsky.com", "pcsoft.com.cn", "xiazaiba.com", "duba.net",
+    "360.cn", "quark.cn", "uc.cn", "ucweb.com", "haosou.com", "sm.cn", "yto.net.cn", "yundaex.com",
+    "sto.cn", "ems.com.cn", "deppon.com", "126.net", "zhimg.com", "doubanio.com", "weixinbridge.com", "wxs.qq.com",
+    "360safe.com", "qihoo.com", "snssdk.com", "douyinpic.com", "douyinvod.com", "qidian.com", "jjwxc.net", "zongheng.com",
+    "17k.com", "hongxiu.com", "ciweimao.com", "u17.com", "dmzj.com", "manhuagui.com", "chiphell.com", "kdslife.com",
+    "weather.com.cn", "dongqiudi.com", "dxy.cn", "haodf.com", "chunyuyisheng.com", "qixin.com", "pkulaw.com", "damai.cn",
+    "228.com.cn", "babytree.com", "mama.cn", "jia.com", "to8to.com", "kongfz.com", "meilishuo.com",
+)
+
+# ---------------------------------------------------------------- 内置 IP 直连表
+#
+# 域名表管不到「用 IP 直连、不带 SNI/Host」的流量（QQ、微信通道、游戏等）：
+# sing-box 自 1.12 起移除了 geoip/geosite（见 docs/AUDIT-TUN.md 第六节），
+# 所以这里手写主要国内网段。2026-12-14 按 kernel.log 实测到的腾讯段整理：
+# QQ 的 8080/14000 连接全落在这几段里，之前因落兜底被送进代理而反复断线。
+# 这只是「主要网段」，不是全量 geoip；新增服务商要人工补。
+CN_DIRECT_CIDRS = (
+    "43.137.0.0/16",      # 腾讯（实测 43.137.59.174:14000）
+    "49.7.0.0/16",        # 腾讯（实测 49.7.253.177:8080）
+    "123.125.0.0/16",     # 腾讯（实测 123.125.0.195:8080）
+    "117.62.0.0/16",      # 腾讯（实测 117.62.240.80:14000）
+    "157.148.0.0/16",     # 腾讯（实测 157.148.49.163:14000）
+    "153.3.0.0/16",       # 腾讯（实测 153.3.46.25:443）
+    "60.29.0.0/16",       # 腾讯（实测 60.29.238.126:443）
+    "119.147.0.0/16",     # 腾讯
+    "121.51.0.0/16",      # 腾讯
+    "183.3.0.0/16",       # 腾讯
+    "203.205.0.0/16",     # 腾讯
+    "182.50.0.0/16",      # 腾讯（实测 182.50.8.188:8080）
+    "240e::/20",          # 中国电信 IPv6（实测 240e:97c:2f:5::f:14000）
+    "2402:4e00::/32",     # 腾讯 IPv6（实测 2402:4e00:1900:1005::/64）
+)
 
 ACTIONS = ("direct", "proxy", "block")
 TIERS = ("exclude", "user", "builtin")
@@ -232,50 +314,45 @@ def builtin_exclude_rules(outlet_procs=(), exclude_private=True):
     return [normalize_rule(r, tier="exclude", index=i) for i, r in enumerate(rules)]
 
 
-_JS_OBJECT_RE = r"var\s+%s\s*=\s*\{(.*?)\};"
+def builtin_domain_rules():
+    """内置域名层：强制代理表 + 国内直连表。
 
-
-def _parse_js_map(text, name):
-    """从pac.template.js里抠出`var <name> = { ... };`的键（值恒为1）。"""
-    m = re.search(_JS_OBJECT_RE % re.escape(name), text, re.S)
-    if not m:
-        return []
-    keys = []
-    for km in re.finditer(r'"([^"]+)"\s*:\s*\d', m.group(1)):
-        keys.append(km.group(1).strip().lower())
-    return keys
-
-
-def load_pac_domains(path=None):
-    """读pac.template.js，返回 (forceProxy列表, domestic列表)。纯读取。"""
-    p = Path(path or TUN_FILE)
-    try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return [], []
-    return _parse_js_map(text, "forceProxy"), _parse_js_map(text, "domestic")
-
-
-def builtin_pac_rules(path=None):
-    """把PAC的两张表转成规则，保证PAC与TUN用同一份域名清单。
-
-    语义对齐（必须写明差异，不能假装完全一致）：
-    - PAC的domestic表是「后缀匹配」（代码里做父域回退），这里用domain_suffix；
-    - PAC的forceProxy表同样按后缀回退，这里也用domain_suffix；
-    - PAC只有DIRECT / PROXY两种动作，没有BLOCK，因此内置层不会产生block。
+    语义（与原来 PAC 的匹配方式一致，必须写明差异，不能假装完全一致）：
+    - 原来的 domestic 表是「后缀匹配」（代码里做父域回退），这里用 domain_suffix；
+    - 原来的 forceProxy 表同样按后缀回退，这里也用 domain_suffix；
+    - PAC 只有 DIRECT / PROXY 两种动作，没有 BLOCK，因此内置层不会产生 block。
     """
-    force, domestic = load_pac_domains(path)
     suffix = lambda xs: ["." + d for d in xs if d]  # noqa: E731
     rules = []
-    if force:
-        rules.append({"id": "builtin-pac-proxy", "action": "proxy",
-                      "domain_suffix": suffix(force),
-                      "note": f"来自PAC forceProxy（{len(force)} 个域名）"})
-    if domestic:
-        rules.append({"id": "builtin-pac-direct", "action": "direct",
-                      "domain_suffix": suffix(domestic),
-                      "note": f"来自PAC domestic（{len(domestic)} 个域名）"})
+    if FORCE_PROXY_SUFFIXES:
+        rules.append({"id": "builtin-proxy-domains", "action": "proxy",
+                      "domain_suffix": suffix(FORCE_PROXY_SUFFIXES),
+                      "note": f"强制走代理的域名（{len(FORCE_PROXY_SUFFIXES)} 个，原 PAC forceProxy）"})
+    if DOMESTIC_SUFFIXES:
+        rules.append({"id": "builtin-direct-domains", "action": "direct",
+                      "domain_suffix": suffix(DOMESTIC_SUFFIXES),
+                      "note": f"国内直连域名（{len(DOMESTIC_SUFFIXES)} 个，原 PAC domestic）"})
     return [normalize_rule(r, tier="builtin", index=i) for i, r in enumerate(rules)]
+
+
+def builtin_cn_ip_rules():
+    """内置网段层：国内主要网段直连。
+
+    域名规则管不到「按 IP 直连、不带 SNI/Host」的客户端（QQ、微信通道、游戏）。
+    这类流量以前落兜底被送进代理，表现是连接反复超时。sing-box 1.12 起没有
+    geoip，只能手写网段；表在 CN_DIRECT_CIDRS，按实测观测整理。
+    """
+    if not CN_DIRECT_CIDRS:
+        return []
+    rule = {"id": "builtin-direct-cn-ip", "action": "direct",
+            "ip_cidr": list(CN_DIRECT_CIDRS),
+            "note": f"国内主要网段直连（{len(CN_DIRECT_CIDRS)} 段，手工维护，非全量 geoip）"}
+    return [normalize_rule(rule, tier="builtin", index=0)]
+
+
+def builtin_rules():
+    """全部内置规则：域名层在前，网段层在后。"""
+    return builtin_domain_rules() + builtin_cn_ip_rules()
 
 
 # ------------------------------------------------------------------ 匹配（用于解释与测试）
@@ -370,8 +447,8 @@ def match(rules, conn, default_policy="proxy"):
 
 # ------------------------------------------------------------------ 汇总
 
-def build_rule_set(tun_cfg, outlet_procs=(), pac_path=None):
-    """拼出完整规则集：exclude层 + 用户层 + PAC内置层。
+def build_rule_set(tun_cfg, outlet_procs=()):
+    """拼出完整规则集：exclude层 + 用户层 + 内置域名层 + 内置网段层。
 
     返回 {"rules": [...], "warnings": [...], "default_policy": "proxy"}。
     用户规则不合法只报警告、不中断（否则一个手误就让TUN起不来）。
@@ -385,7 +462,7 @@ def build_rule_set(tun_cfg, outlet_procs=(), pac_path=None):
     warns += w
     rules += user_rules
     if tun_cfg.get("use_builtin_rules", True):
-        rules += builtin_pac_rules(pac_path)
+        rules += builtin_rules()
     policy = str(tun_cfg.get("default_policy") or "proxy").lower()
     if policy not in ACTIONS:
         warns.append(f"default_policy={policy} 不合法，按proxy处理")
@@ -409,6 +486,8 @@ if __name__ == "__main__":  # 手工自检
     rs = build_rule_set({"use_builtin_rules": True}, outlet_procs=["sing-box.exe"])
     print(json.dumps(summarize(rs["rules"]), ensure_ascii=False, indent=2))
     print("warnings:", rs["warnings"])
+    print("内置域名:", len(DOMESTIC_SUFFIXES), "直连 /", len(FORCE_PROXY_SUFFIXES), "代理；内置网段:",
+          len(CN_DIRECT_CIDRS))
     for conn in ({"domain": "www.baidu.com", "network": "tcp", "port": 443},
                  {"domain": "www.google.com", "network": "tcp", "port": 443},
                  {"ip": "192.168.1.1", "network": "tcp", "port": 80},

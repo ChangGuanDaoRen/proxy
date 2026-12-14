@@ -135,13 +135,28 @@ class TestMatcher(unittest.TestCase):
         self.assertEqual(rules.match([r], {"domain": "a.com"})["action"], "proxy")
 
 
-class TestPacBridge(unittest.TestCase):
-    def test_pac_tables_parse(self):
-        force, domestic = rules.load_pac_domains()
-        self.assertIn("google.com", force)
-        self.assertIn("baidu.com", domestic)
-        # 2026-12-14 扩容：常见国内站点要覆盖到，别只剩几十条
-        self.assertGreaterEqual(len(domestic), 300)
+class TestBuiltinTables(unittest.TestCase):
+    def test_builtin_tables_embedded(self):
+        """PAC 下线后域名表内嵌在 rules.py：两张表都在，国内表够全。"""
+        self.assertIn("google.com", rules.FORCE_PROXY_SUFFIXES)
+        self.assertIn("baidu.com", rules.DOMESTIC_SUFFIXES)
+        self.assertIn("qq.com", rules.DOMESTIC_SUFFIXES)
+        self.assertGreaterEqual(len(rules.DOMESTIC_SUFFIXES), 300)
+        self.assertEqual(len(rules.DOMESTIC_SUFFIXES), len(set(rules.DOMESTIC_SUFFIXES)),
+                         "域名表不该有重复项")
+
+    def test_cn_ip_table_directs_qq(self):
+        """QQ/微信这类按 IP 直连的国内流量必须直连，不能落兜底走代理。"""
+        rs = rules.build_rule_set({"use_builtin_rules": True})
+        for ip in ("43.137.59.174", "49.7.253.177", "123.125.0.195", "117.62.240.80",
+                   "157.148.49.163", "153.3.46.25", "60.29.238.126", "182.50.8.188"):
+            got = rules.match(rs["rules"], {"ip": ip, "port": 14000})
+            self.assertEqual(got["action"], "direct", ip)
+            self.assertEqual(got["rule_id"], "builtin-direct-cn-ip", ip)
+        # 境外 IP 仍然走代理（不能因为加了网段表就全直连）
+        for ip in ("8.8.8.8", "1.1.1.1", "104.16.0.1"):
+            self.assertEqual(rules.match(rs["rules"], {"ip": ip, "port": 443})["action"],
+                             "proxy", ip)
 
     def test_common_cn_sites_are_direct(self):
         rs = rules.build_rule_set({"use_builtin_rules": True})
@@ -160,14 +175,15 @@ class TestPacBridge(unittest.TestCase):
             got = rules.match(rs["rules"], {"domain": host, "port": 443})
             self.assertEqual(got["action"], "proxy", host)
 
-    def test_builtin_rules_from_pac(self):
-        rs = rules.builtin_pac_rules()
+    def test_builtin_rules_shape(self):
+        rs = rules.builtin_rules()
         actions = {r["action"] for r in rs}
         self.assertEqual(actions, {"direct", "proxy"})
         self.assertTrue(all(r["tier"] == "builtin" for r in rs))
+        self.assertTrue(any(r.get("ip_cidr") for r in rs), "内置层必须含网段规则")
 
-    def test_pac_and_tun_share_one_source(self):
-        """PAC改了域名表，TUN的内置规则必须跟着变（同一份文件）。"""
+    def test_domain_table_reaches_tun_rules(self):
+        """内置域名表必须真的进到 TUN 规则里（不是只躺在常量里）。"""
         rs = rules.build_rule_set({"use_builtin_rules": True})
         direct = [r for r in rs["rules"] if r["action"] == "direct"]
         self.assertTrue(any(".baidu.com" in (r.get("domain_suffix") or []) for r in direct))

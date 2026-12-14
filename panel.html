@@ -230,7 +230,7 @@
             <button id="proxy-restore-btn" data-lock="objects" style="display:none" onclick="restoreRepairedProxy()">恢复修改前的系统代理</button>
             <span class="hint" id="proxy-diag-note"></span>
           </div>
-          <p class="hint">检测只读取 HKCU 的 ProxyEnable、ProxyServer、AutoConfigURL 并探测本机端口；远程代理、PAC 和本项目设置的 PAC 不会处理。关闭前会保存完整原始状态并再次确认，可逐字段恢复。</p>
+          <p class="hint">检测只读取 HKCU 的 ProxyEnable、ProxyServer、AutoConfigURL 并探测本机端口；远程代理、外部 PAC 和本项目设置的固定端口代理都不会被当成「失效本地代理」处理。关闭前会保存完整原始状态并再次确认，可逐字段恢复。</p>
         </div>
 
         <!-- TUN 诊断：默认折叠，但状态与三个维护入口都真实可用 -->
@@ -253,7 +253,7 @@
 
         <div class="card card-tip">
           <h2>三种接管方式怎么选</h2>
-          <p class="hint"><b>TUN 全局接管</b>：系统全部流量进虚拟网卡，按统一规则分 DIRECT / PROXY / BLOCK，能覆盖不读系统代理的程序（游戏、命令行、WSL）；需要管理员权限与 <code>wintun.dll</code>，出口仍是当前内核，换内核不重建网卡。<b>浏览器对象</b>：只代理点中的那几个浏览器，各自独立 profile，走 <code>127.0.0.1:17890</code> 或 PAC；改动最小。<b>关闭</b>：停内核与 TUN，系统代理还原成你原本的设置。</p>
+          <p class="hint"><b>TUN 全局接管</b>：系统全部流量进虚拟网卡，按统一规则分 DIRECT / PROXY / BLOCK，能覆盖不读系统代理的程序（游戏、命令行、WSL）；需要管理员权限与 <code>wintun.dll</code>，出口仍是当前内核，换内核不重建网卡。<b>浏览器对象</b>：只代理点中的那几个浏览器，各自独立 profile，走 <code>127.0.0.1:17890</code>（国内域名靠绕过表直连）；改动最小。<b>关闭</b>：停内核与 TUN，系统代理还原成你原本的设置。</p>
         </div>
       </section>
 

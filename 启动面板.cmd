@@ -20,7 +20,7 @@ rem Unicode, so a Chinese folder name cannot be mangled by the console codepage.
 powershell -NoProfile -NonInteractive -Command "Start-Process -FilePath $env:SELF -Verb RunAs"
 if errorlevel 1 (
   echo [proxy] elevation was cancelled or failed. The panel was NOT started.
-  echo [proxy] Nothing was changed: system proxy / PAC are exactly as before.
+  echo [proxy] Nothing was changed: system proxy is exactly as before.
   echo.
   pause
   exit /b 1

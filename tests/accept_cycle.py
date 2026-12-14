@@ -61,7 +61,7 @@ for i in range(1, 4):
     time.sleep(3)
     check(f"[{i}] start 后 17890 监听", port_open(17890))
     h = hkcu()
-    check(f"[{i}] start 后挂上 PAC", "127.0.0.1:8767" in h and h.startswith("1|"), h)
+    check(f"[{i}] start 后系统代理指向统一端口", "127.0.0.1:17890" in h and h.startswith("1|"), h)
     code = outlet()
     check(f"[{i}] 出口可用", code in ("200", "204", "301", "302"), code)
 
@@ -69,7 +69,7 @@ for i in range(1, 4):
 r = post("kernel.switch", {"preset_id": "clash-meta"}); time.sleep(3)
 check("切换到 clash-meta", r.get("ok") and state().get("preset") == "clash-meta", f"{r} / {state().get('preset')}")
 check("切换后 17890 仍监听", port_open(17890))
-h = hkcu(); check("切换后系统代理仍指向 PAC", "127.0.0.1:8767" in h, h)
+h = hkcu(); check("切换后系统代理仍指向统一端口", "127.0.0.1:17890" in h, h)
 r = post("kernel.switch", {"preset_id": "singbox"}); time.sleep(3)
 check("切回 singbox", r.get("ok") and state().get("preset") == "singbox", f"{r} / {state().get('preset')}")
 check("切回后 17890 仍监听", port_open(17890))

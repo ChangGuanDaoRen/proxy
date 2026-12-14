@@ -38,7 +38,6 @@ SNAPSHOTS = RUNTIME / "snapshots"
 STATE_PATH = RUNTIME / "state.json"
 LOG_PATH = RUNTIME / "panel.log"
 KERNEL_LOG = RUNTIME / "kernel.log"
-# PAC服务由本仓库自带（pac.py），不再依赖调试浏览器的目录。
 
 
 def pythonw():
@@ -97,14 +96,12 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 STILL_ACTIVE = 259
 PROXY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
-# 客户端分流PAC：所有走系统代理 / 面板启动的浏览器都加载它，国内直连、国外→统一端口。
-# 指向proxy统一端口17890，与具体内核无关；换内核无需改任何浏览器配置，也不用实时开关。
-PAC_URL = "http://127.0.0.1:8767/proxy.pac"
-PAC_SERVE = [pythonw(), str(HERE / "pac.py")]
-PAC_CWD = str(HERE)
+# 系统代理统一走本机固定端口（2026-12-14 PAC 下线：不再有 8767 分流脚本）。
+# 分流只由 TUN 负责；系统代理是「全量代理」这一档，给不读 TUN 的场景用。
+SYSTEM_PROXY_HOST = "127.0.0.1"
 
 # TUN接管层：独立于「出口内核」的分流引擎（tun/ 包 + rules.py + adapters.py）。
-# 导入失败只影响TUN，原有内核 / 系统代理 / PAC功能必须照常工作。
+# 导入失败只影响TUN，原有内核 / 系统代理功能必须照常工作。
 _TUN_IMPORT_ERROR = ""
 try:
     import adapters as adapter_mod
@@ -248,8 +245,8 @@ def same_path(a, b):
 
 
 # ------------------------------------------- 关窗即停内核（Job Object + 控制台事件）
-# 目标：面板进程一死（点X关窗 / 崩溃 / 被taskkill），内核与PAC服务跟着死。
-# 做法：建一个带JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE的Job，把内核与PAC子进程
+# 目标：面板进程一死（点X关窗 / 崩溃 / 被taskkill），内核跟着死。
+# 做法：建一个带JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE的Job，把内核子进程
 # Assign进去。job句柄在面板进程内全局持有且**故意不关**：进程无论以哪种方式结束，
 # 系统都会关闭它手上的句柄，句柄一关，job里的进程就被连带杀掉。
 # 拿不到job时只记一行日志并退回旧行为，绝不能让内核因此起不来。
@@ -354,7 +351,7 @@ def _console_ctrl(event):
     """控制台事件处理器。
 
     只处理CTRL_CLOSE_EVENT（点X关窗）：先把系统代理还原（纯HKCU写，无网络、
-    无sleep），再立刻退出——进程一退job句柄就关，内核与PAC跟着死。
+    无sleep），再立刻退出——进程一退job句柄就关，内核跟着死。
     Windows给关窗事件的宽限只有约5秒，所以这里力求3秒内走完。
     CTRL_C_EVENT返回0，交回KeyboardInterrupt原有路径，Ctrl+C行为不变。
     """
@@ -465,7 +462,7 @@ class Core:
         # 上次异常退出（强杀 / 直接关窗口，finally没机会跑）且内核已不在时：
         # 先按state.json里记住的预设把内核自己起回来（只试一次，不无限重试）——
         # 面板是「内核的宿主」，重启面板不该等于断网；起回来后active_objects原样保留，
-        # 由start() 内部的 _apply_scope重新挂系统代理（PAC）。
+        # 由start() 内部的 _apply_scope 重新挂系统代理（固定端口）。
         # 起不动（预设已删 / exe缺失 / 端口被别人占 / 配置校验不过）才降级：
         # 还原系统代理 + 代理对象切回「关闭」，并把失败原因写进日志。
         # 内核作为孤儿仍存活时不碰，那种情况 _migrate_proxy_objects() 刚按active_objects重建过作用域。
@@ -486,7 +483,7 @@ class Core:
                 if r.get("ok"):
                     self.log(f"上次异常退出，已自动把内核 {preset} 起回（pid={r.get('pid')}，端口 {r.get('port')}）")
                     if self.st.get("system_proxy_modified"):
-                        self._repair_pac_after_revive(int(r.get("port") or 17890))
+                        self._repair_system_proxy_after_revive(int(r.get("port") or 17890))
                 else:
                     why = str(r.get("error") or "未知原因")
             if why:
@@ -1022,11 +1019,12 @@ class Core:
             "has_server": bool(fields.get("has_server")),
             "has_autoconfig": bool(fields.get("has_autoconfig")),
         }
-        # 用PAC分流代替「全量代理」：国内直连、国外→统一端口17890、内核宕机兜底直连。
-        self._write_proxy(1, "", self._pac_url())
+        # PAC 下线后系统代理只剩「全量代理」这一档：ProxyServer 指向统一端口，
+        # AutoConfigURL 一并清掉（否则浏览器仍会按旧 PAC 走，两道分流叠在一起）。
+        self._write_proxy(1, self._system_proxy_addr(port), "")
         self.st["system_proxy_modified"] = True
         self._save_state()
-        self.log("系统代理已由本项目改为PAC分流（国内直连/国外走统一端口）；原值已记录")
+        self.log(f"系统代理已指向本机统一端口 {SYSTEM_PROXY_HOST}:{port}（全量代理，分流交给TUN）；原值已记录")
 
     @_locked
     def restore_proxy(self):
@@ -1047,7 +1045,7 @@ class Core:
         """只读诊断：检查系统代理是否指向一个没有监听的本地端口。
 
         规则：
-        - 本项目自己改过的代理（PAC）、PAC 自动配置、远程代理、ProxyEnable=0 都不处理；
+        - 本项目自己改过的代理（固定端口）、别人的 PAC 自动配置、远程代理、ProxyEnable=0 都不处理；
         - 只做端口探测与防抖判定，绝不写注册表、绝不写 state.json；
         - 连续复检确认端口无人监听后，才给出 can_disable=True 与建议操作，由用户确认后执行。
         """
@@ -1080,7 +1078,7 @@ class Core:
         if modified:
             self._proxy_dead_track = None
             diag.update(conclusion="managed_by_panel",
-                        reason="系统代理当前由本项目设置（PAC分流），不属于外部失效本地代理")
+                        reason="系统代理当前由本项目设置（固定端口代理），不属于外部失效本地代理")
             return diag
         if en != 1:
             self._proxy_dead_track = None
@@ -1088,7 +1086,7 @@ class Core:
             return diag
         if ac:
             self._proxy_dead_track = None
-            diag.update(conclusion="pac", reason="系统代理使用 AutoConfigURL(PAC)，不按本地固定端口处理")
+            diag.update(conclusion="pac", reason="系统代理使用 AutoConfigURL(PAC)，不按本地固定端口处理（本项目已不提供PAC）")
             return diag
         lp = self._parse_local_proxy(sv)
         if not lp:
@@ -1176,7 +1174,7 @@ class Core:
         - 诊断目标（host:port）必须与当前 ProxyServer 解析出来的一致；
         - 写前再探一次端口：确认期间本地代理又活过来就取消。
 
-        只处理「ProxyEnable=1 + 无PAC + 未被本项目修改 + 指向本机无监听端口」；
+        只处理「ProxyEnable=1 + 无 AutoConfigURL + 未被本项目修改 + 指向本机无监听端口」；
         ProxyServer / AutoConfigURL 原样保留，并把三键的原始值与存在性存进 state.proxy_repair。
         """
         if not confirm:
@@ -1344,8 +1342,8 @@ class Core:
                 out["warning"] = warning
             return out
 
-    def _repair_pac_after_revive(self, port):
-        """自愈起回内核后，若HKCU已不再指向本项目PAC（例如中途被别的工具改过），重新挂上。
+    def _repair_system_proxy_after_revive(self, port):
+        """自愈起回内核后，若HKCU已不再指向本项目统一端口（例如中途被别的工具改过），重新挂上。
 
         重挂之前先记住proxy_original：system_proxy_set() 会把「当前值」写成origin，
         若此时HKCU已经被改乱，origin就会被污染，之后restore会还原成错的值。
@@ -1354,7 +1352,7 @@ class Core:
             en, sv, ac = self._read_proxy()
         except Exception:
             return
-        if int(en or 0) == 1 and str(ac or "") == self._pac_url():
+        if int(en or 0) == 1 and str(sv or "") == f"{SYSTEM_PROXY_HOST}:{port}" and not ac:
             return
         keep = self.st.get("proxy_original")
         try:
@@ -1363,58 +1361,12 @@ class Core:
             if keep:
                 self.st["proxy_original"] = keep
                 self._save_state()
-        self.log("系统代理没有指向本项目PAC，已重新挂上（proxy_original保持原记录）")
+        self.log("系统代理没有指向本项目统一端口，已重新挂上（proxy_original保持原记录）")
 
-    def _pac_url(self):
-        return str((self.config.get("proxy") or {}).get("pac_url") or PAC_URL)
-
-    def _pac_hostport(self):
-        """PAC服务的主机:端口（用于判断系统代理是否经本项目PAC生效）。"""
-        pac = self._pac_url()
-        if "://" in pac:
-            return pac.split("://", 1)[1].split("/", 1)[0]
-        return "127.0.0.1:8767"
-
-    def _ensure_pac(self):
-        """确保分流PAC服务（默认8767）在跑；不在则脱离式拉起，不依赖任何窗口或daemon。
-
-        所有浏览器与系统代理都加载这个PAC（国内直连、国外→统一端口17890、兜底直连），
-        所以它是「全量分流、不实时开关」的基石。daemon当前未必在跑，这里自愈。
-        """
-        url = self._pac_url()
-        try:
-            _u = urllib.parse.urlparse(url)
-            host = _u.hostname or "127.0.0.1"
-            p = _u.port or 8767
-        except Exception:
-            host, p = "127.0.0.1", 8767
-        s = socket.socket(); s.settimeout(1)
-        try:
-            s.connect((host, p)); return True
-        except Exception:
-            pass
-        finally:
-            s.close()
-        try:
-            pac_proc = subprocess.Popen(PAC_SERVE, cwd=PAC_CWD,
-                             creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-                             close_fds=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            _job_assign(pac_proc, "PAC服务", self)
-            self.log(f"PAC服务未监听 {host}:{p}，已脱离式拉起serve-pac")
-            for _ in range(20):
-                time.sleep(0.3)
-                s = socket.socket(); s.settimeout(1)
-                try:
-                    s.connect((host, p)); return True
-                except Exception:
-                    pass
-                finally:
-                    s.close()
-            return False
-        except Exception as e:
-            self.log(f"PAC自愈拉起失败：{e}")
-            return False
+    def _system_proxy_addr(self, port=None):
+        """本项目写进 HKCU 的 ProxyServer 值（固定端口，不是 PAC）。"""
+        p = int(port or (self.config.get("proxy") or {}).get("unified_port") or 17890)
+        return f"{SYSTEM_PROXY_HOST}:{p}"
 
     # ---------------------------------------------------------------- 启停
 
@@ -1473,7 +1425,7 @@ class Core:
         """TUN模式下的代理对象对齐：保留已在跑的，回收不活跃的，但不新增拉起。
 
         为什么TUN下不自动拉起浏览器：TUN接管的是系统全部流量，再额外用
-        --proxy-pac-url / --proxy-server拉起浏览器反而是第二道壳；用户手动开的
+        --proxy-server + --proxy-bypass-list 拉起浏览器反而是第二道壳；用户手动开的
         浏览器、以及已由面板拉起并匹配着的实例保持原样即可。
         """
         keep = []
@@ -1496,13 +1448,12 @@ class Core:
         objs = {o.get("id"): o for o in (px.get("objects") or [])}
         proxy_server = self._default_proxy_server(port, protocol)
         warnings = []
-        # TUN接管模式：HKCU必须保持用户原值。若被PAC占着，浏览器会先按PAC分流、
-        # 再被TUN抓走，等于两道分流叠在一起，出问题时无法定位是谁的判定。
-        # 这段要在 _ensure_pac() 之前：TUN模式不需要PAC服务，别顺手多拉一个进程。
+        # TUN接管模式：HKCU必须保持用户原值。若被本项目的固定端口代理占着，
+        # 浏览器会先按系统代理走一遍、再被TUN抓走，等于两道分流叠在一起。
         if self._tun_running():
             if self.st.get("system_proxy_modified"):
                 self.restore_proxy()
-                self.log("TUN正在接管：已把系统代理还原为用户原值（不再挂PAC）")
+                self.log("TUN正在接管：已把系统代理还原为用户原值")
             warnings.append("TUN模式生效中：系统代理保持原值，未写入HKCU")
             proxy_server = self._default_proxy_server(port, protocol)
             self.st["browser_pids"] = self._reconcile_browsers(active, objs, warnings)
@@ -1515,9 +1466,6 @@ class Core:
             self.st["browser_pids"] = self._reconcile_browsers(active, objs, warnings)
             self._save_state()
             return proxy_server, "；".join(warnings)
-        # 保活分流PAC：只要有任何对象要被代理（浏览器对象），就确保8767在跑。
-        if any(a not in ("none",) for a in active):
-            self._ensure_pac()
         # 1) 系统全局HKCU：面板已不再提供该目标（全局接管改用TUN），这里只剩「不在active就还原」的兜底
         if "system" in active:
             if str(protocol).lower() in ("socks5", "socks"):
@@ -1568,13 +1516,15 @@ class Core:
                 warnings.append(f"对象「{o.get('name', oid)}」的profile正被在跑的日常浏览器占用；"
                                 f"请先完全退出该浏览器再点卡片，否则代理参数会被忽略")
                 continue
-            # 默认对象走PAC分流（国内直连/国外→统一端口）；对象显式设了proxy_server才直连代理。
+            # 默认对象走统一端口（国内直连靠 --proxy-bypass-list，等价于原 PAC 的 domestic 表）；
+            # 对象显式设了 proxy_server 就直连那个代理。
             if obj_ps:
                 bargs = [bp, f"--user-data-dir={profile}", f"--proxy-server={obj_ps}",
                          "--no-first-run", "--no-default-browser-check"]
             else:
                 bargs = [bp, f"--user-data-dir={profile}",
-                         f"--proxy-pac-url={self._pac_url()}",
+                         f"--proxy-server={self._default_proxy_server(port, protocol)}",
+                         f"--proxy-bypass-list={self._browser_bypass_list()}",
                          "--no-first-run", "--no-default-browser-check"]
             extra = str(o.get("extra_args") or "").strip()
             if extra:
@@ -1584,7 +1534,7 @@ class Core:
                 proc = subprocess.Popen(bargs, creationflags=CREATE_NEW_PROCESS_GROUP)
                 keep.append({"pid": proc.pid, "obj_id": oid, "name": o.get("name", oid),
                              "exe": bp, "profile": profile,
-                             "proxy": obj_ps or ("PAC:" + self._pac_url())})
+                             "proxy": obj_ps or self._default_proxy_server(port, protocol)})
                 self.log(f"已为对象「{o.get('name', oid)}」拉起浏览器pid={proc.pid} profile={profile}")
             except Exception as e:
                 warnings.append(f"对象「{o.get('name', oid)}」启动失败：{e}")
@@ -1615,7 +1565,7 @@ class Core:
         return False
 
     def start(self, preset_id, apply_scope=True, allow_internal=False):
-        """启动内核。apply_scope=False为agent-control桥接模式：只起内核 + 保活PAC，
+        """启动内核。apply_scope=False为agent-control桥接模式：只起内核，不动系统代理，
         不改系统代理、不拉起/回收浏览器对象、不改active_objects。
 
         allow_internal=True 只给TUN出口用：允许启动「端口由程序内部决定」的内核
@@ -1705,9 +1655,8 @@ class Core:
                 proxy_server, scope_warning = self._apply_scope(port, protocol)
                 warnings = "；".join(w for w in (warning, scope_warning) if w)
             else:
-                # 桥接模式：PAC里国外流量本来就指向17890，内核在=代理开、内核停=DIRECT兜底。
-                # 因此不需要（也不应该）碰HKCU系统代理或面板的代理对象选择。
-                self._ensure_pac()
+                # 桥接模式：分流交给 TUN；这里不碰 HKCU 系统代理，也不碰代理对象选择。
+                # 2026-12-14 PAC 下线后不再保活 8767 服务。
                 proxy_server = self._default_proxy_server(port, protocol)
                 warnings = warning
             if warnings:
@@ -1765,9 +1714,8 @@ class Core:
         return r
 
     # ---------------------------------------------------------------- agent-control桥接
-    # 背景：调试浏览器固定加载8767的PAC，PAC对国外域名返回
-    # "PROXY 127.0.0.1:17890; DIRECT"。所以「17890上有没有内核」就是
-    # Agent的「是否代理」开关：有内核=走代理，没内核=DIRECT兜底。
+    # 背景：2026-12-14 PAC 下线后，「17890上有没有内核」就是 Agent 的
+    # 「是否代理」开关：有内核=流量可走统一端口，没内核=直连（分流由 TUN 负责）。
     # 桥接只负责这一起一停，刻意不碰HKCU系统代理、不碰面板拉起的浏览器、
     # 不碰proxy.active_objects，避免与go面板互相抢状态。
 
@@ -2450,7 +2398,7 @@ class Core:
                 rows4.append(["系统全局HKCU",
                               f"ProxyEnable={cur_en} · ProxyServer={cur_sv or '(空)'} · "
                               f"AutoConfigURL={cur_ac or '(空)'} · "
-                              + ("本项目已设置(PAC分流)，停止时还原" if modified else "未被本项目设置")])
+                              + ("本项目已设置(固定端口代理)，停止时还原" if modified else "未被本项目设置")])
                 continue
             o = objs.get(oid)
             b = bpids.get(oid)
@@ -2766,9 +2714,9 @@ class Core:
         ctx = None
         if not src.get("verify_tls", True):
             ctx = ssl._create_unverified_context()
-        # 不用urlopen的全局opener：系统代理切到PAC时HKCU的ProxyServer会被
-        # 写成空串，Windows的getproxies_registry() 于是给出https:// 这种没有host
-        # 的代理，urllib报 "no host given"；全局opener一旦这样建起来就不会重建，
+        # 不用urlopen的全局opener：HKCU 里的系统代理值可能被外部工具写坏（空串或
+        # 没有 host），Windows 的 getproxies_registry() 于是给出 https:// 这种坏代理，
+        # urllib 报 "no host given"；全局opener一旦这样建起来就不会重建，
         # 面板重启前所有测试/拉取会一直失败。这里每次显式自建opener，屏蔽环境
         # 变量与注册表代理发现，只在本项目内核在跑时才按需挂统一端口。
         port = int((self.config.get("proxy") or {}).get("unified_port", 17890))
@@ -3017,6 +2965,23 @@ class Core:
         }
 
     # ---------------------------------------------------------------- 独立代理浏览器
+
+    def _browser_bypass_list(self):
+        """给浏览器 --proxy-bypass-list 用的国内直连表（等价于原 PAC 的 domestic 表）。
+
+        Chrome/Edge 的绕过表是分号分隔的主机模式；后缀表里每个域名给两条
+        （`d` 精确 + `*.d` 子域），语义与原 PAC 的父域回退一致。
+        """
+        try:
+            import rules as _rules
+            suffixes = list(_rules.DOMESTIC_SUFFIXES)
+        except Exception:  # noqa: BLE001
+            suffixes = []
+        parts = ["localhost", "127.0.0.1", "<local>"]
+        for d in suffixes:
+            parts.append(d)
+            parts.append("*." + d)
+        return ";".join(parts)
 
     @staticmethod
     def _default_proxy_server(port, protocol):
@@ -3732,7 +3697,7 @@ class Core:
             except Exception as e:  # noqa: BLE001
                 rb["proxy_prev"] = None
                 return fail("proxy", f"还原系统代理失败：{e}")
-            self.log("进入TUN模式前已还原系统代理（TUN接管一切，避免PAC再次分流）")
+            self.log("进入TUN模式前已还原系统代理（TUN接管一切，避免两道分流叠加）")
 
         # ---- 阶段 4：规则与上下文
         rule_set = self.tun_rule_set(adapter)
@@ -3961,7 +3926,7 @@ class Core:
 
     @_locked
     def tun_stop(self, reason="用户关闭TUN"):
-        """关闭TUN：停引擎 -> 校验网卡/路由回收 -> 系统代理保持用户原值（不自动重挂PAC）。
+        """关闭TUN：停引擎 -> 校验网卡/路由回收 -> 系统代理保持用户原值（不自动重挂）。
 
         只有确认关闭才把 tun.enabled 复位成 false；关闭失败时保留 true，
         这样「用户意图」与「实际仍在接管」不会互相矛盾。
@@ -3972,7 +3937,7 @@ class Core:
             r = self.tun.stop(reason)
         if r.get("ok"):
             self._tun_flag(False)
-            self.log("TUN已关闭，系统代理仍是你原本的设置（未自动重挂PAC）")
+            self.log("TUN已关闭，系统代理仍是你原本的设置（未自动改写）")
         else:
             self.log("TUN未确认关闭，tun.enabled保持true：" + "；".join(r.get("problems") or []))
         return r

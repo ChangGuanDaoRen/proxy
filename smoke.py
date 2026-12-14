@@ -53,16 +53,9 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             ok(False, f"编译 {f}", str(e))
 
-    # 1b) PAC资产
-    add = ok
-    add((HERE / "pac.py").is_file(), "pac.py存在")
-    add((HERE / "pac.template.js").is_file(), "pac.template.js存在")
-    if (HERE / "pac.py").is_file():
-        try:
-            py_compile.compile(str(HERE / "pac.py"), doraise=True)
-            add(True, "编译pac.py")
-        except Exception as e:  # noqa: BLE001
-            add(False, "编译pac.py", str(e))
+    # 1b) PAC 已下线（2026-12-14）：确认仓库里不再有 PAC 资产，防止有人又把它拉回来
+    ok(not (HERE / "pac.py").is_file(), "pac.py 已删除")
+    ok(not (HERE / "pac.template.js").is_file(), "pac.template.js 已删除")
 
     # 2) 配置
     try:
@@ -82,9 +75,11 @@ def main() -> int:
     try:
         import rules as rule_mod
 
-        force, domestic = rule_mod.load_pac_domains()
-        ok(len(force) > 0 and len(domestic) > 0, "TUN规则能复用PAC域名表",
-           f"force={len(force)} domestic={len(domestic)}")
+        ok(len(rule_mod.DOMESTIC_SUFFIXES) >= 300 and len(rule_mod.FORCE_PROXY_SUFFIXES) > 0,
+           "TUN内置域名表已内嵌（PAC下线后不再读模板）",
+           f"direct={len(rule_mod.DOMESTIC_SUFFIXES)} proxy={len(rule_mod.FORCE_PROXY_SUFFIXES)}")
+        ok(len(rule_mod.CN_DIRECT_CIDRS) > 0, "TUN内置国内网段表非空",
+           f"{len(rule_mod.CN_DIRECT_CIDRS)} 段")
         rs = rule_mod.build_rule_set({"use_builtin_rules": True},
                                      outlet_procs=["sing-box.exe"])
         ok(any(r["id"] == "exclude-outlet" for r in rs["rules"]),
@@ -176,29 +171,18 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         ok(False, "读取runtime/state.json", str(e))
 
-    # 4) PAC（只有当真有东西在用 PAC 时才必须在线：系统代理指向它，或有浏览器对象在跑）
-    pac_needed = True
+    # 4) PAC 已下线：8767 不该再有服务在听（旧进程可能残留，只提示不判失败）
     try:
-        st4 = read_json(HERE / "runtime" / "state.json")
-        cfg4 = read_json(HERE / "config.json")
-        active4 = cfg4.get("proxy", {}).get("active_objects") or []
-        pac_needed = bool(st4.get("system_proxy_modified")) or any(
-            a not in ("none", "tun") for a in active4)
+        import socket as _socket
+        _s = _socket.socket(); _s.settimeout(1)
+        _listening = _s.connect_ex(("127.0.0.1", 8767)) == 0
+        _s.close()
     except Exception:  # noqa: BLE001
-        pac_needed = True
-    if not pac_needed:
-        print("SKIP  PAC 8767（无消费者：系统代理未被本项目修改，也没有浏览器对象）")
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PAC_PORT}/proxy.pac", timeout=5) as r:
-            body = r.read().decode("utf-8", "replace")
-        ok(r.status == 200, "PAC 8767返回200")
-        ok(f"PROXY 127.0.0.1:{UNIFIED}" in body, "PAC含统一端口17890")
-        ok("FindProxyForURL" in body, "PAC含FindProxyForURL")
-    except Exception as e:  # noqa: BLE001
-        if pac_needed:
-            ok(False, "PAC服务（8767）", str(e))
-        else:
-            print(f"SKIP  PAC 8767（无消费者，未在线：{e}）")
+        _listening = False
+    if _listening:
+        print("WARN  8767 仍在监听：可能是 PAC 下线前拉起的旧进程，重启面板后应消失")
+    else:
+        ok(True, "PAC 8767 已无服务监听")
 
     # 5) 面板
     try:

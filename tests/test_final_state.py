@@ -76,7 +76,6 @@ class Base(unittest.TestCase):
                     "has_enable": True, "has_server": False, "has_autoconfig": False}
         for patcher in (
             mock.patch.object(core.Core, "_make_tun_manager", lambda self: None),
-            mock.patch.object(core.Core, "_ensure_pac", lambda self: True),
             mock.patch.object(core.Core, "_write_proxy",
                               staticmethod(lambda en, sv, ac=None: self.writes.append(("legacy", en, sv, ac)))),
             mock.patch.object(core.Core, "_write_proxy_fields_exact",
@@ -411,11 +410,11 @@ class TestProxyRepair(Base):
         self.assertEqual(self.reg["enable"], 1)
 
     def test_remote_pac_modified_not_actionable(self):
-        """PAC、远程代理、本项目自设的代理都不能被误处理。"""
+        """外部 PAC、远程代理、本项目自设的代理都不能被误处理。"""
         c = self.make()
         for kw, want in (
             (dict(server="10.0.0.1:8080"), "remote_or_other"),
-            (dict(autoconfig="http://127.0.0.1:8767/x.pac", has_autoconfig=True), "pac"),
+            (dict(autoconfig="http://192.168.1.5/proxy.pac", has_autoconfig=True), "pac"),
             (dict(enable=0), "disabled"),
         ):
             self.set_reg(**kw)

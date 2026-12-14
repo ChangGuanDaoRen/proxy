@@ -1,4 +1,4 @@
-"""纯函数测试：端口改写与 PAC 渲染。不启动进程、不碰注册表。
+"""纯函数测试：端口改写。不启动进程、不碰注册表。
 
 运行：
     python -m unittest discover -s tests -v
@@ -15,7 +15,6 @@ sys.path.insert(0, str(ROOT))
 
 from lib import ports  # noqa: E402
 import core  # noqa: E402
-import pac  # noqa: E402
 
 
 class TestReplaceValue(unittest.TestCase):
@@ -110,18 +109,6 @@ class TestRewrite(unittest.TestCase):
         out, changes = ports.rewrite_ports(text, 17890)
         self.assertEqual(out, text)
         self.assertEqual(changes, [])
-
-
-class TestPacRender(unittest.TestCase):
-    def test_render_substitutes_port(self):
-        body = pac.render(17890).decode("utf-8")
-        self.assertIn("FindProxyForURL", body)
-        self.assertIn("127.0.0.1:17890", body)
-        self.assertNotIn("__PROXY__", body)
-
-    def test_render_other_port(self):
-        body = pac.render(12345).decode("utf-8")
-        self.assertIn("127.0.0.1:12345", body)
 
 
 if __name__ == "__main__":

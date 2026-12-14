@@ -3,9 +3,9 @@
 """proxy 代理链路开机自恢复（幂等）。
 
 做四件事，任何一步已就绪就跳过：
-  1. 8767 PAC 服务没在听 → 用 pythonw 拉起 browser-agent\\debug_browser.py serve-pac
+  1. 面板（8801）没在听 → 用 pythonw 拉起 server.py
   2. 8801 面板没在听    → 用 pythonw 拉起 server.py
-  3. 告诉面板「系统全局」生效（面板会自己按 state.json 里选中的内核启动内核 + 写 HKCU PAC）
+  3. 告诉面板「系统全局」生效（面板按 state.json 里选中的内核启动内核 + 写 HKCU 固定端口代理）
   4. 经 17890 实测 google / chatgpt，结果追加到 runtime\\recover.log
 
 设计约束（与项目约定一致）：
@@ -23,9 +23,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent          # 本文件所在目录（proxy）
-PAC_SCRIPT = ROOT / "pac.py"                     # PAC 服务脚本（本仓库自带）
 PANEL_PORT = 8801
-PAC_PORT = 8767
 UNIFIED_PORT = 17890
 LOG_PATH = ROOT / "runtime" / "recover.log"
 
@@ -111,20 +109,7 @@ def probe(host, path="/generate_204", port=443, timeout=20):
 
 def main():
     log("=== recover 开始 ===")
-    # 1) PAC 服务
-    if port_open(PAC_PORT):
-        log(f"PAC 服务已在 {PAC_PORT} 监听，跳过")
-    elif not PAC_SCRIPT.is_file():
-        log(f"PAC 服务未启动：找不到 {PAC_SCRIPT}")
-    else:
-        try:
-            pid = spawn_detached([str(PYTHONW), str(PAC_SCRIPT)], ROOT)
-        except Exception as e:
-            pid = None
-            log(f"PAC 服务拉起失败：{type(e).__name__}: {e}")
-        ok = wait_port(PAC_PORT, 15) if pid else False
-        log(f"PAC 服务拉起 pid={pid} 监听={ok}")
-    # 2) 面板
+    # 1) 面板（2026-12-14 PAC 下线：不再有 8767 服务要拉）
     if port_open(PANEL_PORT):
         log(f"面板已在 {PANEL_PORT} 监听，跳过")
     else:
@@ -134,7 +119,7 @@ def main():
         if not ok:
             log("面板没起来，放弃（不改 HKCU）")
             return 2
-    # 3) 让「系统全局」生效：面板按选中内核起内核并写 PAC
+    # 2) 让「系统全局」生效：面板按选中内核起内核并写固定端口代理
     try:
         r = action("targets.set_active", {"ids": ["system"]})
         log(f"targets.set_active -> ok={r.get('ok')} kernel_running={r.get('kernel_running')} "

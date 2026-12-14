@@ -1,5 +1,7 @@
 # TUN接管架构审计（阶段一）
 
+> **2026-12-14 变更**：本审计记录的是 PAC 下线前的状态；PAC 已于同日删除，域名表内嵌 `rules.py`（`DOMESTIC_SUFFIXES` / `FORCE_PROXY_SUFFIXES`），并新增 `CN_DIRECT_CIDRS` 国内网段直连。其余结论仍然有效。
+
 > 时间：2026-12-14 12:5x～13:0x
 > 范围：本仓库（`C:\tools\proxy`，远端`ChangGuanDaoRen/proxy`）当前`main`分支
 > 方法：读源码 + 读配置文件 + 跑只读命令与一次真实SOCKS5探测；**没有**启停任何内核、没有改系统代理
