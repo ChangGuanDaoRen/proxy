@@ -582,7 +582,8 @@
         ],
         "note": "WorkBuddy/CodeBuddy 网关的上游必须直连：走代理会暴露境外机房IP，账号会被熔断"
       }
-    ]
+    ],
+    "dns_remote_type": "tls"
   },
   "tun_enabled": true
 }

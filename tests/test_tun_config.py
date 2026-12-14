@@ -123,6 +123,19 @@ class TestStructure(unittest.TestCase):
         self.assertEqual(self.cfg["experimental"]["clash_api"]["external_controller"],
                          "127.0.0.1:9091")
 
+    def test_remote_dns_defaults_to_dot(self):
+        """远端DNS默认走DoT：实测纯UDP经socks中继时AAAA查询超时，DoT的A与AAAA都正常。"""
+        cfg = build()
+        remote = next(x for x in cfg["dns"]["servers"] if x["tag"] == "remote-dns")
+        self.assertEqual(remote["type"], "tls")
+        self.assertEqual(remote.get("detour"), "outlet")
+        udp = build({"dns_remote_type": "udp"})
+        self.assertEqual(next(x for x in udp["dns"]["servers"] if x["tag"] == "remote-dns")["type"], "udp")
+
+    def test_bad_dns_remote_type_rejected(self):
+        with self.assertRaises(cb.ConfigError):
+            cb.validate({"dns_remote_type": "quic"})
+
     def test_dns_remote_goes_through_outlet(self):
         serves = {s["tag"]: s for s in self.cfg["dns"]["servers"]}
         self.assertEqual(serves["remote-dns"].get("detour"), "outlet")
@@ -196,6 +209,7 @@ class TestOfficialCheck(unittest.TestCase):
             {"stack": "system"},
             {"stack": "gvisor"},
             {"dns_hijack": False},
+            {"dns_remote_type": "udp"},
             {"auto_route": False, "strict_route": True},
         ]
         for tun_cfg in cases:

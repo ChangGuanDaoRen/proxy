@@ -135,6 +135,7 @@ TUN_DEFAULTS = {
     "udp": "auto",
     "dns_local": "223.5.5.5",
     "dns_remote": "8.8.8.8",
+    "dns_remote_type": "tls",
     "api_port": 9091,
     "default_policy": "proxy",
     "rules": [],
@@ -490,6 +491,9 @@ class Core:
                     self.log(f"发现上次会话留下的TUN引擎pid={rec.get('pid')}，已接管其运行状态")
             except Exception as e:  # noqa: BLE001
                 self.log(f"TUN状态恢复失败：{type(e).__name__}: {e}")
+            # 这里刻意不做「enabled=true 但引擎没跑就复位成 false」：
+            # tun.enabled 记的是用户意图（含旧字段迁移过来的），本项目又从不自动启用 TUN，
+            # 复位只会把意图吃掉。真实状态由 tun_status() 的 desired 与 state 一起如实呈现。
 
     # ---------------------------------------------------------------- 基础
 
@@ -3061,6 +3065,26 @@ class Core:
             kpid = self.st.get("kernel_pid")
             kalive = bool(kpid) and proc_info(kpid)[1]
             cur = self.st.get("kernel_preset") or ""
+            if not (kalive and cur == adapter.id) and not internal and self.port_open(port):
+                # 端口上已经有东西在听：如果它正是本预设的内核（上一次面板退出后留下的孤儿），
+                # 直接接管它当出口；别拒绝启动，也别另起一个（另起必然因端口被占失败）。
+                owner = self.port_owner(port)
+                preset_exe = resolve_path(adapter.preset.get("exe"))
+                if owner.get("exe") and preset_exe and same_path(owner["exe"], preset_exe):
+                    self.st.update({"kernel_pid": owner["pid"], "kernel_exe": owner["exe"],
+                                    "kernel_preset": adapter.id,
+                                    "protocol": adapter.preset.get("protocol") or "mixed"})
+                    self._save_state()
+                    kalive, cur = True, adapter.id
+                    warns.append(f"端口{port}上已有本项目的内核在跑（pid={owner['pid']}），"
+                                 f"已接管它当出口，没有另起进程")
+                    self.log(f"接管了端口{port}上的既有内核 pid={owner['pid']}（preset={adapter.id}）")
+                else:
+                    return {"ok": False,
+                            "error": f"端口{port}被别的程序占着（pid={owner.get('pid')}, "
+                                     f"exe={owner.get('exe')}），它不是本预设的内核；按约定不杀它，"
+                                     f"请先处理掉它再启用TUN",
+                            "preset": adapter.id}
             if not (kalive and cur == adapter.id):
                 if kalive:
                     # 换一条线：两条线共用统一端口，必须先把旧的停下
@@ -3268,6 +3292,9 @@ class Core:
             st["elevated"] = bool(self.tun.probe.is_admin())
         except Exception:
             st["elevated"] = None
+        if st["desired"] and st.get("state") in ("off", "error"):
+            st["warnings"] = (st.get("warnings") or []) + [
+                "已勾选启用但引擎没在跑（上次未完成或被关掉）：点TUN卡片重新启用，本项目不会自动接管"]
         st["settings"] = {k: tun.get(k) for k in (
             "engine", "address", "interface_name", "mtu", "stack", "auto_route",
             "strict_route", "dns_hijack", "ipv6", "udp", "dns_local", "dns_remote",

@@ -75,6 +75,9 @@ def _tun_defaults(tun_cfg):
         "udp": str(cfg.get("udp") or "auto").lower(),
         "dns_local": str(cfg.get("dns_local") or "223.5.5.5"),
         "dns_remote": str(cfg.get("dns_remote") or "8.8.8.8"),
+        # 远端 DNS 的传输方式。默认 tls（DoT，853）：实测纯 UDP 走 socks 中继时
+        # AAAA 查询会超时（A 正常），而 DoT 经同一个出口 A 与 AAAA 都正常。
+        "dns_remote_type": str(cfg.get("dns_remote_type") or "tls").lower(),
         "api_port": _int_field(cfg, "api_port", 9091),
         "default_policy": str(cfg.get("default_policy") or "proxy").lower(),
     }
@@ -112,6 +115,8 @@ def validate(tun_cfg):
         raise ConfigError("tun.api_port必须在1-65535")
     if not (576 <= int(tun["mtu"]) <= 9000):
         raise ConfigError("tun.mtu必须在576-9000")
+    if tun["dns_remote_type"] not in ("tls", "udp", "https"):
+        raise ConfigError(f"tun.dns_remote_type 只能是 tls、udp、https，实际 {tun['dns_remote_type']}")
     if not str(tun["interface_name"]).strip():
         raise ConfigError("tun.interface_name不能为空")
     for key in ("dns_local", "dns_remote"):
@@ -177,7 +182,8 @@ def to_route_rules(rule_set, tun):
 def to_dns_block(rule_set, tun, outlet):
     """DNS走同一份规则：直连域名的解析走本地DNS，其余走经代理的远端DNS。"""
     local = {"tag": "local-dns", "type": "udp", "server": tun["dns_local"]}
-    remote = {"tag": "remote-dns", "type": "udp", "server": tun["dns_remote"]}
+    remote = {"tag": "remote-dns", "type": tun.get("dns_remote_type") or "tls",
+              "server": tun["dns_remote"]}
     dns_rules = []
     direct_suffix, direct_domain = [], []
     for r in rule_set.get("rules", []):

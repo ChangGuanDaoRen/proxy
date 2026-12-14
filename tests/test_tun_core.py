@@ -59,6 +59,19 @@ class CoreTunCase(unittest.TestCase):
         core.KERNEL_LOG = rt / "kernel.log"
         core.CONFIG_PATH = self.tmp / "config.json"
         self.write_config(json.loads(json.dumps(MINIMAL)))
+        # 整轮打桩：测试绝不允许拉起真的内核进程。
+        # 2026-12-14 踩过：某条用例走 set_active_objects 时没打桩，真起了 sing-box
+        # 并留下孤儿进程占着 17890（配置在 temp/coretun-* 下）。
+        for patcher in (
+            mock.patch.object(core.Core, "start",
+                              return_value={"ok": True, "pid": 999, "port": 17890}),
+            mock.patch.object(core.Core, "stop", return_value={"ok": True}),
+            mock.patch.object(core.Core, "stop_kernel_only", return_value={"ok": True}),
+            # 端口探针也打桩：否则 _wait_port_open 会真等满 12 秒（测试会慢到 20 秒以上）
+            mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self):
         core.CONFIG_PATH = self.saved["CONFIG_PATH"]
@@ -314,6 +327,40 @@ class TestOutletPortWait(CoreTunCase):
         self.assertFalse(ctx.get("ok"))
         self.assertIn("仍未监听", ctx.get("error", ""))
         self.assertIn("内核日志", ctx.get("error", ""))
+
+
+class TestOrphanAndDesired(CoreTunCase):
+    """2026-12-14 实测踩到的两种「端口上已经有东西」的情形，以及 enabled 与实际不一致。"""
+
+    def test_adopts_orphan_kernel_on_the_port(self):
+        c = self.make()
+        preset_exe = str((ROOT / "kernels" / "singbox" / "sing-box.exe").resolve())
+        with mock.patch.object(core.Core, "port_owner",
+                               staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertTrue(ctx.get("ok"), ctx.get("error"))
+        self.assertEqual(c.st.get("kernel_pid"), 4321)      # 接管，便于之后 stop 能收掉
+        self.assertEqual(c.st.get("kernel_preset"), "singbox")
+        self.assertTrue(any("已接管" in w for w in ctx["warnings"]))
+
+    def test_refuses_foreign_process_on_the_port(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "port_owner",
+                               staticmethod(lambda port: {"pid": 1,
+                                                          "exe": r"C:\Windows\System32\svchost.exe"})):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertFalse(ctx.get("ok"))
+        self.assertIn("不是本预设的内核", ctx["error"])
+
+    def test_desired_but_not_running_is_surfaced(self):
+        cfg = json.loads(json.dumps(MINIMAL))
+        cfg["tun"] = {"enabled": True}
+        self.write_config(cfg)
+        c = self.make()
+        st = c.tun_status(force=True)
+        self.assertTrue(st["desired"])
+        self.assertEqual(st["state"], "off")
+        self.assertTrue(any("不会自动接管" in w for w in st["warnings"]))
 
 
 class TestTunPreflight(CoreTunCase):
