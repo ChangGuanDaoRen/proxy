@@ -1328,6 +1328,13 @@ class Core:
                 except Exception as e:  # noqa: BLE001
                     tun_note = {"ok": False, "problems": [f"{type(e).__name__}: {e}"]}
                     self.log(f"停止TUN失败：{e}")
+            if tun_note is not None and not tun_note.get("ok"):
+                # TUN 没确认关闭：绝不能再关出口内核（那会把流量送进一个没有出口的 TUN）。
+                problems = "；".join(tun_note.get("problems") or []) or "未知原因"
+                self.log(f"TUN 未确认关闭，已中止后续停止动作（出口内核保持运行）：{problems}")
+                self._save_state()
+                return {"ok": False, "error": "TUN 未确认关闭：" + problems,
+                        "tun": tun_note, "kernel_stopped": False, "objects_cleared": False}
             self.restore_proxy()
             for b in (self.st.get("browser_pids") or []):
                 self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
@@ -1444,8 +1451,12 @@ class Core:
         if getattr(self, "_shutdown_done", False):
             return
         self._shutdown_done = True
-        self.stop()
-        self._clear_active_objects("面板服务退出（Ctrl+C）")
+        r = self.stop()
+        if not r.get("ok"):
+            # 停止没确认成功（例如 TUN 引擎杀不掉）：保留对象选择与内核，别把状态抹成「已关闭」
+            self.log("面板退出时停止未完全成功，保留代理对象选择供下次启动接手：" + str(r.get("error"))[:160])
+        else:
+            self._clear_active_objects("面板服务退出（Ctrl+C）")
         if getattr(self, "_log_handle", None):
             try:
                 self._log_handle.close()
@@ -1659,7 +1670,12 @@ class Core:
                 self.log(f"TUN 未启动，选择未生效：{detail}")
                 return {"ok": False, "error": "TUN启动失败：" + str(detail), "tun": tr}
         elif not want_tun and tun_running:
-            self.tun_stop("取消TUN卡片")
+            ts = self.tun_stop("取消TUN卡片")
+            if not ts.get("ok"):
+                detail = "；".join(ts.get("problems") or []) or str(ts.get("error") or "未知原因")
+                self.log(f"TUN 未确认关闭，本次对象切换已取消：{detail}")
+                return {"ok": False, "error": "TUN未确认关闭，已取消本次切换：" + detail,
+                        "tun": ts, "active_objects": list(self.config.get("proxy", {}).get("active_objects") or [])}
         with self.lock:
             cfg = json.loads(json.dumps(self.config))
             cfg["proxy"]["active_objects"] = norm
@@ -2057,13 +2073,24 @@ class Core:
         # 避免面板仍把上次选中的对象高亮成「生效中」而其实什么都没在代理。
         # 清空kernel_pid让这里只触发一次；stop() 正常停止时本来就会清pid，不受影响。
         if not alive and pid:
-            if self.st.get("system_proxy_modified"):
-                self.restore_proxy()
-            self._clear_active_objects("内核进程已退出")
-            self.st["kernel_pid"] = None
-            self.st["kernel_exe"] = ""
-            self._save_state()
-            self.log(f"内核进程pid={pid} 已不存在，系统代理已还原、代理对象切回「关闭」")
+            tun_was = self._tun_running()
+            tun_res = None
+            if tun_was and self.tun is not None:
+                tun_res = self.tun_stop("出口内核进程已退出")
+            if tun_was and tun_res is not None and not tun_res.get("ok"):
+                # TUN 还挂着、出口却没了：这时清掉选择等于抹掉现场，必须保留并报出来
+                self.st["kernel_pid"] = None
+                self.st["kernel_exe"] = ""
+                self._save_state()
+                self.log("出口内核已退出且 TUN 未确认关闭：保留代理对象选择，请手动关闭 TUN")
+            else:
+                if self.st.get("system_proxy_modified"):
+                    self.restore_proxy()
+                self._clear_active_objects("内核进程已退出")
+                self.st["kernel_pid"] = None
+                self.st["kernel_exe"] = ""
+                self._save_state()
+                self.log(f"内核进程pid={pid} 已不存在，系统代理已还原、代理对象切回「关闭」")
         bpid = self.st.get("browser_pid")
         balive = bool(bpid) and proc_info(bpid)[1]
         px = self.config.get("proxy") or {}
@@ -3040,7 +3067,15 @@ class Core:
         return rule_mod.build_rule_set(self.tun_cfg(), outlet_procs=procs)
 
     def tun_ctx(self, preset_id=None, ensure_kernel=True):
-        """拼出一次TUN启动/刷新所需的全部上下文；参数不对就把原因说清楚。"""
+        """拼出一次 TUN 启动所需的全部上下文。
+
+        分四个阶段，前一阶段失败就**什么都不改**地返回；后一阶段失败按记录回滚：
+          1 静态预检（管理员、wintun、引擎版本、clash_api 端口、残留网卡）——不启内核、不动系统代理；
+          2 准备出口（接管孤儿或启动内核、等端口、按真实入站握手定端点）；
+          3 还原系统代理（记录进入前的 HKCU 原值，供回滚）；
+          4 生成规则集与上下文。
+        回滚只撤自己做的：临时起的出口内核、刚还原的系统代理，绝不碰别人的进程。
+        """
         if self.tun is None or tun_builder is None or rule_mod is None or adapter_mod is None:
             return {"ok": False, "error": f"TUN模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
         tun = self.tun_cfg()
@@ -3050,21 +3085,46 @@ class Core:
         compat = adapter.compat()
         internal = adapter.local_inbound_hint()
         port = int(adapter.preset.get("port") or (self.config.get("proxy") or {}).get("unified_port") or 17890)
+        warns = []
+
+        # ---- 阶段 1：静态预检（不启内核、不动系统代理）
+        engine_exe = resolve_path(tun.get("exe"))
+        engine_dir = resolve_path(tun.get("work_dir")) or str(Path(engine_exe).parent)
+        pre = self.tun.preflight_static({
+            "tun": tun,
+            "engine": {"exe": engine_exe, "work_dir": engine_dir},
+            "outlet": {"type": "socks", "host": "127.0.0.1", "port": port},
+        })
+        if not pre["ok"]:
+            self.log("TUN 预检未通过（未启内核、未动系统代理）：" + "、".join(pre["failed"]))
+            return {"ok": False, "phase": "preflight",
+                    "error": "预检未通过：" + "、".join(pre["failed"]),
+                    "preflight": pre, "compat": compat, "preset": adapter.id}
+
         endpoint = None if internal else adapter.preferred_endpoint(port)
         if endpoint is None and not internal:
-            return {"ok": False, "error": f"内核「{adapter.preset.get('label') or adapter.id}」"
-                                           f"不提供可用的本地代理入站（{compat['reason']}），无法作为TUN出口；"
-                                           f"已保留其原有使用方式",
-                    "compat": compat, "preset": adapter.id}
-        warns = []
+            return {"ok": False, "phase": "preflight", "compat": compat, "preset": adapter.id,
+                    "error": f"内核「{adapter.preset.get('label') or adapter.id}」"
+                             f"不提供可用的本地代理入站（{compat['reason']}），无法作为TUN出口；"
+                             f"已保留其原有使用方式"}
         if internal:
             if not ensure_kernel:
-                # 还没有进程就没法看它听哪个端口，这种情况必须说清楚，不能给一个空出口
-                return {"ok": False, "preset": adapter.id,
+                return {"ok": False, "preset": adapter.id, "phase": "preflight",
                         "error": f"内核「{adapter.preset.get('label') or adapter.id}」的端口由程序内部决定，"
                                  f"必须先启动它才能识别本地代理端口；请直接在TUN卡片上启用"}
             warns.append(f"内核「{adapter.preset.get('label') or adapter.id}」的端口由程序内部决定："
                          f"启动后自动识别它的本地代理端口")
+
+        rb = {"started_kernel": False, "proxy_prev": None}
+
+        def fail(phase, msg, **extra):
+            undone = self._tun_rollback(rb, msg)
+            out = {"ok": False, "phase": phase, "error": msg, "preset": adapter.id,
+                   "rolled_back": undone}
+            out.update(extra)
+            return out
+
+        # ---- 阶段 2：准备出口
         if ensure_kernel:
             kpid = self.st.get("kernel_pid")
             kalive = bool(kpid) and proc_info(kpid)[1]
@@ -3084,11 +3144,9 @@ class Core:
                                  f"已接管它当出口，没有另起进程")
                     self.log(f"接管了端口{port}上的既有内核 pid={owner['pid']}（preset={adapter.id}）")
                 else:
-                    return {"ok": False,
-                            "error": f"端口{port}被别的程序占着（pid={owner.get('pid')}, "
-                                     f"exe={owner.get('exe')}），它不是本预设的内核；按约定不杀它，"
-                                     f"请先处理掉它再启用TUN",
-                            "preset": adapter.id}
+                    return fail("outlet", f"端口{port}被别的程序占着（pid={owner.get('pid')}, "
+                                          f"exe={owner.get('exe')}），它不是本预设的内核；"
+                                          f"按约定不杀它，请先处理掉它再启用TUN")
             if not (kalive and cur == adapter.id):
                 if kalive:
                     # 换一条线：两条线共用统一端口，必须先把旧的停下
@@ -3096,55 +3154,43 @@ class Core:
                     self._wait_port_free(port)
                 r = self.start(adapter.id, apply_scope=False, allow_internal=internal)
                 if not r.get("ok"):
-                    return {"ok": False, "error": f"出口内核启动失败：{r.get('error')}",
-                            "preset": adapter.id}
+                    return fail("outlet", f"出口内核启动失败：{r.get('error')}")
+                rb["started_kernel"] = True
                 self.log(f"为TUN启动了出口内核 {adapter.id}（不改系统代理）")
-            if not internal:
-                real = self._probe_endpoint(port)
-                if real and endpoint and endpoint["type"] != real:
-                    warns.append(f"预设声明{endpoint['type']}，{port}端口实际握手是{real}：按实际使用")
-                    endpoint = dict(endpoint, type=real)
-                    self.log(f"出口类型按实测校正：{port} -> {real}（预设声明{adapter.protocol}）")
-            if internal:
-                det = self._detect_outlet(adapter.id)
-                if not det:
-                    return {"ok": False,
-                            "error": "内核已启动，但没识别出可用的本地代理：它的监听端口里没有能完成"
-                                     "SOCKS5或HTTP握手的（也可能它根本没开本地代理）。TUN不启动。",
-                            "preset": adapter.id}
-                endpoint = {"type": "socks" if det["kind"] == "socks" else "http",
-                            "host": "127.0.0.1", "port": det["port"]}
-                warns.append(f"已识别本地入站 127.0.0.1:{det['port']}（{det['kind']}）")
-            elif not self._wait_port_open(port):
-                det = self._detect_outlet(adapter.id, exclude_ports=(port,))
-                if det:
-                    endpoint = {"type": "socks" if det["kind"] == "socks" else "http",
-                                "host": "127.0.0.1", "port": det["port"]}
-                    warns.append(f"预设端口{port}没通，已按实际监听识别为 127.0.0.1:{det['port']}"
-                                 f"（{det['kind']}）")
-                else:
-                    owner = self.port_owner(port) if self.port_open(port) else {}
-                    return {"ok": False,
-                            "error": f"出口端口{port}等了12秒仍未监听，也没识别出别的本地入站，TUN不启动。"
-                                     f"先看内核日志：{Path(self.st.get('run_copy') or '').name or '未生成副本'}"
-                                     + (f"；端口现被{owner.get('exe')}(pid={owner.get('pid')})占着"
-                                        if owner else ""),
-                            "preset": adapter.id}
-        # TUN接管全局流量时，系统代理不应再挂PAC：先把HKCU还原成用户原值
+
+            # 端点按「生效配置里真实存在的入站 + 握手」定，不靠 preset.port 猜
+            resolved, why = self._resolve_outlet_endpoint(adapter, port, internal=internal)
+            if resolved is None:
+                return fail("outlet", why)
+            if resolved["port"] != port or (endpoint and resolved["type"] != endpoint["type"]):
+                warns.append(f"出口按实际监听确定：127.0.0.1:{resolved['port']}（{resolved['type']}）")
+                self.log(f"出口端点按实测确定：127.0.0.1:{resolved['port']}（{resolved['type']}）")
+            endpoint = resolved
+        elif endpoint is None:
+            return fail("outlet", "无法确定出口端点")
+
+        # ---- 阶段 3：还原系统代理（记录原值以便回滚）
         if self.st.get("system_proxy_modified"):
-            self.restore_proxy()
+            rb["proxy_prev"] = dict(self.st.get("proxy_original") or {})
+            try:
+                self.restore_proxy()
+            except Exception as e:  # noqa: BLE001
+                rb["proxy_prev"] = None
+                return fail("proxy", f"还原系统代理失败：{e}")
             self.log("进入TUN模式前已还原系统代理（TUN接管一切，避免PAC再次分流）")
+
+        # ---- 阶段 4：规则与上下文
         rule_set = self.tun_rule_set(adapter)
         warns += rule_set.get("warnings") or []
+        # DNS 与连接规则的映射边界要如实告知（ip_cidr/port/进程类条件 DNS 阶段用不上）
+        warns += tun_builder.dns_mapping_notes(rule_set)
         udp = adapter.udp_state()
         policy, udp_reason = adapter.udp_policy((tun or {}).get("udp"))
         if udp_reason:
             warns.append(udp_reason)
         if policy != (tun or {}).get("udp"):
             tun = dict(tun or {}, udp=policy)
-        engine_exe = resolve_path(tun.get("exe"))
-        engine_dir = resolve_path(tun.get("work_dir")) or str(Path(engine_exe).parent)
-        ctx = {
+        return {
             "ok": True,
             "tun": tun,
             "rule_set": rule_set,
@@ -3154,8 +3200,80 @@ class Core:
             "outlet_preset": adapter.id,
             "outlet_label": adapter.preset.get("label") or adapter.id,
             "engine": {"exe": engine_exe, "work_dir": engine_dir},
+            "_rollback": rb,
         }
-        return ctx
+
+    def _effective_config_path(self, adapter):
+        """当前实际拿去启动的配置文件（优先 run 副本，其次 active 副本）。"""
+        run = Path(self.st.get("run_copy") or "")
+        if run.is_file() and self.st.get("kernel_preset") == adapter.id:
+            return str(run)
+        preset = self._preset(adapter.id)
+        if not preset:
+            return ""
+        ap = self._active_path(preset)
+        return str(ap) if ap.is_file() else ""
+
+    def _resolve_outlet_endpoint(self, adapter, port, internal=False):
+        """确定出口端点：先按配置里的真实入站逐个握手，实在不行再退回声明值。
+
+        返回 (endpoint, 说明)；endpoint 为 None 时说明里是失败原因。
+        """
+        if internal:
+            det = self._detect_outlet(adapter.id)
+            if not det:
+                return None, ("内核已启动，但没识别出可用的本地代理：它的监听端口里没有能完成"
+                              "SOCKS5或HTTP握手的（也可能它根本没开本地代理）。TUN不启动。")
+            return ({"type": "socks" if det["kind"] == "socks" else "http",
+                     "host": "127.0.0.1", "port": det["port"]},
+                    f"已识别本地入站 127.0.0.1:{det['port']}（{det['kind']}）")
+
+        cands = adapter.inbound_candidates(self._effective_config_path(adapter))
+        for c in cands:
+            if not self.port_open(c["port"]):
+                continue
+            real = self._probe_endpoint(c["port"])
+            if real:
+                return ({"type": real, "host": "127.0.0.1", "port": c["port"]},
+                        f"127.0.0.1:{c['port']} 握手为 {real}")
+        # 候选都没回应：等一会儿再试一次（内核可能刚起）
+        if self._wait_port_open(port):
+            real = self._probe_endpoint(port)
+            if real:
+                return ({"type": real, "host": "127.0.0.1", "port": port},
+                        f"127.0.0.1:{port} 握手为 {real}")
+        det = self._detect_outlet(adapter.id, exclude_ports=())
+        if det:
+            return ({"type": "socks" if det["kind"] == "socks" else "http",
+                     "host": "127.0.0.1", "port": det["port"]},
+                    f"按实际监听识别为 127.0.0.1:{det['port']}（{det['kind']}）")
+        owner = self.port_owner(port) if self.port_open(port) else {}
+        return None, (f"出口端口{port}等了25秒仍未监听，配置里声明的入站也没一个能完成握手，TUN不启动。"
+                      f"先看内核日志：{Path(self.st.get('run_copy') or '').name or '未生成副本'}"
+                      + (f"；端口现被{owner.get('exe')}(pid={owner.get('pid')})占着" if owner else ""))
+
+    def _tun_rollback(self, rb, reason):
+        """撤回 tun_ctx 期间自己造成的副作用（只撤自己的）。"""
+        undone = []
+        prev = (rb or {}).get("proxy_prev")
+        if prev is not None:
+            try:
+                self._write_proxy(prev.get("enable", 0), prev.get("server", ""),
+                                  prev.get("autoconfig", ""))
+                self.st["system_proxy_modified"] = True
+                self.st["proxy_original"] = prev
+                self._save_state()
+                undone.append("系统代理已恢复成进入TUN前的状态")
+            except Exception as e:  # noqa: BLE001
+                undone.append(f"系统代理回滚失败：{e}")
+        if (rb or {}).get("started_kernel"):
+            try:
+                self.stop_kernel_only()
+                undone.append("已停掉本次为TUN临时启动的出口内核")
+            except Exception as e:  # noqa: BLE001
+                undone.append(f"出口内核回滚失败：{e}")
+        self.log(f"TUN 启动未完成（{reason}），回滚：{'；'.join(undone) or '无副作用'}")
+        return undone
 
     def _probe_endpoint(self, port):
         """握手确认这个端口说的是 socks 还是 http（""=没回应）。
@@ -3204,18 +3322,45 @@ class Core:
         return {"ok": True}
 
     def tun_preflight(self, preset_id=None):
-        """启动前预检（不启任何进程、不改系统设置）。"""
+        """只读预检：不启内核、不动系统代理、不建网卡。
+
+        静态项（权限/驱动/引擎/clash_api端口/残留网卡）来自 TunManager.preflight_static；
+        出口项只看「当前有没有任何一个声明的入站在听」——预检阶段不去启动内核，
+        真正的出口准备发生在 tun_start 的阶段 2。
+        """
         if self.tun is None:
-            return {"ok": False, "error": f"TUN模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
-        ctx = self.tun_ctx(preset_id, ensure_kernel=False)
-        if not ctx.get("ok"):
-            return ctx
-        pre = self.tun.preflight(ctx)
-        pre.update({"tun_enabled": bool(self.tun_cfg().get("enabled")),
-                    "outlet": ctx["outlet"], "outlet_label": ctx["outlet_label"],
-                    "warnings": ctx["warnings"],
-                    "engine_version_supported": None})
-        return pre
+            return {"ok": False, "error": f"TUN 模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
+        tun = self.tun_cfg()
+        adapter = self._adapter(preset_id)
+        if adapter is None:
+            return {"ok": False, "error": "没有选中任何内核，无法确定TUN出口"}
+        engine_exe = resolve_path(tun.get("exe"))
+        engine_dir = resolve_path(tun.get("work_dir")) or str(Path(engine_exe).parent)
+        port = int(adapter.preset.get("port")
+                   or (self.config.get("proxy") or {}).get("unified_port") or 17890)
+        static = self.tun.preflight_static({
+            "tun": tun, "engine": {"exe": engine_exe, "work_dir": engine_dir},
+            "outlet": {"type": "socks", "host": "127.0.0.1", "port": port}})
+        checks = list(static.get("checks") or [])
+        cands = adapter.inbound_candidates(self._effective_config_path(adapter))
+        listening = [c["port"] for c in cands if self.port_open(c["port"])]
+        checks.append({"key": "outlet", "ok": bool(listening), "required": True,
+                       "detail": (f"出口在听：{listening}" if listening else
+                                  f"候选端口{ [c['port'] for c in cands] }都没在听；"
+                                  f"启用TUN时会先启动出口内核再检查")})
+        failed = [c["key"] for c in checks if c["required"] and not c["ok"]]
+        warns = []
+        udp = adapter.udp_state()
+        if udp is None:
+            warns.append("出口内核 UDP 未验证：TUN 下 UDP 可能不通")
+        elif udp is False:
+            warns.append("出口内核不支持 UDP：启用时会自动把 tun.udp 设为 block（显式拒绝）")
+        return {"ok": not failed, "checks": checks, "failed": failed,
+                "tun_enabled": bool(tun.get("enabled")),
+                "outlet": {"type": (listening and "auto") or "socks", "host": "127.0.0.1",
+                           "port": (listening or [port])[0]},
+                "outlet_label": adapter.preset.get("label") or adapter.id,
+                "warnings": warns}
 
     def tun_start(self, preset_id=None):
         """启用TUN：确保出口内核在跑 -> 生成配置 -> 引擎校验 -> 拉起 -> 校验网卡。"""
@@ -3235,14 +3380,32 @@ class Core:
             self.log("TUN模式已接管系统流量")
         return r
 
+    def _tun_flag(self, on):
+        """把 tun.enabled 与 tun_enabled 镜像写成 on（运行态与用户意图保持一致）。"""
+        with self.lock:
+            cfg = json.loads(json.dumps(self.config))
+            cfg.setdefault("tun", {})["enabled"] = bool(on)
+            cfg["tun_enabled"] = bool(on)
+            try:
+                self.save_config(cfg)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"写回 tun.enabled 失败：{e}")
+
     def tun_stop(self, reason="用户关闭TUN"):
-        """关闭TUN：停引擎 -> 校验网卡/路由回收 -> 系统代理保持用户原值（不自动重挂PAC）。"""
+        """关闭TUN：停引擎 -> 校验网卡/路由回收 -> 系统代理保持用户原值（不自动重挂PAC）。
+
+        只有确认关闭才把 tun.enabled 复位成 false；关闭失败时保留 true，
+        这样「用户意图」与「实际仍在接管」不会互相矛盾。
+        """
         if self.tun is None:
             return {"ok": False, "error": f"TUN模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
         with self.lock:
             r = self.tun.stop(reason)
         if r.get("ok"):
+            self._tun_flag(False)
             self.log("TUN已关闭，系统代理仍是你原本的设置（未自动重挂PAC）")
+        else:
+            self.log("TUN未确认关闭，tun.enabled保持true：" + "；".join(r.get("problems") or []))
         return r
 
     def tun_recover(self):
@@ -3338,6 +3501,24 @@ class Core:
         st = dict(self.tun.status())
         st["available"] = True
         st["desired"] = bool(tun.get("enabled"))
+        # 出口健康：TUN 在跑但出口内核死了/端口不通 = 流量会进黑洞，必须立刻处理
+        outlet = st.get("outlet") or {}
+        kpid = self.st.get("kernel_pid")
+        kernel_alive = bool(kpid) and proc_info(kpid)[1]
+        port_ok = bool(outlet.get("port")) and self.port_open(int(outlet["port"]))
+        st["outlet_health"] = {"kernel_alive": kernel_alive, "port_listening": port_ok,
+                               "kernel_preset": self.st.get("kernel_preset") or "",
+                               "port": outlet.get("port")}
+        if st.get("state") == "running" and not (kernel_alive and port_ok):
+            if not getattr(self, "_tun_outlet_guard", False):
+                self._tun_outlet_guard = True
+                self.log("TUN 出口不可用（内核存活=%s，端口可连=%s）：立即关闭 TUN，避免流量进黑洞"
+                         % (kernel_alive, port_ok))
+                threading.Thread(target=self._tun_outlet_guard_stop,
+                                 name="tun-outlet-guard", daemon=True).start()
+            st["state"] = "degraded"
+            st["warnings"] = (st.get("warnings") or []) + [
+                "出口内核已不可用：TUN 正在被关闭（否则流量会进黑洞）"]
         # 面板进程是否已提权：TUN 的前置条件里最容易忘的一条，直接摆在状态里
         try:
             st["elevated"] = bool(self.tun.probe.is_admin())
@@ -3378,6 +3559,16 @@ class Core:
         st["rules_user"] = tun.get("rules") or []
         self._tun_cache = (now, st)
         return st
+
+    def _tun_outlet_guard_stop(self):
+        try:
+            r = self.tun_stop("出口内核不可用")
+            self.log("出口不可用时的 TUN 关闭结果：" + ("成功" if r.get("ok") else
+                      "；".join(r.get("problems") or []) or str(r.get("error"))))
+        except Exception as e:  # noqa: BLE001
+            self.log(f"出口不可用时关闭 TUN 异常：{type(e).__name__}: {e}")
+        finally:
+            self._tun_outlet_guard = False
 
     def adapters_matrix(self):
         """内核 × 能力矩阵（含每条能力的依据，供面板与文档对照）。"""

@@ -62,6 +62,15 @@ class FakeProbe:
             return True, "ok"
         return False, "拒绝访问"
 
+    def default_routes(self, version=4):
+        if version == 4:
+            return list(self.routes)
+        return list(getattr(self, "routes_v6", []))
+
+    def routes_on_interface(self, alias):
+        # 网卡在 → 报出 TUN 加的路由；网卡不在 → 空表（模拟已撤销）
+        return list(getattr(self, "tun_routes", [])) if self.adapter else []
+
     def default_v4_routes(self):
         return list(self.routes)
 

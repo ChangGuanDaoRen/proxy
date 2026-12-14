@@ -148,8 +148,20 @@ class TunManager:
 
     # ---------------------------------------------------------------- 预检
 
+    def preflight_static(self, ctx):
+        """与出口无关的预检：权限、驱动、引擎、clash_api 端口、残留网卡。
+
+        单独拆出来是为了「先查静态项、再准备出口」：静态项不过就什么都不改，
+        不会出现「内核已起、系统代理已还原、TUN 却没起来」的半启用状态。
+        """
+        return self._preflight(ctx, with_outlet=False)
+
     def preflight(self, ctx):
         """启动前逐项检查：权限、驱动、引擎、端口、出口。全部只读。"""
+        return self._preflight(ctx, with_outlet=True)
+
+    def _preflight(self, ctx, with_outlet=True):
+        """预检实现；with_outlet=False 时跳过出口端口检查。"""
         tun = (ctx.get("tun") or {})
         engine = ctx.get("engine") or {}
         exe = str(engine.get("exe") or "")
@@ -178,10 +190,11 @@ class TunManager:
         port_busy = self.probe.port_listening(api_port)
         add("api_port", not port_busy,
             f"{api_port} 可用" if not port_busy else f"{api_port} 已被占用（可能是另一个TUN实例或面板）")
-        outlet_ok = bool(outlet.get("port")) and self.probe.port_listening(int(outlet["port"]))
-        add("outlet", outlet_ok,
-            f"出口127.0.0.1:{outlet.get('port', '?')} 在听" if outlet_ok
-            else f"出口127.0.0.1:{outlet.get('port', '?')} 没有监听：先启动一个出口内核")
+        if with_outlet:
+            outlet_ok = bool(outlet.get("port")) and self.probe.port_listening(int(outlet["port"]))
+            add("outlet", outlet_ok,
+                f"出口127.0.0.1:{outlet.get('port', '?')} 在听" if outlet_ok
+                else f"出口127.0.0.1:{outlet.get('port', '?')} 没有监听：先启动一个出口内核")
         left = self.probe.adapter_exists(iface)
         if left and not _proc_alive(self.st.get("pid")):
             gone, detail = self._disable_stale_adapter(iface)
@@ -275,6 +288,10 @@ class TunManager:
 
         # 记下「有没有动过系统网络」的证据：路由、DNS、活动网卡（只读快照）
         routes_before = self.probe.default_v4_routes()
+        try:
+            routes_before_v6 = self.probe.default_routes(6)
+        except Exception:
+            routes_before_v6 = []
         ad = self.probe.active_adapter()
         dns_before = self.probe.dns_servers(ad) if ad else []
         iface = str(tun.get("interface_name") or cb.DEFAULT_IFACE)
@@ -307,7 +324,9 @@ class TunManager:
                             "outlet": dict(ctx["outlet"]),
                             "outlet_preset": ctx.get("outlet_preset", ""),
                             "outlet_label": ctx.get("outlet_label", ""),
-                            "routes_before": routes_before, "dns_before": dns_before,
+                            "routes_before": routes_before,
+                            "routes_before_v6": routes_before_v6,
+                            "dns_before": dns_before,
                             "active_adapter": ad, "clean_exit": False})
             self._save()
             ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=25)
@@ -348,6 +367,10 @@ class TunManager:
         # 默认路由必须仍然存在（auto_route不该把默认路由删掉，而是加更细的 /1路由）
         routes_after = self.probe.default_v4_routes()
         self.st["routes_after"] = routes_after
+        try:
+            self.st["tun_routes"] = self.probe.routes_on_interface(iface) or []
+        except Exception:
+            self.st["tun_routes"] = []
         if not routes_after:
             self.st["warnings"].append("启动后读不到IPv4默认路由，请立刻检查网络")
         self.st.update({"state": "running", "clean_exit": False})
@@ -399,29 +422,67 @@ class TunManager:
         self._save()
         self.log(f"停止TUN（{reason}）pid={self.st.get('pid')}")
         killed = self._stop_proc()
-        self._step("kill_engine", killed.get("ok", False), json.dumps(killed, ensure_ascii=False))
-        gone, secs, last = self.probe.wait_adapter(iface, False, timeout=12)
-        if not gone:
-            gone, detail = self._disable_stale_adapter(iface)
-            self._step("adapter_disable", gone, detail)
+        kill_ok = bool(killed.get("ok"))
+        self._step("kill_engine", kill_ok, json.dumps(killed, ensure_ascii=False))
+        problems = []
+        secs, last = 0.0, ""
+        if kill_ok:
+            gone, secs, last = self.probe.wait_adapter(iface, False, timeout=12)
+            if not gone:
+                gone, detail = self._disable_stale_adapter(iface)
+                self._step("adapter_disable", gone, detail)
+        else:
+            # 进程没杀掉就别去禁用网卡：网卡还归它管，禁掉只会让它的流量全断。
+            gone = not self.probe.adapter_exists(iface)
+            problems.append(
+                f"引擎进程未能终止（pid={killed.get('pid') or self.st.get('pid')}）："
+                f"它可能仍在接管流量，请用任务管理器结束该进程后重试关闭；"
+                f"在此之前不要假定网络已恢复")
         self._step("adapter_gone", gone, f"{secs}s status={last or '无'}")
         routes_now = self.probe.default_v4_routes()
         before = self.st.get("routes_before") or []
-        problems = []
         if not gone:
             problems.append(f"网卡 {iface} 仍在：引擎异常退出后驱动可能未卸载，"
                             f"请手动执行`netsh interface show interface name={iface}`查看，"
                             f"必要时重启一次系统；在此之前不要假定流量已恢复直连")
+        # 1) TUN 自己加的路由必须已经消失（不能只看默认路由接口一致）
+        try:
+            left = self.probe.routes_on_interface(iface)
+        except Exception:
+            left = None
+        if left is None:
+            problems.append(f"读不到网卡 {iface} 的路由表，无法确认 TUN 加的路由已撤销")
+        elif left:
+            prefixes = ", ".join(sorted(x["prefix"] for x in left)[:6])
+            problems.append(f"TUN 路由仍残留 {len(left)} 条（{prefixes}），"
+                            f"请执行 route print 核对后再断网")
+        # 2) v4 默认路由：网关 + 接口 + metric 都要回到启用前
+        def _key(r):
+            return (str(r.get("gateway")), str(r.get("interface")), int(r.get("metric") or 0))
         if not routes_now:
-            problems.append("当前读不到IPv4默认路由，网络可能仍处于接管状态")
-        elif before and sorted(r["interface"] for r in before) != sorted(r["interface"] for r in routes_now):
-            problems.append("默认路由的接口与启用前不一致（启用前 "
-                            f"{[r['interface'] for r in before]}，现在 {[r['interface'] for r in routes_now]}）")
+            problems.append("当前读不到 IPv4 默认路由，网络可能仍处于接管状态")
+        elif before and sorted(_key(r) for r in before) != sorted(_key(r) for r in routes_now):
+            problems.append("IPv4 默认路由与启用前不一致（启用前 "
+                            f"{[r.get('gateway') + '@' + str(r.get('interface')) for r in before]}，"
+                            f"现在 {[r.get('gateway') + '@' + str(r.get('interface')) for r in routes_now]}）")
+        # 3) v6 同理
+        try:
+            now6 = self.probe.default_routes(6)
+        except Exception:
+            now6 = None
+        before6 = self.st.get("routes_before_v6") or []
+        if now6 is None:
+            problems.append("读不到 IPv6 默认路由，无法确认 IPv6 已恢复")
+        elif before6 and sorted(_key(r) for r in before6) != sorted(_key(r) for r in now6):
+            problems.append("IPv6 默认路由与启用前不一致（启用前 "
+                            f"{[r.get('gateway') + '@' + str(r.get('interface')) for r in before6]}，"
+                            f"现在 {[r.get('gateway') + '@' + str(r.get('interface')) for r in now6]}）")
         ok = not problems
         self.st.update({
-            "state": "off" if ok else "degraded", "pid": None, "ended_at": _now(),
-            "clean_exit": bool(ok), "last_error": "；".join(problems),
-            "routes_after": routes_now,
+            "state": "off" if ok else "degraded",
+            "pid": None if kill_ok else self.st.get("pid"),
+            "ended_at": _now(), "clean_exit": bool(ok),
+            "last_error": "；".join(problems), "routes_after": routes_now,
         })
         self._save()
         if ok:

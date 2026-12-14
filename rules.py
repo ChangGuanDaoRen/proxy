@@ -201,7 +201,7 @@ EXCLUDE_CIDRS = [
 ]
 
 
-def builtin_exclude_rules(outlet_procs=()):
+def builtin_exclude_rules(outlet_procs=(), exclude_private=True):
     """代码内置的强制排除层。outlet_procs是当前出口内核的进程名列表。
 
     为什么要把出口内核自己排除掉：TUN接管全部流量后，出口内核连远端节点的那条
@@ -213,13 +213,15 @@ def builtin_exclude_rules(outlet_procs=()):
         "id": "exclude-loopback", "enabled": True, "tier": "exclude",
         "action": "direct", "ip_cidr": list(EXCLUDE_CIDRS),
         "note": "回环 / 链路本地 / 组播：一律直连，不进TUN",
-    }, {
-        "id": "exclude-private", "enabled": True, "tier": "exclude",
-        "action": "direct", "ip_cidr": ["10.0.0.0/8", "172.16.0.0/12",
-                                        "192.168.0.0/16", "100.64.0.0/10",
-                                        "fc00::/7"],
-        "note": "私有网段（含运营商级NAT）：局域网与内网服务继续可达",
     }]
+    if exclude_private:
+        rules.append({
+            "id": "exclude-private", "enabled": True, "tier": "exclude",
+            "action": "direct", "ip_cidr": ["10.0.0.0/8", "172.16.0.0/12",
+                                            "192.168.0.0/16", "100.64.0.0/10",
+                                            "fc00::/7"],
+            "note": "私有网段（含运营商级NAT）：局域网与内网服务继续可达",
+        })
     procs = [p for p in _as_list(outlet_procs) if p]
     if procs:
         rules.append({
@@ -375,7 +377,9 @@ def build_rule_set(tun_cfg, outlet_procs=(), pac_path=None):
     用户规则不合法只报警告、不中断（否则一个手误就让TUN起不来）。
     """
     tun_cfg = tun_cfg or {}
-    rules = list(builtin_exclude_rules(outlet_procs))
+    # exclude_private_networks=false 时不再强塞私有网段规则（这个开关以前是摆设）
+    rules = list(builtin_exclude_rules(
+        outlet_procs, exclude_private=bool(tun_cfg.get("exclude_private_networks", True))))
     warns = []
     user_rules, w = normalize_rules(tun_cfg.get("rules") or [], tier="user")
     warns += w

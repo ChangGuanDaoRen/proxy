@@ -198,16 +198,19 @@ def to_dns_block(rule_set, tun, outlet):
     remote = {"tag": "remote-dns", "type": tun.get("dns_remote_type") or "tls",
               "server": tun["dns_remote"]}
     dns_rules = []
-    direct_suffix, direct_domain = [], []
+    direct_suffix, direct_domain, direct_keyword = [], [], []
     for r in rule_set.get("rules", []):
         if not r.get("enabled", True) or r.get("action") != "direct":
             continue
         direct_suffix += _list(r.get("domain_suffix"))
         direct_domain += _list(r.get("domain"))
+        direct_keyword += _list(r.get("domain_keyword"))
     if direct_suffix:
         dns_rules.append({"domain_suffix": direct_suffix, "server": "local-dns"})
     if direct_domain:
         dns_rules.append({"domain": direct_domain, "server": "local-dns"})
+    if direct_keyword:
+        dns_rules.append({"domain_keyword": direct_keyword, "server": "local-dns"})
     block = list(_list(tun.get("dns_block") or []))
     if block:
         dns_rules.append({"domain_suffix": block, "action": "reject"})
@@ -301,6 +304,29 @@ def build(rule_set, tun_cfg, outlet, *, log_path="", api_controller=None,
     return cfg
 
 
+def dns_mapping_notes(rule_set):
+    """说明「连接规则」到「DNS 规则」的映射边界（不能假装两者完全一致）。
+
+    能映射的：domain、domain_suffix、domain_keyword（DNS 阶段只有域名可判）。
+    不能映射的：ip_cidr、port、network、process_name/process_path —— DNS 查询时
+    既没有目标 IP，也没有端口与进程，这些条件只作用于连接本身。
+    """
+    notes = []
+    lost = {}
+    for r in rule_set.get("rules", []):
+        if not r.get("enabled", True) or r.get("action") != "direct":
+            continue
+        for key in ("ip_cidr", "port", "port_range", "network",
+                    "process_name", "process_path"):
+            if _list(r.get(key)):
+                lost.setdefault(key, []).append(str(r.get("id") or "?"))
+    if lost:
+        parts = "；".join(f"{k}（{len(v)}条）" for k, v in sorted(lost.items()))
+        notes.append("DNS解析只按域名匹配：这些直连规则里的 " + parts +
+                     " 只影响连接，不影响解析路径（对应域名可能仍走远端DNS）")
+    return notes
+
+
 def dumps(cfg):
     return json.dumps(cfg, ensure_ascii=False, indent=2)
 
@@ -315,10 +341,15 @@ def describe(rule_set, tun_cfg, outlet, udp_capable=None):
     tun = _tun_defaults(tun_cfg)
     entry = normalize_outlet(outlet)
     notes = []
-    if udp_capable is None:
-        notes.append("出口内核UDP能力未验证：TUN下UDP可能无法转发（不静默当可用）")
+    policy = str(tun.get("udp") or "auto").lower()
+    if policy == "block":
+        notes.append("UDP已被显式拒绝（BLOCK）：不会把UDP交给出口，也不会悄悄丢包")
     elif udp_capable is False:
-        notes.append("出口内核不支持UDP：TUN下UDP会失败，可把tun.udp设为block以显式拒绝")
+        notes.append("出口内核不支持UDP，但tun.udp=auto：UDP会被送进出口后失败，建议改成block")
+    elif udp_capable is None:
+        notes.append("出口内核的UDP能力未验证：auto会把UDP交给出口尝试，可能失败（不宣称可用）")
+    else:
+        notes.append("出口内核UDP已实测可用：auto会把UDP经出口转发")
     if not tun["ipv6"]:
         notes.append("IPv6未接管：IPv6流量仍走物理网卡")
     notes.append(f"出口127.0.0.1:{entry['port']}（{entry['type']}）· "

@@ -44,6 +44,7 @@ CAPABILITY_TABLE = {
                      "2026-12-14：runtime/state.json protocol=mixed，run副本入站type=mixed "
                      "listen=127.0.0.1 listen_port=17890，netstat显示该pid独占17890"),
             "ipv6": ("unverified", "未做IPv6出口测试"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "本项目默认出口与TUN引擎都用它；两者必须是两个独立实例（不同配置文件/端口）",
     },
@@ -57,6 +58,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("static", "与singbox同一引擎与同一入站实现，但本配置未单独实测"),
             "ipv4": ("static", "mixed入站监听回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "clash_api固定127.0.0.1:9090；TUN引擎默认用9091，两者不冲突",
     },
@@ -70,6 +72,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("unverified", "mixed入站理论上转发UDP，但本机未实测UDP ASSOCIATE"),
             "ipv4": ("static", "mixed-port绑定回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "mihomo自己也能建TUN，但本项目不让内核各自建TUN，统一走接管层",
     },
@@ -83,6 +86,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("static", "socks入站显式settings.udp=true（Xray文档：SOCKS5 UDP需该项）"),
             "ipv4": ("static", "入站listen=127.0.0.1"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "两个入站抢同一端口会bind失败；端口改写只动mixed/http，socks保留原端口",
     },
@@ -96,6 +100,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("static", "配置里disable_udp=false，v1文档说明该项控制SOCKS5 UDP"),
             "ipv4": ("static", "监听回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "只有SOCKS5：浏览器/系统代理都得按socks5写",
     },
@@ -109,6 +114,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("unverified", "v2的socks5入站是否转发UDP，本机无依据"),
             "ipv4": ("static", "监听回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "UDP未验证：TUN下UID不明的UDP流可能直接失败，面板会提示",
     },
@@ -122,6 +128,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("unsupported", "naiveproxy不转发UDP（协议本身只承载TCP）"),
             "ipv4": ("static", "监听回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "UDP明确不支持：TUN下UDP只能拒绝或直连，不能claim全局接管",
     },
@@ -135,6 +142,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("unverified", "无依据"),
             "ipv4": ("static", "监听回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "入站协议只按旧脚本推断，属static最低档；接入TUN前建议先实测一次",
     },
@@ -148,6 +156,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("unverified", "无依据"),
             "ipv4": ("static", "socks5Port监听回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "start可能daemon化，PID回收未必覆盖后台进程（README已注明）",
     },
@@ -161,6 +170,7 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("unverified", "无依据"),
             "ipv4": ("static", "监听回环"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "bind-addr是host:port字符串，端口改写走port_path=bind-addr",
     },
@@ -175,13 +185,14 @@ CAPABILITY_TABLE = {
             "socks5_udp": ("unverified", "未实测"),
             "ipv4": ("unverified", "未实测"),
             "ipv6": ("unverified", "未实测"),
+            "process_routing": ("unverified", "Windows进程匹配未单独验证：防环主要靠 auto_detect_interface，进程排除是第二道保险"),
         },
         "note": "不读外部配置；TUN 会在它启动后自动识别其本地代理端口，识别不到就明确报错，"
                 "不会静默换成别的内核",
     },
 }
 
-CAP_KEYS = ("tcp", "socks5", "http", "socks5_udp", "ipv4", "ipv6")
+CAP_KEYS = ("tcp", "socks5", "http", "socks5_udp", "ipv4", "ipv6", "process_routing")
 
 
 def _norm_protocol(p):
@@ -238,6 +249,74 @@ class KernelAdapter:
         if self.protocol == "http":
             return {"type": "http", "host": "127.0.0.1", "port": port}
         return None
+
+    def inbound_candidates(self, config_path=None):
+        """按生效配置里**真实声明**的入站，列出候选端点（端口 + 协议）。
+
+        为什么不能只用 preset.port：xray 的端口改写只动 mixed/http 入站，socks 入站
+        保留原端口（1080），于是统一端口 17890 上说的是 http；按能力表选 socks 就会
+        连错端口（2026-12-14 实测：probe(17890)='http'）。这里从配置里把每个入站都
+        捞出来，让调用方逐个握手定夺。
+        """
+        from pathlib import Path
+        import json as _json
+        import re as _re
+
+        out = []
+
+        def add(port, kind):
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                return
+            if not (1 <= port <= 65535):
+                return
+            kind = "socks" if str(kind).lower() in ("socks", "socks5", "mixed") else (
+                "http" if str(kind).lower() == "http" else "")
+            if not kind:
+                return
+            if all(c["port"] != port for c in out):
+                out.append({"port": port, "type": kind})
+
+        # 统一端口放最前：这是预设声明的对外端口
+        declared = int(self.preset.get("port") or 17890)
+        text = ""
+        if config_path:
+            try:
+                text = Path(config_path).read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                text = ""
+        if text.strip().startswith("{"):
+            try:
+                cfg = _json.loads(text)
+            except Exception:
+                cfg = None
+            if isinstance(cfg, dict):
+                for inb in (cfg.get("inbounds") or []):
+                    if not isinstance(inb, dict):
+                        continue
+                    port = inb.get("port") or inb.get("listen_port")
+                    proto = inb.get("protocol") or inb.get("type")
+                    add(port, proto)
+                # clash 风格（json 里也可能有 mixed-port）
+                for key, kind in (("mixed-port", "socks"), ("socks-port", "socks"),
+                                  ("port", "http")):
+                    if key in cfg:
+                        add(cfg[key], kind)
+        elif text:
+            # 只认 clash 的入站键：裸 `port:` 在 clash 配置里是**节点端口**，
+            # 之前把它当 http 入站解析，clash-meta 会多出一个 24667 的假候选。
+            for key, kind in (("mixed-port", "socks"), ("socks-port", "socks"),
+                              ("http-port", "http")):
+                m = _re.search(rf"(?m)^\s*{key}\s*:\s*['\"]?(?:[0-9.]+:)?(\d{{2,5}})", text)
+                if m:
+                    add(m.group(1), kind)
+            # hysteria 系列：socks5.listen: "127.0.0.1:1080"
+            m = _re.search(r"(?m)^\s*socks5:\s*\n\s*listen:\s*['\"]?[0-9.]+:(\d{2,5})", text)
+            if m:
+                add(m.group(1), "socks")
+        add(declared, self.protocol if self.protocol in ("http", "socks5", "mixed") else "socks")
+        return out
 
     def udp_policy(self, requested="auto"):
         """这一档出口该怎么处理 UDP。

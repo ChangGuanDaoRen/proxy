@@ -223,7 +223,7 @@
       "base_url": "https://gitlab.com/free9999/ipupdate/-/raw/master",
       "enabled": true,
       "status": "可用",
-      "last_ok": "2026-12-14 14:58:27",
+      "last_ok": "2026-12-14 15:11:08",
       "last_error": "",
       "verify_tls": true
     },
@@ -547,7 +547,7 @@
     "port_only_copy": true
   },
   "tun": {
-    "enabled": false,
+    "enabled": true,
     "engine": "sing-box",
     "exe": "kernels\\singbox\\sing-box.exe",
     "work_dir": "kernels\\singbox",
@@ -590,5 +590,5 @@
     "fakeip_v4": "198.18.0.0/15",
     "fakeip_v6": "2001:2::/48"
   },
-  "tun_enabled": false
+  "tun_enabled": true
 }

@@ -42,6 +42,63 @@ MINIMAL = {
 }
 
 
+class Probe:
+    """给 core 测试用的探针替身：admin/wintun 都齐，端口按需在听。"""
+
+    def __init__(self, admin=True, wintun=True, listening=(17890,), adapter=False):
+        self.admin = admin
+        self.wintun = "/fake/wintun.dll" if wintun else ""
+        self.listening = set(listening)
+        self.adapter = adapter
+        self.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 45}]
+        self.disabled = []
+
+    def is_admin(self):
+        return self.admin
+
+    def wintun_dll(self, *dirs):
+        return self.wintun
+
+    def port_listening(self, port, host="127.0.0.1", timeout=0.4):
+        return int(port) in self.listening
+
+    def adapter_exists(self, name):
+        return self.adapter
+
+    def adapter_has_address(self, name, address):
+        return self.adapter
+
+    def wait_adapter(self, name, want_up=True, address="", timeout=12.0):
+        ok = self.adapter if want_up else not self.adapter
+        return ok, 0.1, ("up" if self.adapter else "")
+
+    def default_routes(self, version=4):
+        if version == 4:
+            return list(self.routes)
+        return list(getattr(self, "routes_v6", []))
+
+    def routes_on_interface(self, alias):
+        # 网卡在 → 报出 TUN 加的路由；网卡不在 → 空表（模拟已撤销）
+        return list(getattr(self, "tun_routes", [])) if self.adapter else []
+
+    def default_v4_routes(self):
+        return list(self.routes)
+
+    def active_adapter(self):
+        return "WLAN"
+
+    def dns_servers(self, name):
+        return ["223.5.5.5"]
+
+    def wintun_service_state(self):
+        return {"status": "Running", "start_type": "Manual", "detail": "Running（Manual）"}
+
+    def disable_adapter(self, name):
+        self.disabled.append(name)
+        self.adapter = False
+        return True, "ok"
+
+
 class CoreTunCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="coretun-"))
@@ -88,7 +145,12 @@ class CoreTunCase(unittest.TestCase):
         core.CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
 
     def make(self):
-        return core.Core()
+        c = core.Core()
+        # Core 自己会建 TunManager（默认用真实 windows 探针）。测试里换成替身，
+        # 否则预检会读到本机真实的管理员状态、9091 占用与网卡。
+        if c.tun is not None:
+            c.tun.probe = Probe()
+        return c
 
 
 class TestMigration(CoreTunCase):
@@ -197,7 +259,7 @@ class TestTunStatus(CoreTunCase):
             ctx = c.tun_ctx(ensure_kernel=True)
         self.assertTrue(ctx.get("ok"), ctx.get("error"))
         self.assertEqual(ctx["outlet"], {"type": "socks", "host": "127.0.0.1", "port": 51234})
-        self.assertTrue(any("已识别本地入站" in w for w in ctx["warnings"]))
+        self.assertTrue(any("按实际监听确定" in w for w in ctx["warnings"]), ctx["warnings"])
 
     def test_detection_failure_is_reported_not_guessed(self):
         c = self.make()
@@ -338,20 +400,25 @@ class TestOutletPortWait(CoreTunCase):
 class TestEndpointProbe(CoreTunCase):
     """出口协议必须按实测校正：xray 的 17890 是 http 入站，能力表却写着 socks5 可用。"""
 
-    def test_endpoint_type_follows_the_handshake(self):
+    def test_endpoint_follows_the_handshake(self):
+        """端点类型以真实握手为准（xray 的 17890 是 http，能力表却写 socks5）。"""
         c = self.make()
         with mock.patch.object(core.Core, "_probe_endpoint", return_value="http"):
             ctx = c.tun_ctx(ensure_kernel=True)
         self.assertTrue(ctx.get("ok"), ctx.get("error"))
         self.assertEqual(ctx["outlet"]["type"], "http")
-        self.assertTrue(any("实际握手是http" in w for w in ctx["warnings"]))
+        self.assertTrue(any("出口按实际监听确定" in w for w in ctx["warnings"]))
 
-    def test_endpoint_type_kept_when_probe_silent(self):
+    def test_no_handshake_is_a_hard_failure(self):
+        """候选端口一个都不回应 → 失败，不再「按预设声明硬上」。"""
         c = self.make()
-        with mock.patch.object(core.Core, "_probe_endpoint", return_value=""):
+        with mock.patch.object(core.Core, "_probe_endpoint", return_value=""), \
+                mock.patch.object(core.Core, "_wait_port_open", return_value=True), \
+                mock.patch.object(core.Core, "_detect_outlet", return_value=None):
             ctx = c.tun_ctx(ensure_kernel=True)
-        self.assertTrue(ctx.get("ok"), ctx.get("error"))
-        self.assertEqual(ctx["outlet"]["type"], "socks")   # 没回应就按预设声明，并已在别处提示
+        self.assertFalse(ctx.get("ok"))
+        self.assertIn("没一个能完成握手", ctx["error"])
+        self.assertEqual(ctx.get("phase"), "outlet")
 
 
 class TestOrphanAndDesired(CoreTunCase):

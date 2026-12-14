@@ -473,8 +473,17 @@ function toggleObjectCard(id) {
 function turnOffProxy() {
   toast("正在关闭代理…");
   api("kernel.stop", {}).then(r => {
-    if (!r.ok) { toast("关闭失败：" + (r.error || "")); refreshState(); return; }
-    api("targets.set_active", { ids: [] }).then(() => {
+    if (!r.ok) {
+      // TUN 没确认关闭时后端会中止后续动作：这里绝不能提示成功
+      toast("关闭失败：" + (r.error || "未知原因") + "（出口内核保持运行，网络仍在接管）");
+      refreshState(); return;
+    }
+    if (r.tun && r.tun.ok === false) {
+      toast("TUN 未确认关闭：" + ((r.tun.problems || []).join("；") || "未知原因"));
+      refreshState(); return;
+    }
+    api("targets.set_active", { ids: [] }).then(r2 => {
+      if (!r2 || !r2.ok) { toast("关闭失败：" + ((r2 && r2.error) || "未知原因")); refreshState(); return; }
       toast("代理已关闭（内核已停，系统代理已还原）");
       refreshState();
     });

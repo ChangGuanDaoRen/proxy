@@ -170,29 +170,6 @@
           <div class="pick-grid" id="objects-grid"></div>
         </div>
 
-        <div class="card" id="tun-card">
-          <div class="pick-head">
-            <div>
-              <h2>TUN全局接管 <span class="pick-hint">独立引擎 · 与出口内核解耦</span></h2>
-              <p class="hint">把系统全部流量抓进虚拟网卡，按统一规则分流：DIRECT直连 / PROXY交给当前出口内核 / BLOCK丢弃。
-                需要管理员权限与wintun.dll；未启用时原有PAC与系统代理模式完全不受影响。
-                换出口内核时端点（127.0.0.1:17890）不变，TUN网卡不重建。</p>
-            </div>
-            <div id="tun-badge"></div>
-          </div>
-          <div id="tun-status" class="tun-status"></div>
-          <div class="btns">
-            <button onclick="tunPreflight()">预检</button>
-            <button class="btn-primary" onclick="tunEnable(true)">启用TUN</button>
-            <button onclick="tunEnable(false)">关闭TUN</button>
-            <button onclick="tunAdapters()">适配器矩阵</button>
-            <button onclick="tunRecover()">清理上次残留</button>
-          </div>
-          <p class="hint" id="tun-note"></p>
-          <pre id="tun-out" class="raw" style="display:none"></pre>
-          <div class="table-wrap"><table id="tun-matrix" class="matrix-table"></table></div>
-        </div>
-
         <div class="card" id="pipeline-card">
           <h2>当前运行链路 <span class="chain-live">每3秒刷新</span></h2>
           <div id="pipeline-chain" class="chain-text">读取中…</div>

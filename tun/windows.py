@@ -176,6 +176,42 @@ def default_v4_routes():
     return routes
 
 
+def default_routes(version=4):
+    """默认路由（含网关、接口、metric），v4 与 v6 分开取。只读。"""
+    if version == 4:
+        return default_v4_routes()
+    rc, out = powershell(
+        "Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | "
+        "ForEach-Object {$_.NextHop + '|' + $_.InterfaceAlias + '|' + $_.RouteMetric}")
+    routes = []
+    if rc != 0:
+        return routes
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.strip().split("|")]
+        if len(parts) == 3 and parts[0]:
+            try:
+                routes.append({"gateway": parts[0], "interface": parts[1],
+                               "metric": int(parts[2])})
+            except ValueError:
+                continue
+    return routes
+
+
+def routes_on_interface(alias):
+    """某块网卡上的全部路由前缀（v4+v6），用于确认 TUN 加的路由已经撤掉。只读。"""
+    rc, out = powershell(
+        f"Get-NetRoute -InterfaceAlias '{alias}' -ErrorAction SilentlyContinue | "
+        f"ForEach-Object {{$_.DestinationPrefix + '|' + $_.NextHop}}")
+    if rc != 0:
+        return None            # 读不到要如实返回 None，不能当成「没有残留」
+    items = []
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.strip().split("|")]
+        if len(parts) == 2 and parts[0]:
+            items.append({"prefix": parts[0], "next_hop": parts[1]})
+    return items
+
+
 def dns_servers(adapter_name):
     """某个网卡上配置的DNS服务器（只在启用前记录一次，用来说明自己没动过DNS）。"""
     rc, out = powershell(

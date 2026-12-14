@@ -1,0 +1,454 @@
+"""运行可靠性回归：失败路径、回滚、出口健康、路由恢复、端点与规则映射。
+
+这一批用例全部针对「出错时会发生什么」，不重复正常路径。
+不启真进程、不碰真注册表；管理器用假探针与假 spawn。
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import adapters  # noqa: E402
+import core  # noqa: E402
+import rules  # noqa: E402
+from tun import config_builder as cb  # noqa: E402
+from tun import manager as manager_mod  # noqa: E402
+from tun.manager import TunManager  # noqa: E402
+
+_REAL_WAIT_PORT_OPEN = core.Core._wait_port_open
+
+
+class Probe:
+    def __init__(self, admin=True, wintun=True, listening=(17890,), adapter=False):
+        self.admin = admin
+        self.wintun = "/fake/wintun.dll" if wintun else ""
+        self.listening = set(listening)
+        self.adapter = adapter
+        self.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 45}]
+        self.routes_v6 = [{"gateway": "fe80::1", "interface": "WLAN", "metric": 256}]
+        self.tun_routes = [{"prefix": "0.0.0.0/1", "next_hop": "172.19.0.2"}]
+        self.disabled = []
+        self.disable_fails = False
+
+    def is_admin(self):
+        return self.admin
+
+    def wintun_dll(self, *dirs):
+        return self.wintun
+
+    def port_listening(self, port, host="127.0.0.1", timeout=0.4):
+        return int(port) in self.listening
+
+    def adapter_exists(self, name):
+        return self.adapter
+
+    def adapter_has_address(self, name, address):
+        return self.adapter
+
+    def wait_adapter(self, name, want_up=True, address="", timeout=12.0):
+        if want_up:
+            return self.adapter, 0.1, ("up" if self.adapter else "")
+        return not self.adapter, 0.1, ("" if not self.adapter else "exists")
+
+    def default_v4_routes(self):
+        return list(self.routes)
+
+    def default_routes(self, version=4):
+        return list(self.routes) if version == 4 else list(self.routes_v6)
+
+    def routes_on_interface(self, alias):
+        return list(self.tun_routes) if self.adapter else []
+
+    def active_adapter(self):
+        return "WLAN"
+
+    def dns_servers(self, name):
+        return ["223.5.5.5"]
+
+    def wintun_service_state(self):
+        return {"status": "Running", "start_type": "Manual", "detail": "Running（Manual）"}
+
+    def disable_adapter(self, name):
+        self.disabled.append(name)
+        if self.disable_fails:
+            return False, "拒绝访问"
+        self.adapter = False
+        return True, "ok"
+
+
+class FakeProc:
+    def __init__(self, pid):
+        self.pid = pid
+        self._log_fp = None
+
+
+def ctx(tun=None, outlet=None):
+    rs = rules.build_rule_set({"use_builtin_rules": True}, outlet_procs=["sing-box.exe"])
+    return {"tun": tun or {}, "rule_set": rs,
+            "outlet": outlet or {"type": "socks", "host": "127.0.0.1", "port": 17890},
+            "udp_capable": True, "warnings": [], "outlet_preset": "singbox",
+            "outlet_label": "sing-box",
+            "engine": {"exe": str(ROOT / "kernels" / "singbox" / "sing-box.exe"),
+                       "work_dir": str(ROOT / "kernels" / "singbox")}}
+
+
+class ManagerCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tunrel-"))
+        self.probe = Probe()
+        self.spawned = []
+        self.killed = set()
+
+        def spawn(cmd, cwd):
+            self.probe.adapter = True
+            p = FakeProc(pid=5000 + len(self.spawned))
+            self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
+            return p
+
+        self.m = TunManager(self.tmp, probe=self.probe, spawn=spawn)
+        for patcher in (
+            mock.patch.object(manager_mod, "_proc_alive",
+                              side_effect=lambda pid: bool(pid) and any(
+                                  s["pid"] == pid for s in self.spawned) and int(pid) not in self.killed),
+            mock.patch.object(manager_mod, "engine_version", return_value=("1.13.13", (1, 13, 13))),
+            mock.patch.object(TunManager, "check_config", return_value=(True, "ok")),
+            mock.patch.object(manager_mod.subprocess, "run",
+                              side_effect=self._fake_run),
+            mock.patch.object(manager_mod.time, "sleep", return_value=None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _fake_run(self, cmd, **kw):
+        try:
+            if cmd and str(cmd[0]).lower().endswith("taskkill") and not getattr(self, "kill_fails", False):
+                self.killed.add(int(cmd[cmd.index("/PID") + 1]))
+        except Exception:
+            pass
+        return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class TestStopFailures(ManagerCase):
+    def test_kill_failure_keeps_state_degraded_and_skips_adapter_disable(self):
+        self.m.start(ctx())
+        self.kill_fails = True                       # taskkill 不起作用
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("未能终止" in p for p in r["problems"]), r["problems"])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.probe.disabled, [])    # 进程还在就别去禁用它的网卡
+        self.assertIsNotNone(self.m.st["pid"])       # 保留 pid 供下次再杀
+
+    def test_kill_exception_is_reported(self):
+        self.m.start(ctx())
+        with mock.patch.object(manager_mod.subprocess, "run", side_effect=OSError("denied")):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.m.st["state"], "degraded")
+
+    def test_adapter_gone_but_process_alive_still_fails(self):
+        self.m.start(ctx())
+        self.kill_fails = True
+        self.probe.adapter = False                   # 网卡没了，但进程还活着
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("未能终止" in p for p in r["problems"]))
+
+    def test_leftover_tun_routes_block_success(self):
+        self.m.start(ctx())
+        self.probe.adapter = True                    # 进程退出、网卡还在 → 路由也还在
+        self.probe.disable_fails = True
+        self.probe.tun_routes = [{"prefix": "0.0.0.0/1", "next_hop": "172.19.0.2"}]
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("路由仍残留" in p or "网卡" in p for p in r["problems"]), r["problems"])
+
+    def test_default_route_gateway_change_is_detected(self):
+        self.m.start(ctx())
+        self.probe.adapter = False
+        self.probe.routes = [{"gateway": "10.23.0.99", "interface": "10.23.2.143", "metric": 45}]
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("IPv4 默认路由" in p for p in r["problems"]))
+
+    def test_default_route_v6_change_is_detected(self):
+        self.m.start(ctx())
+        self.probe.adapter = False
+        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "WLAN", "metric": 256}]
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("IPv6 默认路由" in p for p in r["problems"]))
+
+    def test_unreadable_routes_is_not_success(self):
+        self.m.start(ctx())
+        self.probe.adapter = False
+        with mock.patch.object(Probe, "routes_on_interface", return_value=None):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("无法确认" in p for p in r["problems"]))
+
+
+class CoreHarness(unittest.TestCase):
+    MINIMAL = {
+        "version": 1,
+        "service": {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+                    "auth_enabled": False, "auth_token": ""},
+        "proxy": {"unified_port": 17890, "scope": "none", "browsers": [],
+                  "objects": [], "active_objects": []},
+        "kernels": [
+            {"id": "singbox", "label": "sing-box", "exe": "kernels\\singbox\\sing-box.exe",
+             "args_template": "run -c {config}", "port": 17890,
+             "config_path": "kernels\\singbox\\config.json", "work_dir": "kernels\\singbox",
+             "port_path": "", "protocol": "mixed", "prepare_commands": []},
+            {"id": "xray", "label": "Xray", "exe": "kernels\\xray\\xray.exe",
+             "args_template": "-c {config}", "port": 17890,
+             "config_path": "kernels\\xray\\config.json", "work_dir": "kernels\\xray",
+             "port_path": "", "protocol": "http", "prepare_commands": []},
+        ],
+        "sources": [], "templates": [], "update": {"min_size": 64, "max_size": 2097152},
+    }
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tunrelcore-"))
+        self.saved = {n: getattr(core, n) for n in
+                      ("RUNTIME", "ACTIVE", "RUN", "STAGING", "SNAPSHOTS",
+                       "STATE_PATH", "LOG_PATH", "KERNEL_LOG", "CONFIG_PATH")}
+        rt = self.tmp / "runtime"
+        for sub in ("active", "run", "staging", "snapshots"):
+            (rt / sub).mkdir(parents=True, exist_ok=True)
+        core.RUNTIME = rt
+        core.ACTIVE = rt / "active"
+        core.RUN = rt / "run"
+        core.STAGING = rt / "staging"
+        core.SNAPSHOTS = rt / "snapshots"
+        core.STATE_PATH = rt / "state.json"
+        core.LOG_PATH = rt / "panel.log"
+        core.KERNEL_LOG = rt / "kernel.log"
+        core.CONFIG_PATH = self.tmp / "config.json"
+        core.CONFIG_PATH.write_text(json.dumps(self.MINIMAL, ensure_ascii=False), encoding="utf-8")
+        self.probe = Probe()
+        self._real_stop = core.Core.stop          # 打桩前抓住真实实现
+        for patcher in (
+            mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 999, "port": 17890}),
+            mock.patch.object(core.Core, "stop", return_value={"ok": True}),
+            mock.patch.object(core.Core, "stop_kernel_only", return_value={"ok": True}),
+            mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)),
+            mock.patch.object(core.Core, "_wait_port_open", staticmethod(lambda port, timeout=12.0: True)),
+            mock.patch.object(core.Core, "_probe_endpoint", return_value="socks"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(core, n, v)
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make(self):
+        c = core.Core()
+        if c.tun is not None:
+            c.tun.probe = self.probe
+        return c
+
+
+class TestStartRollback(CoreHarness):
+    def test_static_preflight_failure_changes_nothing(self):
+        c = self.make()
+        c.tun.probe = Probe(admin=False)
+        before = core.CONFIG_PATH.read_text(encoding="utf-8")
+        with mock.patch.object(core.Core, "start") as start_mock:
+            ctxd = c.tun_ctx(ensure_kernel=True)
+        self.assertFalse(ctxd.get("ok"))
+        self.assertEqual(ctxd.get("phase"), "preflight")
+        self.assertFalse(start_mock.called)                      # 没起内核
+        self.assertFalse(c.st.get("system_proxy_modified"))      # 没动系统代理
+        self.assertEqual(core.CONFIG_PATH.read_text(encoding="utf-8"), before)
+
+    def test_outlet_phase_failure_rolls_back_started_kernel(self):
+        c = self.make()
+        c.tun.probe = Probe(listening=())                        # 端口始终不通
+        with mock.patch.object(core.Core, "port_open",
+                               staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "_resolve_outlet_endpoint",
+                                  return_value=(None, "端口没通，候选也没一个能握手")), \
+                mock.patch.object(core.Core, "stop_kernel_only") as stop_only:
+            ctxd = c.tun_ctx(ensure_kernel=True)
+        self.assertFalse(ctxd.get("ok"))
+        self.assertEqual(ctxd.get("phase"), "outlet")
+        self.assertTrue(stop_only.called)                        # 自己起的自己收
+        self.assertTrue(any("已停掉" in x for x in ctxd.get("rolled_back") or []))
+
+    def test_proxy_restore_is_undone_when_engine_fails(self):
+        c = self.make()
+        c.st["system_proxy_modified"] = True
+        c.st["proxy_original"] = {"enable": 1, "server": "127.0.0.1:8080", "autoconfig": ""}
+        c._save_state()
+        c.tun = mock.Mock()
+        c.tun.preflight_static.return_value = {"ok": True, "checks": [], "failed": []}
+        c.tun.st = {"state": "off"}
+        with mock.patch.object(core.Core, "_resolve_outlet_endpoint",
+                               return_value=({"type": "socks", "host": "127.0.0.1", "port": 17890}, "")):
+            ctxd = c.tun_ctx(ensure_kernel=True)
+        self.assertTrue(ctxd.get("ok"), ctxd.get("error"))
+        self.assertFalse(c.st.get("system_proxy_modified"))       # 进 TUN 前已还原
+        c._tun_rollback(ctxd["_rollback"], "模拟引擎启动失败")
+        self.assertTrue(c.st.get("system_proxy_modified"))        # 回滚后恢复原状
+        self.assertEqual(c.st["proxy_original"]["server"], "127.0.0.1:8080")
+
+    def test_failure_before_proxy_touch_does_not_restore_it(self):
+        c = self.make()
+        c.st["system_proxy_modified"] = True
+        c._save_state()
+        c.tun.probe = Probe(listening=())
+        with mock.patch.object(core.Core, "_resolve_outlet_endpoint",
+                               return_value=(None, "端口没通，候选也没一个能握手")):
+            c.tun_ctx(ensure_kernel=True)
+        self.assertTrue(c.st.get("system_proxy_modified"))        # 失败发生在还原之前，原值不动
+
+
+class TestStopGuard(CoreHarness):
+    def test_core_stop_aborts_when_tun_cannot_close(self):
+        c = self.make()
+        c.tun = mock.Mock()
+        c.tun.st = {"state": "running", "pid": 4242}
+        c.tun.stop.return_value = {"ok": False, "problems": ["引擎进程未能终止"]}
+        with mock.patch.object(core.Core, "_kill_owned") as kill:
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertFalse(kill.called)                             # 出口内核不能被关
+        self.assertIn("未能终止", r["error"])
+
+    def test_set_active_objects_cancel_tun_failure_keeps_selection(self):
+        c = self.make()
+        c.config["proxy"]["active_objects"] = ["tun"]
+        c.tun = mock.Mock()
+        c.tun.st = {"state": "running"}
+        c.tun.stop.return_value = {"ok": False, "problems": ["网卡残留"]}
+        r = c.set_active_objects([])
+        self.assertFalse(r["ok"])
+        self.assertEqual(c.config["proxy"]["active_objects"], ["tun"])
+
+    def test_tun_flag_syncs_only_on_success(self):
+        c = self.make()
+        c.config["tun"]["enabled"] = True
+        c.tun = mock.Mock()
+        c.tun.stop.return_value = {"ok": True}
+        c.tun_stop("测试")
+        self.assertFalse(c.config["tun"]["enabled"])
+        c.config["tun"]["enabled"] = True
+        c.tun.stop.return_value = {"ok": False, "problems": ["杀不掉"]}
+        c.tun_stop("测试")
+        self.assertTrue(c.config["tun"]["enabled"])                # 没关掉就别谎报
+
+    def test_outlet_dead_marks_degraded_and_triggers_stop(self):
+        c = self.make()
+        c.tun = mock.Mock()
+        c.tun.status.return_value = {"state": "running", "pid": 4242,
+                                     "outlet": {"type": "socks", "port": 17890},
+                                     "warnings": []}
+        c.tun.st = {"state": "running", "pid": 4242}
+        c.st["kernel_pid"] = None                                  # 出口内核已死
+        c._adapter = lambda *a, **k: None
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "tun_stop", return_value={"ok": True}) as ts, \
+                mock.patch.object(core.Core, "tun_rule_set", return_value={"rules": [], "warnings": []}):
+            st = c.tun_status(force=True)
+            import time as _t
+            _t.sleep(0.2)
+        self.assertEqual(st["state"], "degraded")
+        self.assertFalse(st["outlet_health"]["kernel_alive"])
+        self.assertTrue(ts.called)                                 # 出口不可用 → 关 TUN
+
+
+class TestAdapterEndpoints(unittest.TestCase):
+    def test_xray_prefers_its_real_socks_port(self):
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        preset = next(k for k in cfg["kernels"] if k["id"] == "xray")
+        a = adapters.KernelAdapter(preset)
+        cands = a.inbound_candidates(str(ROOT / "kernels" / "xray" / "config.json"))
+        ports = {c["port"]: c["type"] for c in cands}
+        self.assertEqual(ports.get(1080), "socks")      # 原始 socks 入站仍在
+        self.assertEqual(ports.get(17890), "http")      # 被改写的是 http 入站
+        self.assertNotEqual(ports.get(17890), "socks")  # 不能把 17890 当 socks
+
+    def test_every_kernel_exposes_at_least_one_candidate(self):
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        for preset in cfg["kernels"]:
+            a = adapters.KernelAdapter(preset)
+            cands = a.inbound_candidates("")
+            self.assertTrue(cands, preset["id"])
+            self.assertTrue(all(c["type"] in ("socks", "http") for c in cands), preset["id"])
+
+    def test_clash_yaml_does_not_mistake_proxy_port_for_inbound(self):
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        preset = next(k for k in cfg["kernels"] if k["id"] == "clash-meta")
+        a = adapters.KernelAdapter(preset)
+        cands = a.inbound_candidates(str(ROOT / "kernels" / "clash-meta" / "config.yaml"))
+        ports = [c["port"] for c in cands]
+        self.assertIn(7890, ports)
+        self.assertNotIn(24667, ports)                  # 那是节点端口，不是入站
+
+
+class TestUdpPolicy(unittest.TestCase):
+    def test_three_states(self):
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        def adapter(kid):
+            return adapters.KernelAdapter(next(k for k in cfg["kernels"] if k["id"] == kid))
+        self.assertEqual(adapter("singbox").udp_policy("auto")[0], "auto")      # 已验证可用
+        self.assertEqual(adapter("naiveproxy").udp_policy("auto")[0], "block")  # 明确不支持
+        self.assertEqual(adapter("hysteria2").udp_policy("auto")[0], "auto")    # 未验证 → auto + 提示
+        self.assertIn("未验证", adapter("hysteria2").udp_policy("auto")[1])
+
+    def test_block_really_rejects_udp(self):
+        rs = rules.build_rule_set({"use_builtin_rules": True}, outlet_procs=["sing-box.exe"])
+        cfg = cb.build(rs, {"udp": "block"}, {"type": "socks", "host": "127.0.0.1", "port": 17890})
+        self.assertEqual(cfg["route"]["rules"][-1], {"network": ["udp"], "action": "reject"})
+        auto = cb.build(rs, {"udp": "auto"}, {"type": "socks", "host": "127.0.0.1", "port": 17890})
+        self.assertNotIn({"network": ["udp"], "action": "reject"}, auto["route"]["rules"])
+
+    def test_describe_states_the_effective_policy(self):
+        rs = rules.build_rule_set({"use_builtin_rules": True})
+        notes = cb.describe(rs, {"udp": "block"}, {"type": "socks", "host": "127.0.0.1", "port": 17890})
+        self.assertTrue(any("显式拒绝" in n for n in notes))
+        notes2 = cb.describe(rs, {"udp": "auto"}, {"type": "socks", "host": "127.0.0.1", "port": 17890},
+                             udp_capable=None)
+        self.assertTrue(any("未验证" in n for n in notes2))
+
+
+class TestDnsMapping(unittest.TestCase):
+    def test_keyword_is_mapped_into_dns_rules(self):
+        rs = rules.build_rule_set({"use_builtin_rules": False, "rules": [
+            {"action": "direct", "domain_keyword": ["intranet"]}]})
+        cfg = cb.build(rs, {}, {"type": "socks", "host": "127.0.0.1", "port": 17890})
+        self.assertTrue(any(r.get("domain_keyword") == ["intranet"] for r in cfg["dns"]["rules"]))
+
+    def test_unmappable_fields_are_reported(self):
+        rs = rules.build_rule_set({"use_builtin_rules": False, "rules": [
+            {"action": "direct", "ip_cidr": ["10.0.0.0/8"], "port": [8080]}]})
+        notes = cb.dns_mapping_notes(rs)
+        self.assertTrue(notes)
+        self.assertIn("ip_cidr", notes[0])
+        self.assertIn("只影响连接", notes[0])
+
+    def test_private_network_switch_is_honoured(self):
+        on = rules.build_rule_set({"use_builtin_rules": False, "exclude_private_networks": True})
+        off = rules.build_rule_set({"use_builtin_rules": False, "exclude_private_networks": False})
+        self.assertTrue(any(r["id"] == "exclude-private" for r in on["rules"]))
+        self.assertFalse(any(r["id"] == "exclude-private" for r in off["rules"]))
+        self.assertTrue(any(r["id"] == "exclude-loopback" for r in off["rules"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
