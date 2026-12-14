@@ -193,42 +193,71 @@ def to_route_rules(rule_set, tun):
 
 
 def to_dns_block(rule_set, tun, outlet):
-    """DNS走同一份规则：直连域名的解析走本地DNS，其余走经代理的远端DNS。"""
+    """DNS 跟路由用同一份规则，但两种默认策略的取向相反：
+
+    - 默认走代理（白名单直连）：直连域名用本地 DNS 拿真 IP，其余一律给假地址，
+      让被代理的流量按域名出节点；
+    - 默认直连（黑名单代理，2026-12-14 起本机采用）：只有「要代理的域名」才给假地址
+      （节点侧解析），其余域名直接问本地 DNS 拿真 IP——国内站不该为了一次解析
+      绕一圈代理，也不该在本地 DNS 里拿到 198.18 的假地址。
+    """
     local = {"tag": "local-dns", "type": "udp", "server": tun["dns_local"]}
     remote = {"tag": "remote-dns", "type": tun.get("dns_remote_type") or "tls",
               "server": tun["dns_remote"]}
+    policy = str(rule_set.get("default_policy") or tun["default_policy"] or "proxy").lower()
+    want = "proxy" if policy == "direct" else "direct"   # 需要单独挑出来的那一侧
     dns_rules = []
-    direct_suffix, direct_domain, direct_keyword = [], [], []
+    suffixes, domains, keywords = [], [], []
     for r in rule_set.get("rules", []):
-        if not r.get("enabled", True) or r.get("action") != "direct":
+        if not r.get("enabled", True) or r.get("action") != want:
             continue
-        direct_suffix += _list(r.get("domain_suffix"))
-        direct_domain += _list(r.get("domain"))
-        direct_keyword += _list(r.get("domain_keyword"))
-    if direct_suffix:
-        dns_rules.append({"domain_suffix": direct_suffix, "server": "local-dns"})
-    if direct_domain:
-        dns_rules.append({"domain": direct_domain, "server": "local-dns"})
-    if direct_keyword:
-        dns_rules.append({"domain_keyword": direct_keyword, "server": "local-dns"})
+        suffixes += _list(r.get("domain_suffix"))
+        domains += _list(r.get("domain"))
+        keywords += _list(r.get("domain_keyword"))
     block = list(_list(tun.get("dns_block") or []))
-    if block:
-        dns_rules.append({"domain_suffix": block, "action": "reject"})
+
     fake = None
     if tun.get("fakeip", True):
         fake = {"tag": "fakeip", "type": "fakeip",
                 "inet4_range": tun.get("fakeip_v4") or "198.18.0.0/15"}
         if tun.get("ipv6"):
             fake["inet6_range"] = tun.get("fakeip_v6") or "2001:2::/48"
-        # 直连域名先走 local-dns（要真实 IP 才能直连），其余 A/AAAA 一律给假地址，
-        # 这样被代理的流量一定是「按域名」出去的，节点侧解析、节点侧决定 IP。
-        dns_rules = dns_rules + [{"query_type": ["A", "AAAA"], "server": "fakeip"}]
+
+    if policy == "direct":
+        # 黑名单：只有代理域名吃假地址，其余走本地 DNS（拿真 IP 直连）
+        fake_server = "fakeip" if fake else "remote-dns"
+        if suffixes:
+            dns_rules.append({"domain_suffix": suffixes, "server": fake_server})
+        if domains:
+            dns_rules.append({"domain": domains, "server": fake_server})
+        if keywords:
+            dns_rules.append({"domain_keyword": keywords, "server": fake_server})
+        if block:
+            dns_rules.append({"domain_suffix": block, "action": "reject"})
+        if fake:
+            dns_rules.append({"query_type": ["A", "AAAA"], "server": "local-dns"})
+        final = "local-dns"
+    else:
+        if suffixes:
+            dns_rules.append({"domain_suffix": suffixes, "server": "local-dns"})
+        if domains:
+            dns_rules.append({"domain": domains, "server": "local-dns"})
+        if keywords:
+            dns_rules.append({"domain_keyword": keywords, "server": "local-dns"})
+        if block:
+            dns_rules.append({"domain_suffix": block, "action": "reject"})
+        if fake:
+            # 直连域名先走 local-dns（要真实 IP 才能直连），其余 A/AAAA 一律给假地址，
+            # 这样被代理的流量一定是「按域名」出去的，节点侧解析、节点侧决定 IP。
+            dns_rules.append({"query_type": ["A", "AAAA"], "server": "fakeip"})
+        final = "remote-dns"
+
     servers = [local, remote] + ([fake] if fake else [])
     out_type = "socks" if outlet["type"] == "socks" else "http"
     dns = {
         "servers": servers,
         "rules": dns_rules,
-        "final": "remote-dns",
+        "final": final,
         "independent_cache": bool(fake),
         "strategy": "ipv4_only" if not tun.get("ipv6") else "prefer_ipv4",
     }

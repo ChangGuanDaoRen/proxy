@@ -167,6 +167,36 @@ class TestStructure(unittest.TestCase):
         self.assertEqual(r["server"], "local-dns")
         self.assertTrue(any(".baidu.com" in s for s in r["domain_suffix"]))
 
+    def test_blacklist_mode_dns_and_final(self):
+        """默认直连（黑名单代理）：只有代理域名吃假地址，其余问本地 DNS，兜底直连。"""
+        rs = rules.build_rule_set({"use_builtin_rules": True, "default_policy": "direct"},
+                                  outlet_procs=["sing-box.exe"])
+        cfg = cb.build(rs, {}, OUTLET)
+        self.assertEqual(cfg["route"]["final"], "direct")
+        self.assertEqual(cfg["dns"]["final"], "local-dns")
+        dns_rules = cfg["dns"]["rules"]
+        self.assertEqual(dns_rules[0]["server"], "fakeip")
+        self.assertTrue(any(".google.com" in x for x in dns_rules[0]["domain_suffix"]),
+                        "代理域名必须走假地址（节点侧解析）")
+        self.assertEqual(dns_rules[-1], {"query_type": ["A", "AAAA"], "server": "local-dns"})
+        # 国内域名表在这种模式下不该再出现在 DNS 规则里（默认就是直连）
+        self.assertFalse(any(".baidu.com" in x for r in dns_rules
+                             for x in (r.get("domain_suffix") or [])))
+
+    def test_blacklist_mode_routing(self):
+        """黑名单：未知域名/未知 IP 默认直连；列出来的境外域名走代理。"""
+        rs = rules.build_rule_set({"use_builtin_rules": True, "default_policy": "direct"},
+                                  outlet_procs=["sing-box.exe"])
+        policy = rs["default_policy"]
+        self.assertEqual(rules.match(rs["rules"], {"domain": "unknown-site.example", "port": 443},
+                                     policy)["action"], "direct")
+        self.assertEqual(rules.match(rs["rules"], {"ip": "203.0.113.9", "port": 8080},
+                                     policy)["action"], "direct")
+        self.assertEqual(rules.match(rs["rules"], {"domain": "www.google.com", "port": 443},
+                                     policy)["action"], "proxy")
+        self.assertEqual(rules.match(rs["rules"], {"domain": "www.youtube.com", "port": 443},
+                                     policy)["action"], "proxy")
+
     def test_ipv6_taken_over_by_default(self):
         """2026-12-14 起默认接管 IPv6：v4 与 v6 两个地址都挂在 TUN 上。"""
         cfg = build()
@@ -236,6 +266,12 @@ class TestOfficialCheck(unittest.TestCase):
         for tun_cfg in cases:
             rc, out = self._check(build(tun_cfg))
             self.assertEqual(rc, 0, f"{tun_cfg} 被官方校验器拒绝：{out}")
+
+    def test_blacklist_policy_passes(self):
+        rs = rules.build_rule_set({"use_builtin_rules": True, "default_policy": "direct"},
+                                  outlet_procs=["sing-box.exe"])
+        rc, out = self._check(cb.build(rs, {}, OUTLET))
+        self.assertEqual(rc, 0, out)
 
     def test_http_outlet_passes(self):
         rc, out = self._check(build(outlet={"type": "http", "host": "127.0.0.1",

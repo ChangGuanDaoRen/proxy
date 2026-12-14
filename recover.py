@@ -130,6 +130,21 @@ def main():
     if not wait_port(UNIFIED_PORT, 30):
         log(f"统一端口 {UNIFIED_PORT} 仍未监听")
         return 4
+    # 3) TUN 接管：config 里 tun.enabled 为真就让它起来（开机自启要的是「一直开着」）。
+    #    需要管理员令牌：本脚本若由「最高权限」计划任务拉起，面板会继承提权。
+    try:
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        want_tun = bool((cfg.get("tun") or {}).get("enabled"))
+    except Exception as e:  # noqa: BLE001
+        want_tun = False
+        log(f"读 config.json 失败，跳过 TUN：{type(e).__name__}: {e}")
+    if want_tun:
+        try:
+            r = action("tun.enable", {"on": True})
+            log(f"tun.enable -> ok={r.get('ok')} state={r.get('state')} pid={r.get('pid')}"
+                + (f" error={r.get('error')}" if r.get("error") else ""))
+        except Exception as e:  # noqa: BLE001
+            log(f"tun.enable 失败：{type(e).__name__}: {e}")
     # 4) 出口自检
     bad = 0
     for host, path in (("www.google.com", "/generate_204"), ("chatgpt.com", "/")):
