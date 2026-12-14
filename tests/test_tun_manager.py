@@ -259,24 +259,37 @@ class TestSwitchAndRecover(TunCase):
 
     def test_switch_same_type_is_noop(self):
         self.m.start(ctx())
-        r = self.m.switch_outlet("socks")
+        # 必须打桩：本机可能真有一个 TUN 引擎在 9091 上跑，不打桩就会去改真引擎的 selector
+        with mock.patch.object(TunManager, "_api", side_effect=ConnectionError("no api")):
+            r = self.m.switch_outlet("socks")
         self.assertTrue(r["ok"])
         self.assertFalse(r["changed"])
 
     def test_switch_api_down_without_restart_gives_hint(self):
         self.m.start(ctx())
-        r = self.m.switch_outlet("http")
+        with mock.patch.object(TunManager, "_api", side_effect=ConnectionError("no api")):
+            r = self.m.switch_outlet("http")
         self.assertFalse(r["ok"])
         self.assertIn("受控重启", r.get("hint", ""))
 
     def test_switch_api_down_with_restart(self):
         self.m.start(ctx())
         # 受控重启用的是新出口端点（core.tun_outlet_sync就是这样构造ctx的）
-        r = self.m.switch_outlet("http", restart=True,
-                                 ctx=ctx(outlet={"type": "http", "host": "127.0.0.1",
-                                                 "port": 17890}))
+        with mock.patch.object(TunManager, "_api", side_effect=ConnectionError("no api")):
+            r = self.m.switch_outlet("http", restart=True,
+                                     ctx=ctx(outlet={"type": "http", "host": "127.0.0.1",
+                                                     "port": 17890}))
         self.assertTrue(r["ok"], r.get("error"))
         self.assertEqual(self.m.st["outlet"]["type"], "http")
+
+    def test_switch_refuses_when_engine_process_gone(self):
+        self.m.start(ctx())
+        self.spawned.clear()          # 引擎进程消失，但状态文件还写着 running
+        with mock.patch.object(TunManager, "_api") as api:
+            r = self.m.switch_outlet("http")
+        self.assertFalse(r["ok"])
+        self.assertIn("已不存在", r["error"])
+        self.assertFalse(api.called)  # 绝不能去碰 9091 上别人的引擎
 
     def test_switch_via_api(self):
         self.m.start(ctx())

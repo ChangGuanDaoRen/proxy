@@ -3003,8 +3003,32 @@ class Core:
             return None
         return adapter_mod.KernelAdapter(preset, core=self)
 
+    def _outlet_process_names(self, adapter=None):
+        """该被排除在 TUN 之外的进程名：所有内核预设 + 当前内核 + TUN 引擎。
+
+        为什么要把「所有预设」都列上：只写当前内核的话，热切换内核后这条规则就过期了，
+        新内核自己连节点的流量会回进 TUN，形成路由循环（2026-12-14 实测踩到：
+        从 clash.meta 切到 sing-box 后，旧规则还留着 clash.meta 的进程名）。
+        """
+        names = []
+        for k in self.config.get("kernels") or []:
+            exe = str(k.get("exe") or "").replace("\\", "/").rstrip("/").split("/")[-1]
+            if exe:
+                names.append(exe)
+        if adapter is not None:
+            names += adapter.outbound_process_names()
+        engine = str(resolve_path(self.tun_cfg().get("exe")) or "")
+        engine_name = engine.replace("\\", "/").rstrip("/").split("/")[-1]
+        if engine_name:
+            names.append(engine_name)
+        out = []
+        for n in names:
+            if n and n.lower() not in [x.lower() for x in out]:
+                out.append(n)
+        return out
+
     def tun_rule_set(self, adapter=None):
-        procs = adapter.outbound_process_names() if adapter is not None else []
+        procs = self._outlet_process_names(adapter)
         return rule_mod.build_rule_set(self.tun_cfg(), outlet_procs=procs)
 
     def tun_ctx(self, preset_id=None, ensure_kernel=True):

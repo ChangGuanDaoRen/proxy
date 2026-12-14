@@ -407,6 +407,10 @@ class TunManager:
         """
         if self.st.get("state") != "running":
             return {"ok": False, "error": "TUN未运行，无需切换出口"}
+        # 状态说 running 还不够：进程可能已经没了（或被别的实例顶掉），
+        # 这时去 9091 改 selector 会改到别人的引擎上（单测里真踩到过）。
+        if self.st.get("pid") and not _proc_alive(self.st.get("pid")):
+            return {"ok": False, "error": "TUN引擎进程已不存在，先重新启用再切换出口"}
         tag = cb.selector_tag(kind)
         cur = (self.st.get("outlet") or {}).get("type")
         if cur == ("socks" if tag == cb.SOCKS_TAG else "http"):
