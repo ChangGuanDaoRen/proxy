@@ -3340,7 +3340,7 @@ class Core:
         st["settings"] = {k: tun.get(k) for k in (
             "engine", "address", "interface_name", "mtu", "stack", "auto_route",
             "strict_route", "dns_hijack", "ipv6", "udp", "dns_local", "dns_remote",
-            "dns_remote_type",
+            "dns_remote_type", "fakeip", "fakeip_v4", "fakeip_v6",
             "api_port", "default_policy", "use_builtin_rules")}
         adapter = self._adapter()
         if adapter is not None:

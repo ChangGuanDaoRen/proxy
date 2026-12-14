@@ -128,6 +128,8 @@ API动作（`POST /api/action`）：
 | `auto_route` | 自动加路由 | 关掉后TUN不再接管默认流量，需要你自己写路由 |
 | `strict_route` | 更严格的防泄漏 | 需要时再开，开错会导致本机回环/内网异常 |
 | `dns_hijack` | 劫持53端口并走规则选DNS | 关掉后应用自带DNS的解析不会按规则走 |
+| `fakeip` | **默认开启**：被代理的域名在DNS层返回假地址（`198.18.0.0/15`，IPv6用`2001:2::/48`），应用连假地址时按真实域名出网，由出口节点解析 | 实测必要性：按本地解析出的IP拨号时，节点会断开（google报SSL EOF），把域名交给节点就正常；关掉后此问题会重现 |
+| `dns_remote_type` | 远端DNS的传输：`tls`（默认，DoT853）、`udp`、`https` | 纯UDP经socks中继时AAAA查询会超时（A正常），DoT两种都正常 |
 | `ipv6` | 是否接管IPv6（**2026-12-14起默认开启**） | 开着时TUN同时挂`172.19.0.1/30`与`fdfe:dcba:9876::1/126`，v6流量也进规则；宿主没有v6出口时，被代理的v6连接会失败，v4不受影响 |
 | `udp` | `auto`或`block` | 出口内核**明确不支持**UDP时（如naiveproxy），本次启用会自动改成`block`并在`warnings`里说明；「未验证」的仍按原值，只提示风险 |
 | `api_port` | 引擎clash_api端口 | 默认9091；**不要设成9090**（节点池占用） |
@@ -197,7 +199,9 @@ UDP 能不能过则完全看它是否支持 SOCKS5 UDP ASSOCIATE，与「它是�
 5. **拦截规则**：加一条`{"action":"block","domain_keyword":["example-block"]}`，请求应立即失败而不是超时；
 6. **DNS**：`nslookup www.google.com`得到的是经代理解析的结果；`nslookup www.baidu.com`走本地DNS；
 7. **IPv6**：`netsh interface ipv6 show addresses name=proxy-tun`里能看到`fdfe:dcba:9876::1`；
-   `curl -6 -s https://ipv6.icanhazip.com`应经出口出网（宿主没有v6出口时这条会失败，属于节点侧问题，不是TUN没接管）；
+   `nslookup www.google.com`应同时给出`198.18.x.x`与`2001:2::x`（fakeip）。
+   **能不能真的走v6出网取决于出口节点有没有v6**：本机实测`ipv6.icanhazip.com`报SSL EOF，
+   而`api64.ipify.org`走v4成功（137.175.82.40）——那是节点侧没有v6，不是TUN没接管；
 8. **局域网**：`ping 192.168.x.x`与`ping 10.23.0.1`仍通；
 9. **热切换**：在「原有内核」页点另一个内核 → TUN状态仍是`running`、`switches`计数 +1（协议变化时）、网卡名与地址不变；
 10. **异常恢复**：任务管理器结束`sing-box.exe` → 面板`tun.status`变`degraded`并给出原因；
