@@ -140,7 +140,25 @@ class TestPacBridge(unittest.TestCase):
         force, domestic = rules.load_pac_domains()
         self.assertIn("google.com", force)
         self.assertIn("baidu.com", domestic)
-        self.assertGreater(len(domestic), 100)
+        # 2026-12-14 扩容：常见国内站点要覆盖到，别只剩几十条
+        self.assertGreaterEqual(len(domestic), 300)
+
+    def test_common_cn_sites_are_direct(self):
+        rs = rules.build_rule_set({"use_builtin_rules": True})
+        samples = ["www.ifeng.com", "news.sina.com.cn", "www.hupu.com", "www.mihoyo.com",
+                   "music.163.com", "www.kugou.com", "www.amap.com", "www.qidian.com",
+                   "www.dxy.cn", "www.tianyancha.com", "www.damai.cn", "www.58.com",
+                   "www.sf-express.com", "www.12306.cn", "cloud.tencent.com"]
+        for host in samples:
+            got = rules.match(rs["rules"], {"domain": host, "port": 443})
+            self.assertEqual(got["action"], "direct", host)
+
+    def test_foreign_sites_still_proxy(self):
+        rs = rules.build_rule_set({"use_builtin_rules": True})
+        for host in ("www.google.com", "github.com", "www.youtube.com",
+                     "openai.com", "v2ex.com"):
+            got = rules.match(rs["rules"], {"domain": host, "port": 443})
+            self.assertEqual(got["action"], "proxy", host)
 
     def test_builtin_rules_from_pac(self):
         rs = rules.builtin_pac_rules()

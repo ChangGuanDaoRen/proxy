@@ -61,7 +61,32 @@ function FindProxyForURL(url, host) {
         // 走代理节点会被上游看到境外机房 IP，账号侧按风险判定直接熔断（现场发生过）。
         "workbuddy.ai": 1, "workbuddy.cn": 1, "codebuddy.cn": 1, "codebuddy.ai": 1,
         "copilot.tencent.com": 1, "tencent.com": 1,
-        "huaweicloud.com": 1, "myhuaweicloud.com": 1
+        "huaweicloud.com": 1, "myhuaweicloud.com": 1,
+        // 2026-12-14 扩容：国内常见站点（门户/视频/电商/支付/云/AI/游戏/CDN 等）
+        "sina.com.cn": 1, "sina.cn": 1, "ifeng.com": 1, "people.com.cn": 1, "xinhuanet.com": 1, "news.cn": 1, "chinanews.com": 1, "cctv.com": 1,
+        "cnr.cn": 1, "gmw.cn": 1, "ce.cn": 1, "10jqka.com.cn": 1, "cls.cn": 1, "wallstreetcn.com": 1, "36kr.com": 1, "huxiu.com": 1,
+        "tmtpost.com": 1, "ithome.com": 1, "cnbeta.com": 1, "mydrivers.com": 1, "pconline.com.cn": 1, "zol.com.cn": 1, "yesky.com": 1, "chinadaily.com.cn": 1,
+        "huanqiu.com": 1, "mgtv.com": 1, "tudou.com": 1, "acfun.cn": 1, "zhanqi.tv": 1, "migu.cn": 1, "wasu.cn": 1, "music.163.com": 1,
+        "y.qq.com": 1, "kugou.com": 1, "kuwo.cn": 1, "xiami.com": 1, "qingting.fm": 1, "ximalaya.com": 1, "lizhi.fm": 1, "suning.com": 1,
+        "vip.com": 1, "dangdang.com": 1, "yhd.com": 1, "gome.com.cn": 1, "kaola.com": 1, "ele.me": 1, "douban.com": 1, "maoyan.com": 1,
+        "taopiaopiao.com": 1, "ly.com": 1, "tuniu.com": 1, "didiglobal.com": 1, "didichuxing.com": 1, "zhuanzhuan.com": 1, "zhaopin.com": 1, "51job.com": 1,
+        "zhipin.com": 1, "lagou.com": 1, "nowcoder.com": 1, "soufun.com": 1, "autohome.com.cn": 1, "yiche.com": 1, "pcauto.com.cn": 1, "meituan.net": 1,
+        "dianping.net": 1, "hupu.com": 1, "178.com": 1, "tianya.cn": 1, "cnblogs.com": 1, "segmentfault.com": 1, "51cto.com": 1, "chinaunix.net": 1,
+        "iteye.com": 1, "tenpay.com": 1, "cmbchina.com": 1, "icbc.com.cn": 1, "ccb.com": 1, "abchina.com": 1, "boc.cn": 1, "bankofchina.com": 1,
+        "psbc.com": 1, "spdb.com.cn": 1, "cib.com.cn": 1, "citicbank.com": 1, "cebbank.com": 1, "pingan.com": 1, "pa18.com": 1, "jrj.com.cn": 1,
+        "chinaunicom.com.cn": 1, "chinatelecom.com.cn": 1, "chinamobile.com": 1, "chinatax.gov.cn": 1, "mps.gov.cn": 1, "customs.gov.cn": 1, "stats.gov.cn": 1, "moe.gov.cn": 1,
+        "most.gov.cn": 1, "nsfc.gov.cn": 1, "xuetangx.com": 1, "baidumap.com": 1, "moji.com": 1, "qcloud.com": 1, "tencentcloud.com": 1, "volcengine.com": 1,
+        "baidubce.com": 1, "jdcloud.com": 1, "ucloud.cn": 1, "qiniu.com": 1, "upyun.com": 1, "myqcloud.com": 1, "weiyun.com": 1, "lanzou.com": 1,
+        "lanzoui.com": 1, "lanzoux.com": 1, "aliyundrive.com": 1, "jianguoyun.com": 1, "123pan.com": 1, "baichuan-ai.com": 1, "minimax.chat": 1, "sensetime.com": 1,
+        "iflytek.com": 1, "netease.com": 1, "mihoyo.com": 1, "yuanshen.com": 1, "17173.com": 1, "gamersky.com": 1, "3dmgame.com": 1, "ali213.net": 1,
+        "perfectworld.com": 1, "changyou.com": 1, "sdo.com": 1, "xunlei.com": 1, "onlinedown.net": 1, "crsky.com": 1, "pcsoft.com.cn": 1, "xiazaiba.com": 1,
+        "duba.net": 1, "360.cn": 1, "quark.cn": 1, "uc.cn": 1, "ucweb.com": 1, "haosou.com": 1, "sm.cn": 1, "yto.net.cn": 1,
+        "yundaex.com": 1, "sto.cn": 1, "ems.com.cn": 1, "deppon.com": 1, "126.net": 1, "zhimg.com": 1, "doubanio.com": 1, "weixinbridge.com": 1,
+        "wxs.qq.com": 1,
+        "360safe.com": 1, "qihoo.com": 1, "snssdk.com": 1, "douyinpic.com": 1, "douyinvod.com": 1, "qidian.com": 1, "jjwxc.net": 1, "zongheng.com": 1,
+        "17k.com": 1, "hongxiu.com": 1, "ciweimao.com": 1, "u17.com": 1, "dmzj.com": 1, "manhuagui.com": 1, "chiphell.com": 1, "kdslife.com": 1,
+        "weather.com.cn": 1, "dongqiudi.com": 1, "dxy.cn": 1, "haodf.com": 1, "chunyuyisheng.com": 1, "qixin.com": 1, "pkulaw.com": 1, "damai.cn": 1,
+        "228.com.cn": 1, "babytree.com": 1, "mama.cn": 1, "jia.com": 1, "to8to.com": 1, "kongfz.com": 1, "meilishuo.com": 1,
     };
     var parts = host.split(".");
     for (var i = 0; i < parts.length - 1; i++) {
