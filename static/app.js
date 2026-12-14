@@ -16,6 +16,7 @@ let PIPELINE = null, PIPELINE_STEP = 3;
 let NODES = null;        // 最近一次 /api/nodes：{ meta, gen, clash_api, nodes[] }
 let NODES_OPEN = false;  // 当前是否停在「节点管理」页（只看这个页的3秒轻刷新）
 let NODES_KERNEL = null; // 最近一次 /api/nodes.kernel：{ running, preset, pid, pool }
+let LAST_BAD_PROXY = "";  // 已经提示过的「外部坏代理已自动关闭」事件时间
 
 const KERNEL_FIELDS = [
   ["id", "ID"], ["label", "名称"], ["exe", "exe路径"],
@@ -269,6 +270,11 @@ async function refreshState() {
     const rawEl = document.getElementById("state-raw");
     if (rawEl) rawEl.textContent = JSON.stringify(s, null, 2);
     PICKS = s.picks || null;
+    const bpf = s.bad_proxy_fixed;
+    if (bpf && bpf.at && bpf.at !== LAST_BAD_PROXY) {
+      LAST_BAD_PROXY = bpf.at;
+      toast("检测到系统代理指向无服务的 " + bpf.server + "，已自动关闭它（否则浏览器会整页报代理错误）");
+    }
     renderRichState(s);
     renderObjects();
     renderKernelPicks(s.picks);

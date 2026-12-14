@@ -944,6 +944,42 @@ class Core:
             self.log(f"系统代理还原失败：{e}")
             return {"ok": False, "error": str(e)}
 
+    def _heal_dead_local_proxy(self):
+        """外部写进来的坏代理自愈：ProxyEnable=1 且指向本机一个没人听的端口 → 关掉它。
+
+        TUN 接管的是网络层，但浏览器在更上层先读系统代理：HKCU 被写成 127.0.0.1:8080
+        这种无服务端口时，浏览器连代理都连不上，根本不会发出流量进 TUN，整页
+        ERR_PROXY_CONNECTION_FAILED（2026-12-14 一天内出现三次，来源不是本项目）。
+        只在「本项目没改过系统代理 + 指向本机端口 + 端口没有监听 + 没配 PAC」时才动手，
+        改完记日志并留一条状态给界面提示。
+        """
+        try:
+            en, sv, ac = self._read_proxy()
+        except Exception:
+            return
+        if int(en or 0) != 1 or str(ac or "") or self.st.get("system_proxy_modified"):
+            return
+        hostport = str(sv or "").strip()
+        m = re.match(r"^(?:[a-z0-9]+://)?([^:/]+):(\d+)(?:/.*)?$", hostport, re.I)
+        if not m:
+            return
+        host, port = m.group(1).lower(), int(m.group(2))
+        if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
+            return
+        try:
+            if self.port_open(port, timeout=0.3):
+                return                      # 端口有人听：那是用户在用的本地代理，不动
+        except Exception:
+            return
+        try:
+            self._write_proxy(0, "", ac)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"坏代理自愈失败：{e}")
+            return
+        self.st["bad_proxy_fixed"] = {"at": _now(), "server": hostport}
+        self._save_state()
+        self.log(f"检测到系统代理指向无服务端口 {hostport}：已自动关闭（不是本项目写的，不动PAC）")
+
     def _repair_pac_after_revive(self, port):
         """自愈起回内核后，若HKCU已不再指向本项目PAC（例如中途被别的工具改过），重新挂上。
 
@@ -2067,6 +2103,7 @@ class Core:
         }
 
     def state(self):
+        self._heal_dead_local_proxy()
         pid = self.st.get("kernel_pid")
         alive = bool(pid) and proc_info(pid)[1]
         # 内核进程已死（Ctrl+C / 外部杀掉）：还原系统代理并把代理对象切回「关闭」，
@@ -2113,6 +2150,7 @@ class Core:
             "port_warning": self.st.get("port_warning") or "",
             "scope": px.get("scope", "none"),
             "system_proxy_modified": bool(self.st.get("system_proxy_modified")),
+            "bad_proxy_fixed": self.st.get("bad_proxy_fixed") or None,
             "proxy_original": self.st.get("proxy_original") or {},
             "proxy_current": {"enable": cur_en, "server": cur_sv},
             "service_bind": self.config["service"].get("bind"),

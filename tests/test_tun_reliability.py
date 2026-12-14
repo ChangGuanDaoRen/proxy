@@ -350,6 +350,40 @@ class TestPreflightWhileRunning(CoreHarness):
         self.assertIn("运行中", checks["adapter_clean"]["detail"])
 
 
+class TestBadProxyHeal(CoreHarness):
+    def test_dead_local_proxy_is_closed(self):
+        c = self.make()
+        written = []
+        c._read_proxy = lambda: (1, "127.0.0.1:8080", "")
+        c._write_proxy = lambda en, sv, ac=None: written.append((en, sv, ac))
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)):
+            c._heal_dead_local_proxy()
+        self.assertEqual(written, [(0, "", "")])
+        self.assertEqual(c.st["bad_proxy_fixed"]["server"], "127.0.0.1:8080")
+
+    def test_live_local_proxy_is_left_alone(self):
+        c = self.make()
+        written = []
+        c._read_proxy = lambda: (1, "127.0.0.1:8080", "")
+        c._write_proxy = lambda en, sv, ac=None: written.append((en, sv, ac))
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)):
+            c._heal_dead_local_proxy()
+        self.assertEqual(written, [])
+
+    def test_remote_proxy_and_pac_are_never_touched(self):
+        c = self.make()
+        written = []
+        c._write_proxy = lambda en, sv, ac=None: written.append((en, sv, ac))
+        for en, sv, ac in ((1, "10.0.0.1:8080", ""), (1, "127.0.0.1:8080", "http://127.0.0.1:8767/x.pac"),
+                           (0, "127.0.0.1:8080", "")):
+            c._read_proxy = lambda e=en, s=sv, a=ac: (e, s, a)
+            c._heal_dead_local_proxy()
+        c.st["system_proxy_modified"] = True
+        c._read_proxy = lambda: (1, "127.0.0.1:8080", "")
+        c._heal_dead_local_proxy()
+        self.assertEqual(written, [])
+
+
 class TestStopGuard(CoreHarness):
     def test_core_stop_aborts_when_tun_cannot_close(self):
         c = self.make()
