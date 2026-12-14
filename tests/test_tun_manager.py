@@ -327,6 +327,59 @@ class TestSwitchAndRecover(TunCase):
         self.assertTrue(r["adopted"])
 
 
+class FlakyProbe(FakeProbe):
+    """第一次建网卡失败、第二次成功：复现 Wintun 驱动刚释放时的超时。"""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.up_calls = 0
+
+    def wait_adapter(self, name, want_up=True, address="", timeout=12.0):
+        if not want_up:
+            self.adapter = False
+            return True, 0.1, ""
+        self.up_calls += 1
+        if self.up_calls == 1:
+            self.adapter = False
+            return False, 12.0, ""
+        self.adapter = True
+        return True, 0.1, "up"
+
+
+class TestAdapterRetry(TunCase):
+    def _spawner(self, base):
+        def spawn(cmd, cwd):
+            p = FakeProc(pid=base + len(self.spawned))
+            self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
+            return p
+        return spawn
+
+    def test_retries_once_when_adapter_does_not_come_up(self):
+        probe = FlakyProbe()
+        m = TunManager(self.tmp, probe=probe, spawn=self._spawner(7000))
+        with mock.patch.object(manager_mod, "engine_version", return_value=("1.13.13", (1, 13, 13))), \
+                mock.patch.object(TunManager, "check_config", return_value=(True, "ok")):
+            r = m.start(ctx())
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(probe.up_calls, 2)
+        self.assertEqual(m.st["state"], "running")
+        keys = [(x["key"], x["detail"][:3]) for x in m.st["steps"] if x["key"] == "adapter"]
+        self.assertEqual(len(keys), 2)
+
+    def test_gives_up_after_two_attempts(self):
+        class NeverUp(FakeProbe):
+            def wait_adapter(self, name, want_up=True, address="", timeout=12.0):
+                self.adapter = False
+                return (True, 0.1, "") if not want_up else (False, 12.0, "")
+
+        m = TunManager(self.tmp, probe=NeverUp(), spawn=self._spawner(7100))
+        with mock.patch.object(manager_mod, "engine_version", return_value=("1.13.13", (1, 13, 13))), \
+                mock.patch.object(TunManager, "check_config", return_value=(True, "ok")):
+            r = m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(m.st["state"], "error")
+
+
 class TestStatus(TunCase):
     def test_status_shows_degraded_when_process_gone(self):
         self.m.start(ctx())

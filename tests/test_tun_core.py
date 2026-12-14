@@ -329,6 +329,25 @@ class TestOutletPortWait(CoreTunCase):
         self.assertIn("内核日志", ctx.get("error", ""))
 
 
+class TestEndpointProbe(CoreTunCase):
+    """出口协议必须按实测校正：xray 的 17890 是 http 入站，能力表却写着 socks5 可用。"""
+
+    def test_endpoint_type_follows_the_handshake(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "_probe_endpoint", return_value="http"):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertTrue(ctx.get("ok"), ctx.get("error"))
+        self.assertEqual(ctx["outlet"]["type"], "http")
+        self.assertTrue(any("实际握手是http" in w for w in ctx["warnings"]))
+
+    def test_endpoint_type_kept_when_probe_silent(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "_probe_endpoint", return_value=""):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertTrue(ctx.get("ok"), ctx.get("error"))
+        self.assertEqual(ctx["outlet"]["type"], "socks")   # 没回应就按预设声明，并已在别处提示
+
+
 class TestOrphanAndDesired(CoreTunCase):
     """2026-12-14 实测踩到的两种「端口上已经有东西」的情形，以及 enabled 与实际不一致。"""
 

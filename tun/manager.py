@@ -264,43 +264,57 @@ class TunManager:
             self.engine_log.write_text("", encoding="utf-8")
         except Exception:
             pass
-        try:
-            proc = self.spawn([exe, "run", "-c", str(self.conf_path)], work_dir)
-        except Exception as e:  # noqa: BLE001
-            self.st.update({"state": "error", "clean_exit": True,
-                            "last_error": f"拉起引擎失败：{e}"})
+
+        # 建网卡失败要重试一次：Wintun 上一次会话刚结束（驱动 STOPPED）时，第一次
+        # CreateAdapter 可能卡到超时（实测报 "open interface take too much time"），
+        # 隔两秒再试通常就好了。只重试一次，第二次还失败就如实报错。
+        proc = None
+        for attempt in (1, 2):
+            try:
+                proc = self.spawn([exe, "run", "-c", str(self.conf_path)], work_dir)
+            except Exception as e:  # noqa: BLE001
+                self.st.update({"state": "error", "clean_exit": True,
+                                "last_error": f"拉起引擎失败：{e}"})
+                self._save()
+                self.log(f"拉起引擎失败：{e}")
+                return {"ok": False, "error": self.st["last_error"]}
+            self._proc = proc
+            self.st.update({"pid": proc.pid, "interface": iface, "address": addr, "api": api,
+                            "engine_exe": exe, "engine_version": engine_version(exe)[0],
+                            "config": str(self.conf_path), "config_sha256": sha,
+                            "outlet": dict(ctx["outlet"]),
+                            "outlet_preset": ctx.get("outlet_preset", ""),
+                            "outlet_label": ctx.get("outlet_label", ""),
+                            "routes_before": routes_before, "dns_before": dns_before,
+                            "active_adapter": ad, "clean_exit": False})
             self._save()
-            self.log(f"拉起引擎失败：{e}")
-            return {"ok": False, "error": self.st["last_error"]}
-
-        self._proc = proc
-        self.st.update({
-            "pid": proc.pid, "started_at": _now(), "ended_at": "",
-            "interface": iface, "address": addr, "api": api,
-            "engine_exe": exe, "engine_version": (engine_version(exe)[0]),
-            "config": str(self.conf_path), "config_sha256": sha,
-            "outlet": dict(ctx["outlet"]), "outlet_preset": ctx.get("outlet_preset", ""),
-            "outlet_label": ctx.get("outlet_label", ""),
-            "routes_before": routes_before, "dns_before": dns_before,
-            "active_adapter": ad, "clean_exit": False,
-        })
-        self._save()
-
-        ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=12)
-        self._step("adapter", ok, f"{secs}s status={last or '无'}")
-        pid_gone = not _proc_alive(proc.pid)
-        if pid_gone:
-            self._step("engine_alive", False, "引擎进程已退出")
-        if not ok or pid_gone:
+            ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=12)
+            self._step("adapter", ok, f"第{attempt}次 {secs}s status={last or '无'}")
+            alive = _proc_alive(proc.pid)
+            if ok and alive:
+                break
             tail = "\n".join(self.tail_engine_log(15))
             self._stop_proc(proc)
             self.probe.wait_adapter(iface, False, timeout=8)
+            slow = "take too much time" in tail
+            if attempt == 1 and (slow or not ok):
+                self.log(f"第1次建网卡失败（{'驱动慢' if slow else '网卡没出现'}），2秒后重试一次")
+                time.sleep(2)
+                try:
+                    self.engine_log.write_text("", encoding="utf-8")
+                except Exception:
+                    pass
+                continue
             self.st.update({"state": "error", "clean_exit": True, "pid": None,
-                            "last_error": ("引擎启动后没建出网卡（或立刻退出）：" + (tail[-600:] or "无日志"))})
+                            "last_error": ("引擎启动后没建出网卡（或立刻退出）："
+                                           + (tail[-600:] or "无日志"))})
             self._save()
-            self.log(f"TUN启动失败：{self.st['last_error'][:200]}")
+            self.log(f"TUN 启动失败：{self.st['last_error'][:200]}")
             return {"ok": False, "error": self.st["last_error"],
                     "steps": self.st["steps"], "engine_log": self.tail_engine_log(20)}
+        self.st["started_at"] = _now()
+        self.st["ended_at"] = ""
+        self._save()
 
         # 默认路由必须仍然存在（auto_route不该把默认路由删掉，而是加更细的 /1路由）
         routes_after = self.probe.default_v4_routes()

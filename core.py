@@ -3095,6 +3095,12 @@ class Core:
                     return {"ok": False, "error": f"出口内核启动失败：{r.get('error')}",
                             "preset": adapter.id}
                 self.log(f"为TUN启动了出口内核 {adapter.id}（不改系统代理）")
+            if not internal:
+                real = self._probe_endpoint(port)
+                if real and endpoint and endpoint["type"] != real:
+                    warns.append(f"预设声明{endpoint['type']}，{port}端口实际握手是{real}：按实际使用")
+                    endpoint = dict(endpoint, type=real)
+                    self.log(f"出口类型按实测校正：{port} -> {real}（预设声明{adapter.protocol}）")
             if internal:
                 det = self._detect_outlet(adapter.id)
                 if not det:
@@ -3146,6 +3152,20 @@ class Core:
             "engine": {"exe": engine_exe, "work_dir": engine_dir},
         }
         return ctx
+
+    def _probe_endpoint(self, port):
+        """握手确认这个端口说的是 socks 还是 http（""=没回应）。
+
+        为什么不能只信能力表：xray 的 17890 是 http 入站（socks 留在 1080），
+        按表选 socks 会让 TUN 的 socks-out 全部握手失败（2026-12-14 实测：
+        probe(17890)='http'，而能力表说 socks5 可用）。
+        """
+        try:
+            from tun import detect as tun_detect
+            return tun_detect.probe(int(port))
+        except Exception as e:  # noqa: BLE001
+            self.log(f"端口协议探测失败：{type(e).__name__}: {e}")
+            return ""
 
     def _detect_outlet(self, preset_id, exclude_ports=()):
         """识别内核实际在听的本地代理端口（netstat + SOCKS5/HTTP 最小握手）。
@@ -3264,6 +3284,10 @@ class Core:
                 return ctx
             self.tun.stop("出口端口变化，受控重启")
             return self.tun.start(ctx)
+        real = self._probe_endpoint(ep["port"])
+        if real and real != ep["type"]:
+            ep = dict(ep, type=real)
+            self.log(f"切换后按实测校正出口类型：{ep['port']} -> {real}")
         if cur.get("type") != ep["type"]:
             r = self.tun.switch_outlet(ep["type"], restart=True,
                                        ctx=self.tun_ctx(adapter.id, ensure_kernel=False))
@@ -3298,6 +3322,7 @@ class Core:
         st["settings"] = {k: tun.get(k) for k in (
             "engine", "address", "interface_name", "mtu", "stack", "auto_route",
             "strict_route", "dns_hijack", "ipv6", "udp", "dns_local", "dns_remote",
+            "dns_remote_type",
             "api_port", "default_policy", "use_builtin_rules")}
         adapter = self._adapter()
         if adapter is not None:
