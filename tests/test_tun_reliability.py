@@ -191,12 +191,24 @@ class TestStopFailures(ManagerCase):
         self.assertTrue(any("IPv6 默认路由" in p for p in r["problems"]))
 
     def test_unreadable_routes_is_not_success(self):
+        # 网卡还在（引擎没退干净）却读不到它的路由表 → 不能当成功
         self.m.start(ctx())
-        self.probe.adapter = False
+        self.kill_fails = False
+        self.probe.adapter = True
+        self.probe.disable_fails = True      # 网卡禁不掉 → 网卡留在原地
         with mock.patch.object(Probe, "routes_on_interface", return_value=None):
             r = self.m.stop()
         self.assertFalse(r["ok"])
-        self.assertTrue(any("无法确认" in p for p in r["problems"]))
+        self.assertTrue(any("无法确认" in p for p in r["problems"]), r["problems"])
+
+    def test_adapter_gone_skips_its_route_table(self):
+        # 网卡已经消失：Windows 会随接口删路由，-InterfaceAlias 报错不算「读不到」
+        self.m.start(ctx())
+        self.probe.adapter = False
+        with mock.patch.object(Probe, "routes_on_interface",
+                               side_effect=AssertionError("网卡没了就不该再查它")):
+            r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
 
 
 class CoreHarness(unittest.TestCase):

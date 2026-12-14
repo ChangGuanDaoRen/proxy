@@ -446,10 +446,14 @@ class TunManager:
                             f"请手动执行`netsh interface show interface name={iface}`查看，"
                             f"必要时重启一次系统；在此之前不要假定流量已恢复直连")
         # 1) TUN 自己加的路由必须已经消失（不能只看默认路由接口一致）
-        try:
-            left = self.probe.routes_on_interface(iface)
-        except Exception:
-            left = None
+        #    网卡已经没了就不查它的路由表：Windows 随接口删除路由，而 -InterfaceAlias
+        #    对不存在的接口会直接报错——那不代表「读不到」，不能当成关闭失败。
+        left = []
+        if not gone:
+            try:
+                left = self.probe.routes_on_interface(iface)
+            except Exception:
+                left = None
         if left is None:
             problems.append(f"读不到网卡 {iface} 的路由表，无法确认 TUN 加的路由已撤销")
         elif left:
