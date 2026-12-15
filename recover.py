@@ -139,7 +139,7 @@ def _proc_start_epoch(pid):
 
 def _newest_source_mtime():
     """源码与配置里最新的修改时刻：比面板启动还新，说明面板内存里是过期的东西。"""
-    files = [ROOT / n for n in ("config.json", "core.py", "rules.py", "server.py", "recover.py")]
+    files = list(ROOT.glob("*.py")) + [ROOT / "config.json"]
     tun_dir = ROOT / "tun"
     if tun_dir.is_dir():
         files += list(tun_dir.glob("*.py"))

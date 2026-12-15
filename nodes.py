@@ -26,12 +26,16 @@ SUB_SOURCES = [
     ("v2rayfree", "https://raw.githubusercontent.com/free-nodes/v2rayfree/main/sub"),
     ("snakem982", "https://raw.githubusercontent.com/snakem982/proxypool/main/source/v2ray-2.txt"),
     ("free18", "https://cdn.jsdelivr.net/gh/free18/v2ray@main/v.txt"),
+    # 2026-12-15 并入（用户裁决）：Grok 清单核实后只有这两个能直接接进来
+    ("nodesradar", "https://leidahub.top/v2ray.txt"),
+    ("learnLi", "https://github.com/learnLi/free-nodes/releases/latest/download/list.txt"),
 ]
 _LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser(os.path.join("~", "AppData", "Local"))
 V2RAYN_DB = os.path.join(_LOCALAPPDATA, "Programs", "v2rayN", "guiConfigs", "guiNDB.db")
 V2RAYN_NOTE = "sing-box 1.13.13 对 xhttp 支持不全"
 DROP_SCHEMES = ("hysteria2", "hy2", "anytls")   # 免费源按委员口径剔除（旧库单独放行）
-SRC_ABBR = {"pawdroid": "pd", "v2rayfree": "vf", "snakem982": "sk", "free18": "f18", "v2rayn": "v2n"}
+SRC_ABBR = {"pawdroid": "pd", "v2rayfree": "vf", "snakem982": "sk", "free18": "f18", "v2rayn": "v2n",
+            "nodesradar": "nr", "learnLi": "ll"}
 
 
 def _raw(url, timeout=8, proxy=None):
@@ -135,10 +139,23 @@ def _parse_vmess(uri, source):
         remark=(d.get("ps") or "").strip(), source=source)
 
 
+_FLOW_OK = ("xtls-rprx-vision",)
+
+
+def _flow(value):
+    """sing-box 只认 xtls-rprx-vision；订阅里常见 xtls-rprx-vision-udp443（甚至叠成 -udp443-udp443），
+    会让整份 pool.json 被拒载（FATAL: unsupported flow: xtls-rprx-vision-udp443，2026-12-15 实测 4 条）。
+    这里统一收敛：剥掉 -udp443 后缀，不认识的流控清空。"""
+    v = str(value or "").strip().lower()
+    while v.endswith("-udp443"):
+        v = v[: -len("-udp443")]
+    return v if v in _FLOW_OK else ""
+
+
 def _parse_vless(uri, source):
     sp = up.urlsplit(uri)
     q = _qs(sp.query)
-    return _node(type="vless", uuid=up.unquote(sp.username or ""), flow=q.get("flow", ""),
+    return _node(type="vless", uuid=up.unquote(sp.username or ""), flow=_flow(q.get("flow", "")),
                  pbk=q.get("pbk") or q.get("publickey") or "", sid=q.get("sid") or q.get("shortid") or "",
                  source=source, **_common(sp, q))
 
@@ -258,7 +275,8 @@ def to_singbox_outbound(node):
         ob.update(uuid=p["uuid"], security=p["cipher"] or "auto", alter_id=int(p["alter_id"] or 0))
     elif t == "vless":
         ob["uuid"] = p["uuid"]
-        if p["flow"]: ob["flow"] = p["flow"]
+        fl = _flow(p["flow"])
+        if fl: ob["flow"] = fl
     elif t in ("trojan", "anytls"):
         ob["password"] = p["password"]
     elif t == "ss":
@@ -558,7 +576,7 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
             stats["tcp_ok" if ok else "tcp_bad"] += 1
             if not ok:
                 n["enabled"], n["note"] = False, "TCP 粗筛不通"
-            if ok or keep_dead: kept.append(n)   # 默认丢弃不通节点：委员红线「节点总数 <=100」
+            if ok or keep_dead: kept.append(n)   # 默认丢弃不通节点（2026-12-15 用户裁决：节点总数不再设上限，只留能用的）
         nodes = kept
     nodes += v2rayn_nodes(db_path) if include_v2rayn else []
     out_dir = out_dir or POOL_DIR
