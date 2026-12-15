@@ -6,8 +6,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse as up
 import urllib.request as ur
@@ -21,6 +24,11 @@ PROXY = "http://127.0.0.1:17890"          # 全机唯一出口，抓源失败时
 DEFAULT_PORT = 17890
 CLASH_API = "127.0.0.1:9090"
 DELAY_URL = "https://www.gstatic.com/generate_204"
+# 自动维护用的临时测速内核：独立端口与 clash_api，不碰在线内核（17890 / 9090）与 TUN
+AUTO_PORT = 17999
+AUTO_API = "127.0.0.1:9099"
+SINGBOX_EXE = os.path.join(HERE, "kernels", "singbox", "sing-box.exe")
+AUTO_LOG = os.path.join(HERE, "runtime", "nodes-auto.log")
 SUB_SOURCES = [
     ("pawdroid", "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub"),
     ("v2rayfree", "https://raw.githubusercontent.com/free-nodes/v2rayfree/main/sub"),
@@ -312,6 +320,25 @@ def _dead(n):
     return lv is not None and not lv
 
 
+def rank_key(n):
+    """质量排序键：能用的在前（有有效 delay），延迟小的在前，其余按 tag 稳定排。
+
+    2026-12-15 用户要求：节点池按质量从上到下排。这里只定义键，排序由 prune_and_sort 做。
+    """
+    d = _delay(n)
+    return (0 if d is not None else 1, d if d is not None else 10 ** 9, str((n or {}).get("tag") or ""))
+
+
+def prune_and_sort(nodes):
+    """只留测速能用的节点（启用、有 delay、上次测速没判死），按质量排序。
+
+    返回 (保留下来的列表, 剔除条数)。给 core.nodes_auto 与单测用；不改磁盘。
+    """
+    kept = [n for n in nodes if n.get("enabled") and _delay(n) is not None and not _dead(n)]
+    kept.sort(key=rank_key)
+    return kept, len(nodes) - len(kept)
+
+
 def pick_exit(nodes, manual_tag=_NO_MANUAL):
     """三级候选出口，返回 (tag 或 "auto", reason)。
 
@@ -422,10 +449,10 @@ def probe_tcp(host, port, timeout=2):
         return False
 
 
-def clash_delay(tag, url=DELAY_URL, timeout=5000):
-    """经 clash_api 测单节点延迟（毫秒），不通返回 None。本轮只写函数、不要求跑。"""
+def clash_delay(tag, url=DELAY_URL, timeout=5000, api=None):
+    """经 clash_api 测单节点延迟（毫秒），不通返回 None。api 缺省用 CLASH_API。"""
     api = "http://%s/proxies/%s/delay?url=%s&timeout=%d" % (
-        CLASH_API, ur.quote(str(tag), safe=""), ur.quote(url, safe=""), int(timeout))
+        api or CLASH_API, ur.quote(str(tag), safe=""), ur.quote(url, safe=""), int(timeout))
     try:
         with ur.build_opener(ur.ProxyHandler({})).open(api, timeout=timeout / 1000.0 + 3) as r:
             ms = json.loads(r.read().decode("utf-8")).get("delay")
@@ -626,14 +653,140 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
     return nodes, pool, stats
 
 
+def _auto_log(msg):
+    line = "%s | %s" % (_stamp(), msg)
+    print(line)
+    try:
+        os.makedirs(os.path.dirname(AUTO_LOG), exist_ok=True)
+        with open(AUTO_LOG, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _pool_ready(port, api, timeout=30.0):
+    """等临时 sing-box 的 mixed 入站与 clash_api 都起来。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        if probe_tcp("127.0.0.1", port, 0.5):
+            try:
+                with ur.build_opener(ur.ProxyHandler({})).open(
+                        "http://%s/proxies/proxy" % api, timeout=2) as r:
+                    if r.status == 200:
+                        return True
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return False
+
+
+def auto_refresh(workers=16, timeout=5000, keep_dead=False):
+    """开机自动维护节点池：抓源 → TCP 粗筛 → 临时 sing-box 实测延迟 → 只留能用 → 按质量排序 → 重建 pool.json。
+
+    测速用独立端口的临时 sing-box（AUTO_PORT / AUTO_API），**不切在线内核、不碰 TUN**。
+    失败时回滚 nodes.json / pool.json 到调用前的样子并写日志。
+    """
+    t0 = time.time()
+    _auto_log("=== 节点池自动维护开始 ===")
+    backup = {}
+    for path in (NODES_JSON, POOL_JSON):
+        try:
+            with open(path, "rb") as fh:
+                backup[path] = fh.read()
+        except OSError:
+            backup[path] = None
+
+    def _rollback():
+        for path, data in backup.items():
+            try:
+                if data is None:
+                    continue
+                with open(path, "wb") as fh:
+                    fh.write(data)
+            except OSError:
+                pass
+
+    tmpdir = tempfile.mkdtemp(prefix="nodes-auto-")
+    proc = None
+    try:
+        nodes, _pool, stats = build(keep_dead=keep_dead)
+        targets = [n for n in nodes if n.get("enabled") and n.get("tag")]
+        _auto_log("抓源完成 raw=%d parsed=%d tcp_ok=%d tcp_bad=%d 入池=%d 待测速=%d" % (
+            stats["raw"], stats["parsed"], stats["tcp_ok"], stats["tcp_bad"], len(nodes), len(targets)))
+        if not targets:
+            raise RuntimeError("抓源后没有可测速的节点")
+
+        cfg_path = os.path.join(tmpdir, "pool-test.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(build_pool(nodes, port=AUTO_PORT, clash_api=AUTO_API, write_picked=False),
+                      fh, ensure_ascii=False)
+        proc = subprocess.Popen([SINGBOX_EXE, "run", "-c", cfg_path], cwd=HERE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not _pool_ready(AUTO_PORT, AUTO_API, 30):
+            raise RuntimeError("临时 sing-box 没起来（端口 %d / clash_api %s）" % (AUTO_PORT, AUTO_API))
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            delays = list(ex.map(
+                lambda n: clash_delay(n["tag"], timeout=timeout, api=AUTO_API), targets))
+        stamp = _stamp()
+        ok = 0
+        for n, d in zip(targets, delays):
+            n["delay_ms"], n["last_test"], n["last_ok"] = d, stamp, bool(d)
+            if d:
+                ok += 1
+        kept, dropped = prune_and_sort(nodes)
+        _auto_log("测速完成 ok=%d fail=%d（耗时 %.1fs）→ 保留 %d 剔除 %d" % (
+            ok, len(targets) - ok, time.time() - t0, len(kept), dropped))
+        if not kept:
+            raise RuntimeError("测速后没有可用节点")
+        meta = {"tested_at": stamp, "total_nodes": len(nodes), "enabled": len(nodes), "ok": ok,
+                "fail": len(targets) - ok, "clash_api": AUTO_API, "delay_url": DELAY_URL,
+                "timeout_ms": int(timeout), "workers": int(workers),
+                "elapsed_s": round(time.time() - t0, 1),
+                "note": "auto_refresh：临时 sing-box 测速；只留 last_ok 且有 delay 的节点，按延迟升序排"}
+        save_nodes(kept, None, meta)
+        pool2 = build_pool(kept)
+        save_nodes(pool2, POOL_JSON)
+        active = os.path.join(HERE, "runtime", "active", "pool.json")
+        if os.path.isdir(os.path.dirname(active)):
+            tmp = active + ".auto-new"
+            with open(tmp, "wb") as fh:
+                with open(POOL_JSON, "rb") as src:
+                    fh.write(src.read())
+            os.replace(tmp, active)
+        fastest = [{"tag": n["tag"], "delay_ms": n.get("delay_ms")} for n in kept[:3]]
+        _auto_log("=== 完成 保留=%d 剔除=%d 最快=%s 耗时=%.1fs ===" % (
+            len(kept), dropped, fastest[:1], time.time() - t0))
+        return {"ok": True, "kept": len(kept), "dropped": dropped, "ok_count": ok,
+                "fastest": fastest, "elapsed_s": round(time.time() - t0, 1)}
+    except Exception as exc:  # noqa: BLE001
+        _rollback()
+        _auto_log("失败，已回滚节点库：%s: %s" % (type(exc).__name__, exc))
+        return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc),
+                "elapsed_s": round(time.time() - t0, 1)}
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def main(argv):
-    """CLI：build 生成 nodes.json 与 pool.json；其余参数打印用法。"""
+    """CLI：build 生成 nodes.json 与 pool.json；auto 开机自动维护；其余打印用法。"""
     args = argv[1:]
     if args[:1] == ["build"]:
         build(use_probe="--no-probe" not in args, keep_dead="--keep-dead" in args,
               out_dir=args[args.index("--out") + 1] if "--out" in args else None)
         return 0
-    print("用法: nodes.py build [--no-probe] [--keep-dead] [--out DIR]", file=sys.stderr)
+    if args[:1] == ["auto"]:
+        r = auto_refresh()
+        return 0 if r.get("ok") else 1
+    print("用法: nodes.py build [--no-probe] [--keep-dead] [--out DIR] | nodes.py auto", file=sys.stderr)
     return 2
 
 

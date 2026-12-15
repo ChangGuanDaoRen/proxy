@@ -225,6 +225,12 @@ def main():
         log(f"出口探测 {host}{path} -> {res}")
         if " 200" not in res and " 204" not in res and " 302" not in res:
             bad += 1
+    # 5) 节点池自动维护（后台独立进程；用临时 sing-box 测速，不切在线内核、不碰 TUN）
+    try:
+        pid_auto = spawn_detached([str(PYTHONW), str(ROOT / "nodes.py"), "auto"], ROOT)
+        log(f"节点池自动维护已在后台启动 pid={pid_auto}（日志 runtime\\nodes-auto.log）")
+    except Exception as e:  # noqa: BLE001
+        log(f"节点池自动维护启动失败：{type(e).__name__}: {e}")
     log(f"=== recover 结束 失败项={bad} ===")
     return 0 if bad == 0 else 5
 

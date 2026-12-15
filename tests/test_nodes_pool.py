@@ -53,5 +53,30 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(ob.get("flow"), "xtls-rprx-vision")
 
 
+class TestQualitySort(unittest.TestCase):
+    """2026-12-15：只留能用的 + 按质量（延迟升序）从上到下排。"""
+
+    def test_prune_keeps_only_usable_and_sorts(self):
+        nodes = [
+            {"tag": "b", "enabled": True, "delay_ms": 800, "last_ok": True},
+            {"tag": "a", "enabled": True, "delay_ms": 300, "last_ok": True},
+            {"tag": "dead", "enabled": True, "delay_ms": None, "last_ok": False},
+            {"tag": "failed", "enabled": True, "delay_ms": 500, "last_ok": False},
+            {"tag": "off", "enabled": False, "delay_ms": 100, "last_ok": True},
+        ]
+        kept, dropped = N.prune_and_sort(nodes)
+        self.assertEqual([n["tag"] for n in kept], ["a", "b"])
+        self.assertEqual(dropped, 3)
+
+    def test_rank_key_prefers_low_delay(self):
+        lo = {"tag": "x", "enabled": True, "delay_ms": 100, "last_ok": True}
+        hi = {"tag": "y", "enabled": True, "delay_ms": 900, "last_ok": True}
+        self.assertLess(N.rank_key(lo), N.rank_key(hi))
+
+    def test_auto_refresh_is_exposed(self):
+        self.assertTrue(callable(N.auto_refresh))
+        self.assertEqual(N.AUTO_PORT, 17999)   # 临时测速内核不得占在线端口
+
+
 if __name__ == "__main__":
     unittest.main()
