@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import ctypes
+import os
+import subprocess
 import sys
+import time
 import unittest
 from ctypes import wintypes
 from pathlib import Path
@@ -126,6 +129,100 @@ class TestQueryProcess(unittest.TestCase):
         k32b = FakeK32(exit_ok=False)
         self._query(k32b)
         self.assertEqual(k32b.closed, [123])
+
+
+
+@unittest.skipUnless(sys.platform == "win32", "真实 Windows API 集成测试")
+class TestRealWindowsApi(unittest.TestCase):
+    """真实调用 kernel32（不走 FakeK32/mock），验证 64 位 ABI、身份读取与句柄关闭。"""
+
+    @staticmethod
+    def _same_file(a, b):
+        try:
+            return os.path.samefile(a, b)
+        except Exception:
+            return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+    def test_prototypes_declared_with_handle_type(self):
+        k32 = procid._k32()
+        self.assertEqual(k32.OpenProcess.restype, wintypes.HANDLE)
+        self.assertEqual(k32.OpenProcess.argtypes,
+                         [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD])
+        for name in ("GetExitCodeProcess", "QueryFullProcessImageNameW", "GetProcessTimes",
+                     "CloseHandle"):
+            self.assertEqual(getattr(k32, name).restype, wintypes.BOOL, name)
+        for name in ("GetExitCodeProcess", "QueryFullProcessImageNameW", "GetProcessTimes"):
+            self.assertEqual(getattr(k32, name).argtypes[0], wintypes.HANDLE, name)
+        self.assertEqual(k32.CloseHandle.argtypes, [wintypes.HANDLE])
+        self.assertEqual(k32.GetExitCodeProcess.argtypes[1], ctypes.POINTER(wintypes.DWORD))
+        self.assertEqual(k32.QueryFullProcessImageNameW.argtypes,
+                         [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                          ctypes.POINTER(wintypes.DWORD)])
+        self.assertEqual(k32.GetProcessTimes.argtypes,
+                         [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4)
+
+    def test_real_current_python_process(self):
+        info = procid.query_process(os.getpid())
+        self.assertEqual(info["status"], procid.STATUS_RUNNING)
+        self.assertTrue(info["alive"])
+        self.assertTrue(info["exe"], info)
+        self.assertTrue(self._same_file(info["exe"], sys.executable),
+                        f"{info['exe']!r} vs {sys.executable!r}")
+        self.assertIsInstance(info["created"], int)
+        self.assertGreater(info["created"], 0)
+        self.assertEqual(info["error"], "")
+
+    def test_real_child_process_identity_then_exit(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            pid = child.pid
+            deadline = time.time() + 5.0
+            info = procid.query_process(pid)
+            while time.time() < deadline:
+                info = procid.query_process(pid)
+                if info["status"] == procid.STATUS_RUNNING and info.get("exe") and info.get("created"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(info["status"], procid.STATUS_RUNNING, info)
+            self.assertTrue(info["alive"])
+            self.assertTrue(info["exe"], info)
+            self.assertTrue(self._same_file(info["exe"], sys.executable),
+                            f"{info['exe']!r} vs {sys.executable!r}")
+            self.assertIsInstance(info["created"], int)
+            self.assertGreater(info["created"], 0)
+            child.terminate()
+            child.wait(timeout=10)
+            # 保留 Popen 对象（仍持有进程句柄），确保 PID 不会被立刻复用，再查应为 exited
+            after = procid.query_process(pid)
+            self.assertEqual(after["status"], procid.STATUS_EXITED, after)
+            self.assertFalse(after["alive"])
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+    def test_real_query_loop_does_not_leak_handles(self):
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetProcessHandleCount.restype = wintypes.BOOL
+        hproc = k32.GetCurrentProcess()
+
+        def handle_count():
+            n = wintypes.DWORD(0)
+            ok = k32.GetProcessHandleCount(hproc, ctypes.byref(n))
+            self.assertTrue(ok, f"GetProcessHandleCount WinError {ctypes.get_last_error()}")
+            return int(n.value)
+
+        for _ in range(5):
+            self.assertEqual(procid.query_process(os.getpid())["status"], procid.STATUS_RUNNING)
+        before = handle_count()
+        for _ in range(200):
+            info = procid.query_process(os.getpid())
+            self.assertEqual(info["status"], procid.STATUS_RUNNING)
+        after = handle_count()
+        self.assertLessEqual(after, before + 2,
+                             f"查询 200 次后句柄数增长过多：before={before} after={after}")
 
 
 if __name__ == "__main__":
