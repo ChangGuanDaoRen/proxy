@@ -199,5 +199,123 @@ class TestSourceMtime(RecoverCase):
         self.assertEqual(recover._newest_source_mtime(), 3000.0)
 
 
+
+class TestRecoverPhaseResults(RecoverCase):
+    """恢复结果判定：每个阶段都要检查返回值，TUN 未运行不能返回 0。"""
+
+    def _write_full(self, tun_enabled=True):
+        cfg = {"service": {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+                           "auth_enabled": False, "auth_token": ""},
+               "tun": {"enabled": bool(tun_enabled)}}
+        (self.tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def _run_main(self, tun_enabled=True, set_active=None, enable=None, status=None,
+                  probes=None, spawn_nodes=None):
+        self._write_full(tun_enabled)
+        actions = []
+        spawned = []
+
+        def fake_action(name, params=None, timeout=180):
+            actions.append(name)
+            if name == "targets.set_active":
+                return set_active if set_active is not None else {"ok": True, "kernel_running": True}
+            if name == "tun.enable":
+                return enable if enable is not None else {"ok": True, "state": "running", "pid": 123}
+            if name == "tun.status":
+                return status if status is not None else {"state": "running", "pid": 123}
+            return {"ok": True}
+
+        pv = {"www.google.com": "HTTP/1.1 204 No Content (0.01s)",
+              "chatgpt.com": "HTTP/1.1 200 OK (0.01s)"}
+        pv.update(probes or {})
+
+        def fake_probe(host, path="/generate_204", port=443, timeout=20):
+            return pv.get(host, "HTTP/1.1 204 No Content (0.01s)")
+
+        def fake_spawn(args, cwd):
+            spawned.append(args)
+            if spawn_nodes is not None:
+                return spawn_nodes(args, cwd)
+            return 4321
+
+        import nodes as nodes_mod
+        patches = [
+            mock.patch.object(recover, "port_open", return_value=True),
+            mock.patch.object(recover, "_panel_pid", return_value=4321),
+            mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")),
+            mock.patch.object(recover, "_proc_start_epoch", return_value=1.0),
+            mock.patch.object(recover, "_newest_source_mtime", return_value=0.0),
+            mock.patch.object(recover, "panel_health", return_value=(True, "ok")),
+            mock.patch.object(recover, "wait_port", return_value=True),
+            mock.patch.object(recover, "action", side_effect=fake_action),
+            mock.patch.object(recover, "probe", side_effect=fake_probe),
+            mock.patch.object(recover, "spawn_detached", side_effect=fake_spawn),
+            mock.patch.object(nodes_mod, "AUTO_LOCK_FILE", str(self.tmp / ".auto.lock")),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        rc = recover.main()
+        log_text = Path(self.tmp / "recover.log").read_text(encoding="utf-8") \
+            if (self.tmp / "recover.log").exists() else ""
+        return rc, actions, spawned, log_text
+
+    def test_set_active_ok_false_returns_nonzero_even_if_port_listening(self):
+        rc, actions, spawned, txt = self._run_main(
+            set_active={"ok": False, "error": "TUN启动失败"})
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rc, 3)
+        self.assertEqual(actions, ["targets.set_active"])
+        self.assertIn("阶段2 代理内核恢复", txt)
+        self.assertIn("失败", txt)
+        self.assertEqual(spawned, [], "代理内核恢复失败时不应继续启动后台任务")
+
+    def test_tun_enable_ok_false_but_probes_ok_still_nonzero(self):
+        rc, actions, spawned, txt = self._run_main(
+            enable={"ok": False, "error": "预检未通过"},
+            status={"state": "off"})
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rc, 9)
+        self.assertIn("tun.enable", actions)
+        self.assertIn("tun.status", actions)
+        self.assertIn("阶段4 出网检测", txt)
+        self.assertIn("阶段3 TUN恢复", txt)
+        self.assertTrue(any("nodes.py" in " ".join(map(str, a)) for a in spawned))
+
+    def test_tun_enable_ok_but_final_state_not_running_returns_nonzero(self):
+        rc, _actions, _spawned, txt = self._run_main(
+            enable={"ok": True, "state": "running", "pid": 123},
+            status={"state": "degraded", "last_error": "默认路由未恢复"})
+        self.assertEqual(rc, 9)
+        self.assertIn("degraded", txt)
+        self.assertIn("TUN=失败", txt)
+
+    def test_tun_disabled_does_not_require_tun_running(self):
+        rc, actions, spawned, txt = self._run_main(tun_enabled=False)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("tun.enable", actions)
+        self.assertNotIn("tun.status", actions)
+        self.assertIn("跳过 TUN", txt)
+        self.assertTrue(any("nodes.py" in " ".join(map(str, a)) for a in spawned))
+        self.assertIn("阶段5 节点池维护", txt)
+
+    def test_success_logs_all_phases(self):
+        rc, _actions, spawned, txt = self._run_main(tun_enabled=True)
+        self.assertEqual(rc, 0)
+        for phase in ("阶段2 代理内核恢复", "阶段3 TUN恢复", "阶段4 出网检测",
+                      "阶段5 节点池维护", "[结果]"):
+            self.assertIn(phase, txt)
+        self.assertTrue(any("nodes.py" in " ".join(map(str, a)) for a in spawned))
+
+    def test_nodes_maintenance_failure_does_not_override_proxy_success(self):
+        def fail_nodes(args, cwd):
+            raise RuntimeError("spawn failed")
+
+        rc, _actions, _spawned, txt = self._run_main(tun_enabled=True, spawn_nodes=fail_nodes)
+        self.assertEqual(rc, 0, "节点池维护失败不应覆盖已成功的代理/TUN恢复结论")
+        self.assertIn("阶段5 节点池维护", txt)
+        self.assertIn("启动失败", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

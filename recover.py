@@ -351,43 +351,89 @@ def main():
             log("面板没起来或健康检查未通过，放弃（不改 HKCU）")
             return 2
     # 2) 让「系统全局」生效：面板按选中内核起内核并写固定端口代理
+    log("[阶段2 代理内核恢复] targets.set_active 开始")
     try:
         r = action("targets.set_active", {"ids": ["system"]})
-        log(f"targets.set_active -> ok={r.get('ok')} kernel_running={r.get('kernel_running')} "
-            f"warning={r.get('warning') or ''}")
-    except Exception as e:
-        log(f"targets.set_active 失败: {type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001
+        log(f"[阶段2 代理内核恢复] targets.set_active 异常：{type(e).__name__}: {e}")
         return 3
+    if not isinstance(r, dict) or not r.get("ok"):
+        err = (r or {}).get("error") if isinstance(r, dict) else "返回值不是对象"
+        log(f"[阶段2 代理内核恢复] targets.set_active 失败：ok={r.get('ok') if isinstance(r, dict) else None} "
+            f"error={err or '未知原因'}；中止恢复")
+        return 3
+    log(f"[阶段2 代理内核恢复] targets.set_active -> ok=True "
+        f"kernel_running={r.get('kernel_running')} warning={r.get('warning') or ''}")
     if not wait_port(UNIFIED_PORT, 30):
-        log(f"统一端口 {UNIFIED_PORT} 仍未监听")
+        log(f"[阶段2 代理内核恢复] 统一端口 {UNIFIED_PORT} 仍未监听")
         return 4
-    # 3) TUN 接管：config 里 tun.enabled 为真就让它起来（开机自启要的是「一直开着」）。
-    #    需要管理员令牌：本脚本若由「最高权限」计划任务拉起，面板会继承提权。
+    # 3) TUN 接管：config 里 tun.enabled 为真就让它起来，并核对最终状态
+    tun_failed = False
+    tun_fail_reason = ""
+    want_tun = False
     try:
         cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
         want_tun = bool((cfg.get("tun") or {}).get("enabled"))
     except Exception as e:  # noqa: BLE001
-        want_tun = False
-        log(f"读 config.json 失败，跳过 TUN：{type(e).__name__}: {e}")
+        log(f"[阶段3 TUN恢复] 读 config.json 失败，跳过 TUN：{type(e).__name__}: {e}")
     if want_tun:
+        log("[阶段3 TUN恢复] config.tun.enabled=true，执行 tun.enable")
+        enable_ok = False
         try:
             r = action("tun.enable", {"on": True})
-            log(f"tun.enable -> ok={r.get('ok')} state={r.get('state')} pid={r.get('pid')}"
-                + (f" error={r.get('error')}" if r.get("error") else ""))
+            enable_ok = bool(isinstance(r, dict) and r.get("ok"))
+            if isinstance(r, dict):
+                log(f"[阶段3 TUN恢复] tun.enable -> ok={r.get('ok')} state={r.get('state')} "
+                    f"pid={r.get('pid')}"
+                    + (f" error={r.get('error')}" if r.get("error") else ""))
+                if not enable_ok:
+                    tun_fail_reason = "tun.enable 返回 ok=false：" + str(r.get("error") or "未知原因")
+            else:
+                tun_fail_reason = "tun.enable 返回值不是对象"
+                log(f"[阶段3 TUN恢复] {tun_fail_reason}")
         except Exception as e:  # noqa: BLE001
-            log(f"tun.enable 失败：{type(e).__name__}: {e}")
+            tun_fail_reason = f"tun.enable 异常：{type(e).__name__}: {e}"
+            log(f"[阶段3 TUN恢复] {tun_fail_reason}")
+        # 即使 enable 返回成功，也必须通过 tun.status 核对最终 state 是否为 running
+        tun_state, tun_err = None, ""
+        try:
+            st = action("tun.status")
+            if isinstance(st, dict):
+                tun_state = st.get("state")
+                tun_err = str(st.get("last_error") or "")
+            else:
+                tun_err = "tun.status 返回值不是对象"
+        except Exception as e:  # noqa: BLE001
+            tun_err = f"tun.status 异常：{type(e).__name__}: {e}"
+            log(f"[阶段3 TUN恢复] {tun_err}")
+        if not enable_ok or tun_state != "running":
+            tun_failed = True
+            if not tun_fail_reason:
+                tun_fail_reason = (f"tun.enable 返回 ok=true，但 tun.status 最终 state={tun_state!r}"
+                                   f"（期望 running）")
+                if tun_err:
+                    tun_fail_reason += f"，last_error={tun_err}"
+            elif tun_state != "running":
+                tun_fail_reason += f"；tun.status 最终 state={tun_state!r}（期望 running）"
+            log(f"[阶段3 TUN恢复] 失败：{tun_fail_reason}")
+        else:
+            log(f"[阶段3 TUN恢复] 成功：TUN state=running pid={st.get('pid') if isinstance(st, dict) else None}")
+    else:
+        log("[阶段3 TUN恢复] config.tun.enabled=false，跳过 TUN（不要求 TUN running）")
     # 4) 出口自检
+    log("[阶段4 出网检测] 开始")
     bad = 0
     for host, path in (("www.google.com", "/generate_204"), ("chatgpt.com", "/")):
         try:
             res = probe(host, path)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             res = f"{type(e).__name__}: {e}"
-        log(f"出口探测 {host}{path} -> {res}")
+        log(f"[阶段4 出网检测] {host}{path} -> {res}")
         if " 200" not in res and " 204" not in res and " 302" not in res:
             bad += 1
-    # 5) 节点池自动维护（后台独立进程；用临时 sing-box 测速，不切在线内核、不碰 TUN）
-    #    nodes.py auto 自带单实例锁；这里先看一眼锁是否被占，被占就跳过，不重复拉起测速。
+    log(f"[阶段4 出网检测] 失败项={bad}")
+    # 5) 节点池自动维护（独立后台任务；失败只记自己的结果，不覆盖代理恢复结论）
+    nodes_status = "未启动"
     try:
         import nodes as nodes_mod
         try:
@@ -396,14 +442,27 @@ def main():
         except nodes_mod.LockError:
             busy = True
         if busy:
-            log("节点池自动维护已在运行，跳过重复启动")
+            nodes_status = "skipped(已有任务在跑)"
+            log("[阶段5 节点池维护] 节点池自动维护已在运行，跳过重复启动")
         else:
             pid_auto = spawn_detached([str(PYTHONW), str(ROOT / "nodes.py"), "auto"], ROOT)
-            log(f"节点池自动维护已在后台启动 pid={pid_auto}（日志 runtime\\nodes-auto.log）")
+            nodes_status = f"started pid={pid_auto}"
+            log(f"[阶段5 节点池维护] 已在后台启动 pid={pid_auto}"
+                f"（日志 runtime\\nodes-auto.log；结果独立记录，不影响代理恢复判定）")
     except Exception as e:  # noqa: BLE001
-        log(f"节点池自动维护启动失败：{type(e).__name__}: {e}")
-    log(f"=== recover 结束 失败项={bad} ===")
-    return 0 if bad == 0 else 5
+        nodes_status = f"start_failed:{type(e).__name__}"
+        log(f"[阶段5 节点池维护] 启动失败：{type(e).__name__}: {e}（不影响代理恢复判定）")
+    # 6) 汇总：TUN 未恢复或出网探测失败都不能返回 0
+    tun_text = "跳过(未启用)" if not want_tun else ("失败" if tun_failed else "成功")
+    if tun_failed:
+        log(f"[结果] 代理内核=成功 TUN=失败 出网探测失败项={bad} 节点池维护={nodes_status} "
+            f"原因={tun_fail_reason}")
+        return 9
+    if bad:
+        log(f"[结果] 代理内核=成功 TUN={tun_text} 出网探测失败项={bad} 节点池维护={nodes_status}")
+        return 5
+    log(f"[结果] 代理内核=成功 TUN={tun_text} 出网探测失败项=0 节点池维护={nodes_status}")
+    return 0
 
 
 if __name__ == "__main__":
