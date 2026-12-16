@@ -21,6 +21,7 @@ import socket
 import sys
 import urllib.request
 from pathlib import Path
+from lib.spawn import hidden_flags  # noqa: E402
 
 def _configure_stdio():
     """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
@@ -110,7 +111,7 @@ def main() -> int:
             f = tmp / "tun.json"
             f.write_text(cb.dumps(cfg_tun), encoding="utf-8")
             r = subprocess.run([str(sb), "check", "-c", str(f)], capture_output=True,
-                               text=True, timeout=60)
+                               text=True, timeout=60, creationflags=hidden_flags())
             # 地址列表必须与 config 的 tun.ipv6 一致：开=True 挂 v4+v6，关=False 只挂 v4
             # （2026-12-15 本机关掉 IPv6 接管：宿主没有 v6 出口，接了只会让每个 AAAA 目标白等 5 秒）
             want_v6 = bool(eng.get("ipv6"))
@@ -149,7 +150,8 @@ def main() -> int:
                 import subprocess
 
                 probe = subprocess.run(["netsh", "interface", "show", "interface",
-                                        f"name={iface}"], capture_output=True, timeout=8)
+                                        f"name={iface}"], capture_output=True, timeout=8,
+                                       creationflags=hidden_flags())
                 exists = probe.returncode == 0
                 if state == "off" and exists:
                     ok(False, f"TUN已关闭但网卡 {iface} 仍存在（残留，需要人工确认）")

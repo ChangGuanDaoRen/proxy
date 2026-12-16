@@ -265,7 +265,8 @@ class TestOfficialCheck(unittest.TestCase):
         p.write_text(cb.dumps(cfg), encoding="utf-8")
         try:
             r = subprocess.run([str(SINGBOX), "check", "-c", str(p)],
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, timeout=60,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         return r.returncode, (r.stdout or "") + (r.stderr or "")

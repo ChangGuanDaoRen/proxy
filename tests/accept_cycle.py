@@ -17,7 +17,8 @@ def state():
 def hkcu():
     ps = ("$k=Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';"
           "'{0}|{1}|{2}' -f $k.ProxyEnable,$k.ProxyServer,$k.AutoConfigURL")
-    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return out.stdout.strip()
 
 def port_open(p, timeout=1):

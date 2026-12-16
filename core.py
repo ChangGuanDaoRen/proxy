@@ -158,6 +158,7 @@ from lib.ports import (  # noqa: E402
     rewrite_json_ports as _rewrite_json_ports_impl,
     rewrite_ports,
 )
+from lib.spawn import hidden_flags  # noqa: E402
 
 
 def _now():
@@ -885,7 +886,8 @@ class Core:
         """查谁占着端口，只用于提示，绝不kill。"""
         try:
             r = subprocess.run(["netstat", "-ano", "-p", "TCP"],
-                               capture_output=True, timeout=6)
+                               capture_output=True, timeout=6,
+                               creationflags=hidden_flags())
             text = r.stdout.decode("gbk", errors="replace")
             for line in text.splitlines():
                 parts = line.split()
@@ -1484,7 +1486,8 @@ class Core:
         rc, err = None, ""
         try:
             r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                               capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+                               capture_output=True, timeout=15,
+                               creationflags=hidden_flags())
             rc = r.returncode
             err = ((r.stderr or b"") + (r.stdout or b"")).decode("gbk", errors="replace").strip()[:200]
         except Exception as e:  # noqa: BLE001
@@ -1679,7 +1682,8 @@ class Core:
                 bargs += shlex.split(extra, posix=False)
             bargs.append(str(o.get("home_url") or "about:blank").strip() or "about:blank")
             try:
-                proc = subprocess.Popen(bargs, creationflags=CREATE_NEW_PROCESS_GROUP)
+                proc = subprocess.Popen(bargs,
+                                        creationflags=hidden_flags(CREATE_NEW_PROCESS_GROUP))
                 binfo = proc_identity(proc.pid)
                 bcreated = (binfo.get("created")
                             if (binfo.get("status") or "") == STATUS_RUNNING else None)
@@ -1699,7 +1703,8 @@ class Core:
         try:
             out = subprocess.run(
                 ["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {name}"],
-                capture_output=True, text=True, timeout=8).stdout
+                capture_output=True, text=True, timeout=8,
+                creationflags=hidden_flags()).stdout
         except Exception:
             return False
         owned = {b.get("pid") for b in keep}
@@ -1769,7 +1774,7 @@ class Core:
                 pre_args = [p.strip('"').strip("'") for p in shlex.split(pre_text, posix=False)]
                 try:
                     done = subprocess.run(pre_args, cwd=work_dir, capture_output=True,
-                                          timeout=20, creationflags=CREATE_NO_WINDOW)
+                                          timeout=20, creationflags=hidden_flags())
                 except Exception as e:
                     return {"ok": False, "error": f"预置命令执行失败：{e}"}
                 if done.returncode != 0:
@@ -1789,7 +1794,7 @@ class Core:
                 proc = subprocess.Popen(
                     [exe] + args, cwd=work_dir,
                     stdout=self._log_handle, stderr=subprocess.STDOUT,
-                    creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                    creationflags=hidden_flags(CREATE_NEW_PROCESS_GROUP),
                 )
                 _job_assign(proc, "内核", self)
                 try:

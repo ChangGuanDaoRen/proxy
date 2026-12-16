@@ -17,6 +17,7 @@ import time
 import urllib.parse as up
 import urllib.request as ur
 from concurrent.futures import ThreadPoolExecutor
+from lib.spawn import hidden_flags  # noqa: E402
 
 try:
     import msvcrt
@@ -686,7 +687,8 @@ def _validate_pool_text(text):
         p = os.path.join(td, "pool.json")
         with open(p, "w", encoding="utf-8") as fh:
             fh.write(text)
-        r = subprocess.run([SINGBOX_EXE, "check", "-c", p], capture_output=True, timeout=60)
+        r = subprocess.run([SINGBOX_EXE, "check", "-c", p], capture_output=True, timeout=60,
+                           creationflags=hidden_flags())
         if r.returncode != 0:
             out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace").strip()
             raise RuntimeError("pool.json 未通过 sing-box check：" + out[:400])
@@ -1011,7 +1013,7 @@ def _port_owner(port):
     """谁在监听该 TCP 端口（netstat -ano + tasklist 映像名）。返回 {pid, exe}。"""
     try:
         r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, timeout=8,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                           creationflags=hidden_flags())
         text = r.stdout.decode("gbk", errors="replace")
         for line in text.splitlines():
             parts = line.split()
@@ -1025,7 +1027,7 @@ def _port_owner(port):
                 try:
                     out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
                                          capture_output=True, timeout=8,
-                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                                         creationflags=hidden_flags()).stdout
                     txt = out.decode("gbk", errors="replace").strip()
                     m = re.match(r'"([^"]*)"', txt)
                     if m:
@@ -1234,7 +1236,7 @@ def _auto_refresh_inner(workers, timeout, keep_dead, t0):
         proc = subprocess.Popen([SINGBOX_EXE, "run", "-c", cfg_path], cwd=HERE,
                                 stdout=err_fh, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                creationflags=hidden_flags())
         if not _pool_ready(AUTO_PORT, AUTO_API, proc=proc, timeout=30):
             try:
                 err_fh.flush()

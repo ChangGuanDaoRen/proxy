@@ -19,13 +19,15 @@ COORD_SCRIPT = ROOT / "tests" / "ui_coord_test.mjs"
 class TestObjectSelectionLogic(unittest.TestCase):
     def test_rapid_clicks_keep_both_objects(self):
         r = subprocess.run(["node", str(SCRIPT)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=120, cwd=str(ROOT))
+                           encoding="utf-8", errors="replace", timeout=120, cwd=str(ROOT),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-2000:])
         self.assertIn("PASS", r.stdout)
 
     def test_coordination_failures_and_stale_state(self):
         r = subprocess.run(["node", str(COORD_SCRIPT)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=120, cwd=str(ROOT))
+                           encoding="utf-8", errors="replace", timeout=120, cwd=str(ROOT),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-3000:])
         self.assertIn("PASS", r.stdout)
 

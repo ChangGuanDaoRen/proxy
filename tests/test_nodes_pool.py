@@ -373,6 +373,27 @@ class TestAutoRefresh(PoolCase):
             self.assertFalse(N._pool_ready(N.AUTO_PORT, N.AUTO_API, proc=Dead(), timeout=0.2))
 
 
+    def test_auto_refresh_temp_singbox_popen_hides_window(self):
+        captured = {}
+
+        class CapturePopen(FakePopen):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                captured["kw"] = dict(kw)
+
+        self.write_formal([_mk(1, tag="")], meta={})
+        patches = [
+            mock.patch.object(N, "_port_in_use", return_value=False),
+            mock.patch.object(N, "_pool_ready", return_value=True),
+            mock.patch.object(N, "_validate_pool_text", return_value=True),
+            mock.patch.object(N, "clash_delay", return_value=120),
+            mock.patch.object(N.subprocess, "Popen", CapturePopen),
+        ]
+        r = self._run_auto([_mk(1, tag="")], None, patches=patches)
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertTrue(captured["kw"]["creationflags"] & 0x08000000)
+
+
 class TestNodesLockAndCommit(PoolCase):
     def test_nodes_lock_is_exclusive_across_handles(self):
         with N.nodes_lock(timeout=0.0):

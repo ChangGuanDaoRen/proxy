@@ -173,7 +173,8 @@ class TestRealWindowsApi(unittest.TestCase):
         self.assertEqual(info["error"], "")
 
     def test_real_child_process_identity_then_exit(self):
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             pid = child.pid
             deadline = time.time() + 5.0

@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from lib.spawn import hidden_flags  # noqa: E402
 
 def _configure_stdio():
     """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
@@ -81,8 +82,9 @@ def wait_port(port, seconds):
 
 
 def spawn_detached(args, cwd):
-    flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    p = subprocess.Popen(args, cwd=str(cwd), creationflags=flags,
+    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP，并统一带 CREATE_NO_WINDOW
+    p = subprocess.Popen(args, cwd=str(cwd),
+                         creationflags=hidden_flags(0x00000008 | 0x00000200),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, close_fds=True)
     return p.pid
@@ -216,7 +218,8 @@ def _panel_pid(port):
     """谁在监听这个端口（用 netstat -ano，不依赖 PowerShell 的中文输出）。"""
     try:
         out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=20).stdout
+                             encoding="utf-8", errors="replace", timeout=20,
+                             creationflags=hidden_flags()).stdout
     except Exception:
         return None
     for line in out.splitlines():
@@ -236,7 +239,8 @@ def _proc_start_epoch(pid):
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
              f"(Get-Process -Id {int(pid)} -ErrorAction Stop).StartTime.ToFileTimeUtc()"],
-            capture_output=True, text=True, timeout=30).stdout.strip()
+            capture_output=True, text=True, timeout=30,
+            creationflags=hidden_flags()).stdout.strip()
         return int(out.splitlines()[0]) / 1e7 - 11644473600
     except Exception:
         return None
@@ -246,7 +250,8 @@ def _pid_alive(pid):
     """进程是否存活；查不到时保守当作还活着（避免误以为已退出）。"""
     try:
         out = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
-                             capture_output=True, timeout=10).stdout.decode("gbk", "replace")
+                             capture_output=True, timeout=10,
+                             creationflags=hidden_flags()).stdout.decode("gbk", "replace")
         return str(int(pid)) in out
     except Exception:
         return True
@@ -259,7 +264,8 @@ def _proc_cmdline(pid):
             ["powershell", "-NoProfile", "-Command",
              f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' "
              f"-ErrorAction SilentlyContinue).CommandLine"],
-            capture_output=True, text=True, timeout=30).stdout.strip()
+            capture_output=True, text=True, timeout=30,
+            creationflags=hidden_flags()).stdout.strip()
         return out
     except Exception:
         return ""
@@ -390,7 +396,8 @@ def main():
             time.sleep(2)
             try:
                 r = subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                                   capture_output=True, timeout=20)
+                                   capture_output=True, timeout=20,
+                                   creationflags=hidden_flags())
                 if r.returncode != 0:
                     log(f"taskkill 返回码 {r.returncode}（旧面板 pid={pid}）")
             except Exception as e:  # noqa: BLE001

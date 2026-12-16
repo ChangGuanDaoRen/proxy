@@ -587,6 +587,7 @@ class TestOldPanelRestartSafety(RecoverCase):
         action_calls = []
         spawns = []
         taskkills = []
+        run_kwargs = []
         status_n = {"n": 0}
 
         def fake_port_open(port, host="127.0.0.1", timeout=0.6):
@@ -625,6 +626,7 @@ class TestOldPanelRestartSafety(RecoverCase):
             return {"ok": True}
 
         def fake_run(cmd, **kw):
+            run_kwargs.append(dict(kw))
             if cmd and str(cmd[0]).lower().endswith("taskkill"):
                 taskkills.append(list(cmd))
                 state["old_alive"] = False
@@ -658,14 +660,17 @@ class TestOldPanelRestartSafety(RecoverCase):
             rc = recover.main()
         txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8") \
             if (self.tmp / "recover.log").exists() else ""
-        return rc, actions, action_calls, spawns, taskkills, txt
+        return rc, actions, action_calls, spawns, taskkills, txt, run_kwargs
 
     def test_normal_restart_path_checks_stop_status_then_pid_and_health(self):
-        rc, actions, action_calls, spawns, taskkills, txt = self._normal_restart()
+        rc, actions, action_calls, spawns, taskkills, txt, run_kwargs = self._normal_restart()
         self.assertEqual(rc, 0)
         self.assertEqual(actions, ["tun.stop", "tun.status", "targets.set_active",
                                    "tun.enable", "tun.status"])
         self.assertEqual(taskkills, [["taskkill", "/F", "/PID", "4321"]])
+        self.assertEqual(len(run_kwargs), 1)
+        self.assertTrue(run_kwargs[0].get("creationflags", 0) & 0x08000000,
+                        "recover taskkill 必须带 CREATE_NO_WINDOW")
         self.assertEqual(len(spawns), 2)
         self.assertTrue(any("server.py" in a for a in spawns[0]))
         self.assertTrue(any("nodes.py" in a for a in spawns[1]))
@@ -677,7 +682,7 @@ class TestOldPanelRestartSafety(RecoverCase):
         self.assertIn("阶段5 节点池维护", txt)
 
     def test_restart_new_panel_pid_mismatch_aborts_before_phase2(self):
-        rc, actions, _calls, spawns, taskkills, txt = self._normal_restart(
+        rc, actions, _calls, spawns, taskkills, txt, _kw = self._normal_restart(
             new_listener_pid=9999, wait_timeout=0.05)
         self.assertEqual(rc, 2)
         self.assertEqual(actions, ["tun.stop", "tun.status"])
@@ -687,7 +692,7 @@ class TestOldPanelRestartSafety(RecoverCase):
         self.assertNotIn("阶段2 代理内核恢复", txt)
 
     def test_restart_new_panel_health_failure_aborts_before_phase2(self):
-        rc, actions, _calls, spawns, taskkills, txt = self._normal_restart(
+        rc, actions, _calls, spawns, taskkills, txt, _kw = self._normal_restart(
             health=(False, "state 缺失"), wait_timeout=0.05)
         self.assertEqual(rc, 2)
         self.assertEqual(actions, ["tun.stop", "tun.status"])
