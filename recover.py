@@ -88,6 +88,36 @@ def spawn_detached(args, cwd):
     return p.pid
 
 
+def _read_tun_enabled():
+    """读取并校验 config.json 的 tun.enabled。
+
+    返回 (enabled, stage, error)：任何读取/解析/结构错误都返回 enabled=None，
+    调用方必须 fail-closed，不能把配置未知当成 tun.enabled=false。
+    """
+    path = ROOT / "config.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception as e:  # noqa: BLE001
+        return None, "读取", f"读取 config.json 失败：{type(e).__name__}: {e}"
+    try:
+        cfg = json.loads(text)
+    except Exception as e:  # noqa: BLE001
+        return None, "解析", f"解析 config.json 失败：{type(e).__name__}: {e}"
+    if not isinstance(cfg, dict):
+        return None, "结构校验", f"config.json 结构校验失败：根对象必须是对象(dict)，实际 {type(cfg).__name__}"
+    if "tun" not in cfg:
+        return None, "结构校验", "config.json 结构校验失败：缺少 tun 对象"
+    tun = cfg.get("tun")
+    if not isinstance(tun, dict):
+        return None, "结构校验", f"config.json 结构校验失败：tun 必须是对象(dict)，实际 {type(tun).__name__}"
+    if "enabled" not in tun:
+        return None, "结构校验", "config.json 结构校验失败：tun.enabled 缺失"
+    en = tun.get("enabled")
+    if not isinstance(en, bool):
+        return None, "结构校验", f"config.json 结构校验失败：tun.enabled 必须是布尔值，实际 {type(en).__name__}"
+    return en, "", ""
+
+
 def _read_service_cfg():
     """读 config.json 的 service 段；失败返回 (None, 可读错误)。"""
     try:
@@ -350,6 +380,14 @@ def main():
         if not ok:
             log("面板没起来或健康检查未通过，放弃（不改 HKCU）")
             return 2
+    # 1.5) 配置读取/解析/结构校验必须成功，才能判断是否需要恢复 TUN。
+    #      配置未知时 fail-closed：不能当作 tun.enabled=false 跳过 TUN，也不能擅自启用/停止 TUN。
+    want_tun, cfg_stage, cfg_err = _read_tun_enabled()
+    if cfg_err:
+        log(f"[配置阶段 {cfg_stage}] {cfg_err}；无法判断 TUN 是否应恢复，中止恢复"
+            f"（配置未知，不启用或停止 TUN）")
+        log(f"[结果] 配置{cfg_stage}失败，返回 10（未改动 TUN/代理状态）")
+        return 10
     # 2) 让「系统全局」生效：面板按选中内核起内核并写固定端口代理
     log("[阶段2 代理内核恢复] targets.set_active 开始")
     try:
@@ -370,12 +408,6 @@ def main():
     # 3) TUN 接管：config 里 tun.enabled 为真就让它起来，并核对最终状态
     tun_failed = False
     tun_fail_reason = ""
-    want_tun = False
-    try:
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-        want_tun = bool((cfg.get("tun") or {}).get("enabled"))
-    except Exception as e:  # noqa: BLE001
-        log(f"[阶段3 TUN恢复] 读 config.json 失败，跳过 TUN：{type(e).__name__}: {e}")
     if want_tun:
         log("[阶段3 TUN恢复] config.tun.enabled=true，执行 tun.enable")
         enable_ok = False

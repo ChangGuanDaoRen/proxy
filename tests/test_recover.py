@@ -210,8 +210,13 @@ class TestRecoverPhaseResults(RecoverCase):
         (self.tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
 
     def _run_main(self, tun_enabled=True, set_active=None, enable=None, status=None,
-                  probes=None, spawn_nodes=None):
-        self._write_full(tun_enabled)
+                  probes=None, spawn_nodes=None, write_config=True, config_text=None,
+                  extra_patches=None):
+        if write_config:
+            if config_text is None:
+                self._write_full(tun_enabled)
+            else:
+                (self.tmp / "config.json").write_text(config_text, encoding="utf-8")
         actions = []
         spawned = []
 
@@ -252,7 +257,7 @@ class TestRecoverPhaseResults(RecoverCase):
             mock.patch.object(recover, "spawn_detached", side_effect=fake_spawn),
             mock.patch.object(nodes_mod, "AUTO_LOCK_FILE", str(self.tmp / ".auto.lock")),
         ]
-        for p in patches:
+        for p in list(extra_patches or []) + patches:
             p.start()
             self.addCleanup(p.stop)
         rc = recover.main()
@@ -315,6 +320,68 @@ class TestRecoverPhaseResults(RecoverCase):
         self.assertEqual(rc, 0, "节点池维护失败不应覆盖已成功的代理/TUN恢复结论")
         self.assertIn("阶段5 节点池维护", txt)
         self.assertIn("启动失败", txt)
+
+
+
+    # ---- 配置读取/解析/结构校验失败必须 fail-closed（不得当作 tun.enabled=false 返回 0）
+
+    def _assert_config_fail_closed(self, rc, actions, spawned, txt, stage_word):
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rc, 10)
+        self.assertEqual(actions, [], "配置未知时不得调用任何 action（含 targets.set_active/tun.*）")
+        self.assertEqual(spawned, [])
+        self.assertNotIn("跳过 TUN", txt)
+        self.assertIn("配置阶段", txt)
+        self.assertIn(stage_word, txt)
+        self.assertIn("无法判断 TUN 是否应恢复", txt)
+        self.assertIn("返回 10", txt)
+
+    def test_config_missing_returns_nonzero(self):
+        rc, actions, spawned, txt = self._run_main(write_config=False)
+        self._assert_config_fail_closed(rc, actions, spawned, txt, "读取")
+
+    def test_config_unreadable_returns_nonzero(self):
+        self._write_full()
+        orig = Path.read_text
+        cfg_path = self.tmp / "config.json"
+
+        def deny(self, *a, **k):
+            if self == cfg_path:
+                raise PermissionError("拒绝访问")
+            return orig(self, *a, **k)
+
+        rc, actions, spawned, txt = self._run_main(
+            extra_patches=[mock.patch.object(Path, "read_text", deny)])
+        self._assert_config_fail_closed(rc, actions, spawned, txt, "读取")
+
+    def test_config_invalid_json_returns_nonzero(self):
+        rc, actions, spawned, txt = self._run_main(config_text="{not valid json")
+        self._assert_config_fail_closed(rc, actions, spawned, txt, "解析")
+
+    def test_config_root_not_object_returns_nonzero(self):
+        rc, actions, spawned, txt = self._run_main(config_text='["not", "dict"]')
+        self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
+
+    def test_config_tun_field_wrong_type_returns_nonzero(self):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        rc, actions, spawned, txt = self._run_main(
+            config_text=json.dumps({"service": svc, "tun": "yes"}))
+        self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
+
+    def test_config_tun_enabled_wrong_type_returns_nonzero(self):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        rc, actions, spawned, txt = self._run_main(
+            config_text=json.dumps({"service": svc, "tun": {"enabled": "false"}}))
+        self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
+
+    def test_config_tun_missing_returns_nonzero(self):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        rc, actions, spawned, txt = self._run_main(
+            config_text=json.dumps({"service": svc}))
+        self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
 
 
 if __name__ == "__main__":
