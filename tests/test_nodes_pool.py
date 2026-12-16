@@ -80,3 +80,305 @@ class TestQualitySort(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- 数据保留 / 暂存提交 / 并发锁
+import hashlib
+import shutil
+import tempfile
+import time
+from unittest import mock
+
+NODE_URI = ("vless://11111111-1111-1111-1111-111111111111@example{n}.com:443"
+            "?security=tls&sni=example{n}.com#node{n}")
+
+
+def _uri(n):
+    return NODE_URI.format(n=n)
+
+
+def _mk(n, source="pawdroid", **kw):
+    uri = _uri(n)
+    p = N.parse_uri(uri, source)
+    rec = {"id": "%s-%s" % (N.SRC_ABBR.get(source, "sub"),
+                            hashlib.sha1(uri.encode("utf-8")).hexdigest()[:10]),
+           "tag": "", "remark": p["remark"] or "x", "type": p["type"],
+           "server": p["server"], "port": p["port"], "enabled": True, "source": source,
+           "delay_ms": None, "last_test": None, "last_ok": None, "raw_uri": uri, "note": ""}
+    rec.update(kw)
+    return rec
+
+
+class FakePopen:
+    def __init__(self, *a, **kw):
+        self.pid = 4242
+        self._rc = None
+
+    def poll(self):
+        return self._rc
+
+    def terminate(self):
+        self._rc = 0
+
+    def wait(self, timeout=None):
+        self._rc = 0
+        return 0
+
+    def kill(self):
+        self._rc = -9
+
+
+class PoolCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pooltest-"))
+        self.pools = self.tmp / "pools"
+        self.pools.mkdir()
+        self.active_dir = self.tmp / "active"
+        self.active_dir.mkdir()
+        self.nodes_json = self.pools / "nodes.json"
+        self.pool_json = self.pools / "pool.json"
+        self.active_pool = self.active_dir / "pool.json"
+        self.fake_sb = self.tmp / "sing-box.exe"
+        self.fake_sb.write_bytes(b"stub")
+        for name, val in (
+            ("POOL_DIR", str(self.pools)), ("NODES_JSON", str(self.nodes_json)),
+            ("POOL_JSON", str(self.pool_json)), ("ACTIVE_POOL", str(self.active_pool)),
+            ("LOCK_FILE", str(self.pools / ".nodes.lock")),
+            ("AUTO_LOCK_FILE", str(self.pools / ".auto.lock")),
+            ("AUTO_LOG", str(self.tmp / "nodes-auto.log")),
+            ("SINGBOX_EXE", str(self.fake_sb)),
+            ("_validate_pool_text", lambda text: True),
+        ):
+            p = mock.patch.object(N, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_formal(self, nodes, meta=None):
+        N.save_nodes(nodes, str(self.nodes_json), meta=meta or {})
+
+    def auto_ok_env(self, delay_fn):
+        """把 auto_refresh 的外部依赖全打桩（不联网、不启真进程、不跑真 sing-box check）。"""
+        patches = [
+            mock.patch.object(N, "_port_in_use", return_value=False),
+            mock.patch.object(N, "_pool_ready", return_value=True),
+            mock.patch.object(N, "_validate_pool_text", return_value=True),
+            mock.patch.object(N, "clash_delay", side_effect=delay_fn),
+            mock.patch.object(N.subprocess, "Popen", FakePopen),
+        ]
+        return patches
+
+
+class TestBuildPreservesUserData(PoolCase):
+    def _stats(self, **kw):
+        st = dict(raw=0, parsed=0, drop_scheme=0, drop_xhttp=0, drop_invalid=0, dup=0,
+                  tcp_ok=0, tcp_bad=0)
+        st.update(kw)
+        return st
+
+    def test_build_preserves_disabled_remark_note_and_manual_nodes(self):
+        prev = [
+            _mk(1, source="pawdroid", tag="pd-001", enabled=False, remark="我的备注",
+                note="用户备注", delay_ms=123, last_test="2026-12-15 10:00:00",
+                last_ok="2026-12-15 10:00:00"),
+            _mk(99, source="manual", tag="man-001", enabled=True, remark="手动节点",
+                note="保留", delay_ms=50, last_test="t", last_ok="t"),
+        ]
+        self.write_formal(prev, meta={"manual_tag": "man-001", "custom": "keep"})
+        with mock.patch.object(N, "iter_subs", return_value=[("pawdroid", _uri(1)), ("pawdroid", _uri(2))]):
+            nodes, pool, stats = N.build(sources=[("pawdroid", "http://example.invalid")],
+                                         use_probe=False, include_v2rayn=False)
+        by_uri = {n["raw_uri"]: n for n in nodes}
+        old = by_uri[_uri(1)]
+        self.assertEqual(old["tag"], "pd-001")
+        self.assertFalse(old["enabled"], "已禁用节点不能被自动重新启用")
+        self.assertEqual(old["remark"], "我的备注")
+        self.assertEqual(old["note"], "用户备注")
+        self.assertEqual(old["delay_ms"], 123)
+        self.assertEqual(old["last_test"], "2026-12-15 10:00:00")
+        self.assertEqual(old["last_ok"], "2026-12-15 10:00:00")
+        self.assertIn(_uri(99), by_uri, "手动节点必须在订阅刷新后保留")
+        self.assertEqual(by_uri[_uri(99)]["tag"], "man-001")
+        meta = N.load_meta(str(self.nodes_json))
+        self.assertEqual(meta.get("manual_tag"), "man-001")
+        self.assertEqual(meta.get("custom"), "keep")
+        # 禁用的旧节点不进 pool 配置；启用的手动节点进
+        tags = {o.get("tag") for o in pool["outbounds"]}
+        self.assertNotIn("pd-001", tags)
+        self.assertIn("man-001", tags)
+        self.assertEqual(self.nodes_json.exists(), True)
+        self.assertEqual(self.pool_json.exists(), True)
+        self.assertEqual(self.active_pool.read_bytes(), self.pool_json.read_bytes(),
+                         "active/pool.json 必须与 pools/pool.json 一致")
+
+    def test_build_keeps_manual_node_even_if_subscription_does_not_include_it(self):
+        prev = [_mk(7, source="manual", tag="man-001", enabled=True)]
+        self.write_formal(prev)
+        with mock.patch.object(N, "iter_subs", return_value=[("pawdroid", _uri(2))]):
+            nodes, _pool, _stats = N.build(sources=[("pawdroid", "http://example.invalid")],
+                                           use_probe=False, include_v2rayn=False)
+        self.assertIn("man-001", {n["tag"] for n in nodes})
+        self.assertIn(_uri(7), {n["raw_uri"] for n in nodes})
+
+
+class TestAutoRefresh(PoolCase):
+    def _stats(self, **kw):
+        st = dict(raw=2, parsed=2, drop_scheme=0, drop_xhttp=0, drop_invalid=0, dup=0,
+                  tcp_ok=2, tcp_bad=0)
+        st.update(kw)
+        return st
+
+    def _run_auto(self, fresh, delay_fn, patches=None):
+        patches = patches if patches is not None else self.auto_ok_env(delay_fn)
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        with mock.patch.object(N, "collect_nodes", return_value=(fresh, self._stats())):
+            return N.auto_refresh()
+
+    def test_auto_refresh_preserves_manual_disabled_remark_and_manual_tag(self):
+        prev = [
+            _mk(1, tag="pd-001", enabled=False, remark="禁用备注", note="禁用说明"),
+            _mk(99, source="manual", tag="man-001", enabled=True, remark="手动",
+                delay_ms=50, last_test="2026-12-15 10:00:00", last_ok="2026-12-15 10:00:00"),
+        ]
+        self.write_formal(prev, meta={"manual_tag": "man-001"})
+        fresh = [_mk(1, tag=""), _mk(2, tag="")]
+        r = self._run_auto(fresh, lambda tag, timeout=0, api=None: 150 if tag == "pd-002" else None)
+        self.assertTrue(r["ok"], r.get("error"))
+        saved = N.load_nodes(str(self.nodes_json))
+        by_uri = {n["raw_uri"]: n for n in saved}
+        self.assertFalse(by_uri[_uri(1)]["enabled"], "禁用状态必须保持")
+        self.assertEqual(by_uri[_uri(1)]["remark"], "禁用备注")
+        self.assertEqual(by_uri[_uri(1)]["note"], "禁用说明")
+        self.assertIn(_uri(99), by_uri, "手动节点必须在自动维护后保留")
+        self.assertTrue(by_uri[_uri(2)]["enabled"])
+        self.assertEqual(by_uri[_uri(2)]["delay_ms"], 150)
+        meta = N.load_meta(str(self.nodes_json))
+        self.assertEqual(meta.get("manual_tag"), "man-001", "有效的手动选择必须保留")
+        self.assertEqual(self.active_pool.read_bytes(), self.pool_json.read_bytes())
+
+    def test_auto_refresh_clears_manual_tag_when_node_disabled_and_records_reason(self):
+        prev = [_mk(99, source="manual", tag="man-001", enabled=False,
+                    delay_ms=50, last_test="t", last_ok="t")]
+        self.write_formal(prev, meta={"manual_tag": "man-001"})
+        r = self._run_auto([_mk(2, tag="")], lambda tag, timeout=0, api=None: 120)
+        self.assertTrue(r["ok"], r.get("error"))
+        meta = N.load_meta(str(self.nodes_json))
+        self.assertIsNone(meta.get("manual_tag"))
+        self.assertEqual(meta["manual_tag_cleared"]["tag"], "man-001")
+        self.assertEqual(meta["manual_tag_cleared"]["reason"], "被用户禁用")
+        self.assertIn("清除手动出口选择", Path(N.AUTO_LOG).read_text(encoding="utf-8"))
+
+    def test_auto_refresh_clears_manual_tag_when_node_missing(self):
+        self.write_formal([_mk(1, tag="pd-001")], meta={"manual_tag": "ghost-999"})
+        r = self._run_auto([_mk(2, tag="")], lambda tag, timeout=0, api=None: 120)
+        self.assertTrue(r["ok"], r.get("error"))
+        meta = N.load_meta(str(self.nodes_json))
+        self.assertIsNone(meta.get("manual_tag"))
+        self.assertEqual(meta["manual_tag_cleared"]["reason"], "节点已不存在")
+
+    def test_auto_refresh_failure_leaves_formal_files_untouched(self):
+        prev = [_mk(1, tag="pd-001", enabled=True, delay_ms=80, last_test="t", last_ok="t")]
+        self.write_formal(prev, meta={"manual_tag": "pd-001"})
+        before_nodes = self.nodes_json.read_bytes()
+        before_pool = self.pool_json.read_bytes() if self.pool_json.exists() else b""
+        # 测速全部失败 → kept 为空 → 失败；正式文件一个字节都不能动
+        r = self._run_auto([_mk(2, tag="")], lambda tag, timeout=0, api=None: None)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.nodes_json.read_bytes(), before_nodes)
+        if self.pool_json.exists():
+            self.assertEqual(self.pool_json.read_bytes(), before_pool)
+
+    def test_auto_refresh_keeps_node_added_by_panel_during_run(self):
+        prev = [_mk(1, tag="pd-001", enabled=True, delay_ms=80, last_test="t", last_ok="t")]
+        self.write_formal(prev, meta={})
+
+        def delay(tag, timeout=0, api=None):
+            # 模拟测速期间面板新增了一条手动节点（写正式 nodes.json）
+            cur = N.load_nodes(str(self.nodes_json))
+            cur.append(_mk(88, source="manual", tag="man-002", enabled=True, remark="期间新增"))
+            N.save_nodes(cur, str(self.nodes_json), meta=N.load_meta(str(self.nodes_json)))
+            return 120
+
+        r = self._run_auto([_mk(1, tag=""), _mk(2, tag="")], delay)
+        self.assertTrue(r["ok"], r.get("error"))
+        saved = N.load_nodes(str(self.nodes_json))
+        by_tag = {n["tag"]: n for n in saved}
+        self.assertIn("man-002", by_tag, "自动维护提交不得覆盖期间面板新增的节点")
+        self.assertEqual(by_tag["man-002"]["remark"], "期间新增")
+        self.assertIn("pd-002", by_tag)
+
+    def test_auto_refresh_single_instance(self):
+        self.write_formal([_mk(1, tag="pd-001")], meta={})
+        with N.file_lock(N.AUTO_LOCK_FILE, timeout=0.0, label="测试占用"):
+            with mock.patch.object(N, "collect_nodes", side_effect=AssertionError("不应执行采集")):
+                r = N.auto_refresh()
+        self.assertFalse(r["ok"])
+        self.assertTrue(r.get("busy"))
+
+    def test_auto_refresh_fails_clearly_when_temp_port_occupied(self):
+        self.write_formal([_mk(1, tag="pd-001")], meta={})
+        before = self.nodes_json.read_bytes()
+        patches = self.auto_ok_env(lambda tag, timeout=0, api=None: 120)
+        patches += [
+            mock.patch.object(N, "_port_in_use", side_effect=lambda p: int(p) == N.AUTO_PORT),
+            mock.patch.object(N, "_port_owner", return_value={"pid": 777, "exe": "other.exe"}),
+            mock.patch.object(N.subprocess, "Popen", side_effect=AssertionError("端口被占时不得拉起临时内核")),
+        ]
+        r = self._run_auto([_mk(1, tag="")], None, patches=patches)
+        self.assertFalse(r["ok"])
+        self.assertIn("已被占用", r.get("error", ""))
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+
+    def test_pool_ready_rejects_foreign_listener_and_never_calls_api(self):
+        class Alive:
+            pid = 2222
+
+            def poll(self):
+                return None
+
+        with mock.patch.object(N, "_port_owner",
+                               return_value={"pid": 1111, "exe": "other.exe"}), \
+                mock.patch.object(N.ur, "build_opener",
+                                  side_effect=AssertionError("不得向别人的 Clash API 发请求")):
+            self.assertFalse(N._pool_ready(N.AUTO_PORT, N.AUTO_API, proc=Alive(), timeout=0.2))
+
+    def test_pool_ready_rejects_exited_process(self):
+        class Dead:
+            pid = 2222
+
+            def poll(self):
+                return 1
+
+        with mock.patch.object(N, "_port_owner", return_value={"pid": 2222, "exe": "sing-box.exe"}):
+            self.assertFalse(N._pool_ready(N.AUTO_PORT, N.AUTO_API, proc=Dead(), timeout=0.2))
+
+
+class TestNodesLockAndCommit(PoolCase):
+    def test_nodes_lock_is_exclusive_across_handles(self):
+        with N.nodes_lock(timeout=0.0):
+            with self.assertRaises(N.LockError):
+                with N.nodes_lock(timeout=0.1):
+                    pass
+
+    def test_commit_library_validation_failure_leaves_files_untouched(self):
+        self.write_formal([_mk(1, tag="pd-001", enabled=True, delay_ms=80, last_test="t", last_ok="t")],
+                          meta={"manual_tag": "pd-001"})
+        N.commit_library(N.load_nodes(str(self.nodes_json)), N.load_meta(str(self.nodes_json)))
+        before_nodes = self.nodes_json.read_bytes()
+        before_pool = self.pool_json.read_bytes()
+        with mock.patch.object(N, "_validate_pool_text", side_effect=RuntimeError("check failed")):
+            with self.assertRaises(RuntimeError):
+                N.commit_library(N.load_nodes(str(self.nodes_json)), N.load_meta(str(self.nodes_json)))
+        self.assertEqual(self.nodes_json.read_bytes(), before_nodes)
+        self.assertEqual(self.pool_json.read_bytes(), before_pool)
+        self.assertEqual(list(self.pools.glob("*.tmp")), [])
+
+    def test_save_nodes_uses_unique_temp_and_leaves_no_tmp(self):
+        N.save_nodes([_mk(1, tag="pd-001")], str(self.nodes_json), meta={})
+        self.assertEqual(list(self.pools.glob("*.tmp")), [])
+        data = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(data["nodes"][0]["tag"], "pd-001")

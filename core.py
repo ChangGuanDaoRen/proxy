@@ -3354,7 +3354,8 @@ class Core:
         except Exception as exc:
             return {"ok": False, "error": "clash_api调用失败：%s: %s" % (type(exc).__name__, exc)}
         try:
-            node_pool.set_manual(tag)      # 记住选择，下次rebuild的selector.default跟着走
+            with node_pool.nodes_lock(timeout=5.0):
+                node_pool.set_manual(tag)      # 记住选择，下次rebuild的selector.default跟着走
         except Exception as exc:
             self.log("写meta.manual_tag失败: %s" % exc)
         return {"ok": True, "mode": "manual" if tag else "auto", "tag": tag, "now": now}
@@ -3366,6 +3367,13 @@ class Core:
         _, _, api_port = mod.CLASH_API.partition(":")
         if not self.port_open(int(api_port or 9090)):
             return {"ok": False, "error": f"clash_api {mod.CLASH_API} 未监听：先把节点池内核跑起来再测速"}
+        try:
+            with mod.nodes_lock(timeout=5.0):
+                return self._nodes_test_locked(mod, workers, timeout, url)
+        except mod.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未执行测速：" + str(exc)}
+
+    def _nodes_test_locked(self, mod, workers, timeout, url):
         all_nodes = mod.load_nodes()
         targets = [n for n in all_nodes if n.get("enabled") and n.get("tag")]
         if not targets:
@@ -3392,8 +3400,7 @@ class Core:
         except Exception as exc:
             heal = {"changed": False, "error": "%s: %s" % (type(exc).__name__, exc)}
         meta["auto_exit"] = heal
-        with self.lock:
-            mod.save_nodes(all_nodes, None, meta)
+        mod.save_nodes(all_nodes, None, meta)
         self.log(f"节点池测速完成ok={ok_n} fail={len(targets) - ok_n} 耗时={meta['elapsed_s']}s")
         if heal.get("log"):
             self.log(heal["log"])
@@ -3420,9 +3427,17 @@ class Core:
                 "remark": p["remark"] or ("%s:%d" % (p["server"], p["port"])), "type": p["type"],
                 "server": p["server"], "port": p["port"], "enabled": True, "source": "manual",
                 "delay_ms": None, "last_test": None, "last_ok": None, "raw_uri": uri, "note": ""}
-        with self.lock:
-            all_nodes.append(item)
-            mod.save_nodes(all_nodes)
+        try:
+            with mod.nodes_lock(timeout=5.0):
+                all_nodes = mod.load_nodes()   # 锁内重新读取，避免覆盖其他进程刚写入的修改
+                if any((n.get("raw_uri") or "") == uri for n in all_nodes):
+                    return {"ok": False, "error": "该节点已存在"}
+                tag = "man-%03d" % (sum(1 for n in all_nodes if n.get("source") == "manual") + 1)
+                item["tag"] = tag
+                all_nodes.append(item)
+                mod.save_nodes(all_nodes)
+        except mod.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未新增：" + str(exc)}
         self.log(f"节点池新增节点tag={tag} type={p['type']}")
         return {"ok": True, "tag": tag, "node": self._node_public(item)}
 
@@ -3433,12 +3448,15 @@ class Core:
         tag = str(tag or "").strip()
         if not tag:
             return {"ok": False, "error": "缺少tag"}
-        all_nodes = mod.load_nodes()
-        keep = [n for n in all_nodes if n.get("tag") != tag]
-        if len(keep) == len(all_nodes):
-            return {"ok": False, "error": f"没有tag={tag} 的节点"}
-        with self.lock:
-            mod.save_nodes(keep)
+        try:
+            with mod.nodes_lock(timeout=5.0):
+                all_nodes = mod.load_nodes()
+                keep = [n for n in all_nodes if n.get("tag") != tag]
+                if len(keep) == len(all_nodes):
+                    return {"ok": False, "error": f"没有tag={tag} 的节点"}
+                mod.save_nodes(keep)
+        except mod.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未删除：" + str(exc)}
         self.log(f"节点池删除节点tag={tag} 剩余={len(keep)}")
         return {"ok": True, "tag": tag, "left": len(keep)}
 
@@ -3450,41 +3468,48 @@ class Core:
         keys = [k for k in patch if k in ("enabled", "remark", "note")]
         if not tag or not keys:
             return {"ok": False, "error": "缺少tag，或没有可改字段（只支持enabled / remark / note）"}
-        all_nodes = mod.load_nodes()
-        hit = next((n for n in all_nodes if n.get("tag") == tag), None)
-        if not hit:
-            return {"ok": False, "error": f"没有tag={tag} 的节点"}
-        with self.lock:
-            for k in keys:
-                hit[k] = bool(patch[k]) if k == "enabled" else str(patch[k])
-            mod.save_nodes(all_nodes)
+        try:
+            with mod.nodes_lock(timeout=5.0):
+                all_nodes = mod.load_nodes()
+                hit = next((n for n in all_nodes if n.get("tag") == tag), None)
+                if not hit:
+                    return {"ok": False, "error": f"没有tag={tag} 的节点"}
+                for k in keys:
+                    hit[k] = bool(patch[k]) if k == "enabled" else str(patch[k])
+                mod.save_nodes(all_nodes)
+        except mod.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未修改：" + str(exc)}
         self.log(f"节点池修改节点tag={tag} 字段={'/'.join(keys)}")
         return {"ok": True, "tag": tag, "node": self._node_public(hit)}
 
     def _sync_active_pool(self):
-        """把pools\\pool.json原子同步到生效副本active\\pool.json。
-
-        内核启动读的是active副本（_ensure_active发现存在就不覆盖），只写pools会让下次启动回到旧副本。
-        nodes_update / pool_build两条重建pool.json的路径都要走这里。
-        """
+        """把pools\\pool.json原子同步到生效副本active\\pool.json（唯一临时名）。"""
         mod = self._pool()
         src = Path(mod.POOL_JSON)
         active = self._active_path(self._preset("pool") or {"id": "pool", "config_path": "pool.json"})
         active.parent.mkdir(parents=True, exist_ok=True)
-        active_tmp = active.with_name(active.name + ".sync-new")
-        active_tmp.write_bytes(src.read_bytes())
-        os.replace(active_tmp, active)
+        tmp = active.with_name(f"{active.name}.{os.getpid()}.{threading.get_ident()}.sync-new")
+        try:
+            tmp.write_bytes(src.read_bytes())
+            os.replace(tmp, active)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
         self.log(f"已同步active/{active.name}（{src.stat().st_size} bytes）")
         return active
 
     @_locked
     def nodes_update(self):
-        """更新订阅：重抓4个免费源 + 旧库，重建nodes.json与pool.json（会联网，约1分钟）。"""
+        """更新订阅：重抓6个免费源 + 旧库，重建nodes.json与pool.json（会联网，约1分钟）。"""
         mod = self._pool()
         t0 = time.time()
-        with self.lock:
+        try:
             all_nodes, pool, stats = mod.build()
-            self._sync_active_pool()
+        except mod.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未更新：" + str(exc)}
         by_src = {}
         for n in all_nodes:
             by_src[n.get("source", "")] = by_src.get(n.get("source", ""), 0) + 1
@@ -3498,14 +3523,15 @@ class Core:
     def pool_build(self):
         """仅生成配置：按现有nodes.json重建pool.json，不联网、不启停内核。"""
         mod = self._pool()
-        all_nodes = mod.load_nodes()
-        path = Path(mod.POOL_JSON)
-        before = path.stat().st_size if path.is_file() else 0
-        pool = mod.build_pool(all_nodes)
-        with self.lock:
-            mod.save_nodes(pool, str(path))
-            self._sync_active_pool()
-        st = path.stat()
+        try:
+            with mod.nodes_lock(timeout=5.0):
+                all_nodes = mod.load_nodes()
+                path = Path(mod.POOL_JSON)
+                before = path.stat().st_size if path.is_file() else 0
+                pool, _meta = mod.commit_library(all_nodes, mod.load_meta())
+                st = path.stat()
+        except mod.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未重建：" + str(exc)}
         gen = {"path": str(path), "before": before, "after": st.st_size,
                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))}
         enabled = sum(1 for n in all_nodes if n.get("enabled"))

@@ -2,6 +2,7 @@
 import base64
 import binascii
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -11,15 +12,28 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse as up
 import urllib.request as ur
 from concurrent.futures import ThreadPoolExecutor
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - 非 Windows
+    msvcrt = None
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - 非 POSIX
+    fcntl = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 POOL_DIR = os.path.join(HERE, "runtime", "pools")
 NODES_JSON = os.path.join(POOL_DIR, "nodes.json")
 POOL_JSON = os.path.join(POOL_DIR, "pool.json")
+ACTIVE_POOL = os.path.join(HERE, "runtime", "active", "pool.json")
+LOCK_FILE = os.path.join(POOL_DIR, ".nodes.lock")
+AUTO_LOCK_FILE = os.path.join(POOL_DIR, ".auto.lock")
 PROXY = "http://127.0.0.1:17890"          # 全机唯一出口，抓源失败时回退用它
 DEFAULT_PORT = 17890
 CLASH_API = "127.0.0.1:9090"
@@ -402,8 +416,23 @@ def heal_exit(current=None, nodes=None):
                 best["tag"], _delay(best), current or "未知")}
 
 
+def _picked_meta(nodes, manual_tag=_NO_MANUAL):
+    """selector 默认项与写入 meta 的 picked 字段（不写盘）。"""
+    tags = set()
+    for n in nodes:
+        if not n.get("enabled"):
+            continue
+        ob = to_singbox_outbound(n)
+        if ob:
+            tags.add(ob["tag"])
+    picked, reason = pick_exit(nodes, manual_tag)
+    default = picked if (picked == "auto" or picked in tags) else ("auto" if tags else "direct")
+    return {"picked": None if default in ("auto", "direct") else default,
+            "picked_reason": reason, "picked_at": _stamp()}
+
+
 def build_pool(nodes, port=DEFAULT_PORT, clash_api=CLASH_API, manual_tag=_NO_MANUAL,
-               write_picked=True):
+               write_picked=True, meta_path=None):
     """生成整份配置：每个 enabled 节点 1 条 + selector / urltest / direct / block。
 
     selector 的 default 由 pick_exit() 三级候选决定（manual → fastest → auto），并把
@@ -422,10 +451,10 @@ def build_pool(nodes, port=DEFAULT_PORT, clash_api=CLASH_API, manual_tag=_NO_MAN
     picked, reason = pick_exit(nodes, manual_tag)
     default = picked if (picked == "auto" or picked in tags) else ("auto" if tags else "direct")
     if write_picked:
-        meta = load_meta()
+        meta = load_meta(meta_path)
         meta.update({"picked": None if default in ("auto", "direct") else default,
                      "picked_reason": reason, "picked_at": _stamp()})
-        save_nodes(list(nodes), None, meta)
+        save_nodes(list(nodes), meta_path, meta=meta)
     outbounds += [{"type": "selector", "tag": "proxy", "outbounds": tags + ["auto"],
                    "default": default},
                   {"type": "urltest", "tag": "auto", "outbounds": tags or ["direct"], "url": DELAY_URL,
@@ -482,8 +511,84 @@ def load_nodes(path=None):
     return data if isinstance(data, list) else []
 
 
+class LockError(RuntimeError):
+    """跨进程节点库锁获取失败（另一个进程正在写/正在维护）。"""
+
+
+def _lock_fh(fh):
+    if msvcrt is not None:
+        fh.seek(0)
+        if os.fstat(fh.fileno()).st_size == 0:
+            fh.write(b"0")
+            fh.flush()
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:  # pragma: no cover - 非 Windows
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fh(fh):
+    try:
+        if msvcrt is not None:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout=0.0, label="节点库"):
+    """跨进程互斥文件锁（Windows 用 msvcrt.locking，POSIX 用 flock）。
+
+    timeout=0 表示立即失败并抛 LockError（不静默执行）；否则最多等 timeout 秒。
+    """
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    deadline = time.time() + max(0.0, float(timeout))
+    fh = open(path, "a+b")
+    got = False
+    try:
+        while True:
+            try:
+                _lock_fh(fh)
+                got = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise LockError(f"{label}正被另一个进程操作（锁 {os.path.basename(path)} 被占用）")
+                time.sleep(0.1)
+        yield
+    finally:
+        if got:
+            _unlock_fh(fh)
+        fh.close()
+
+
+def nodes_lock(timeout=5.0, lock_path=None):
+    """节点库写入锁：auto_refresh 提交 / build / nodes_* / pool_build 共用。"""
+    return file_lock(lock_path or LOCK_FILE, timeout=timeout, label="节点库")
+
+
+def _atomic_write_text(path, text):
+    """每次写入用唯一临时文件名，避免多进程共享同一个 .tmp 互相覆盖。"""
+    path = str(path)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+
+
 def save_nodes(nodes, path=None, meta=None):
-    """原子写 JSON，避免半截文件被内核读到。
+    """原子写 JSON，避免半截文件被内核读到（唯一临时名，可多进程并发）。
 
     nodes.json 落 {meta, nodes}（meta 缺省沿用旧值）；pool.json 等其它路径原样落配置。
     """
@@ -491,11 +596,87 @@ def save_nodes(nodes, path=None, meta=None):
     data = nodes
     if os.path.basename(path).lower() == "nodes.json":
         data = {"meta": load_meta(path) if meta is None else meta, "nodes": list(nodes)}
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1)
-        fh.write("\n")
-    os.replace(path + ".tmp", path)
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+
+
+def _write_files_atomic(files):
+    """批量替换多个文件；中途失败时回滚已替换的文件（调用方需持有节点库锁）。"""
+    old, tmps = {}, []
+    try:
+        for path, text in files:
+            path = str(path)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            old[path] = None
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    old[path] = fh.read()
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            tmps.append((tmp, path))
+        for tmp, path in tmps:
+            os.replace(tmp, path)
+    except Exception:
+        for tmp, _path in tmps:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+        for path, data in old.items():
+            try:
+                if data is None:
+                    if os.path.exists(path):
+                        os.unlink(path)
+                else:
+                    with open(path, "wb") as fh:
+                        fh.write(data)
+            except OSError:
+                pass
+        raise
+
+
+def _validate_pool_text(text):
+    """用 sing-box check 离线校验 pool 配置；没有二进制时跳过（不假装通过）。"""
+    if not os.path.isfile(SINGBOX_EXE):
+        return False
+    td = tempfile.mkdtemp(prefix="poolcheck-")
+    try:
+        p = os.path.join(td, "pool.json")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        r = subprocess.run([SINGBOX_EXE, "check", "-c", p], capture_output=True, timeout=60)
+        if r.returncode != 0:
+            out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace").strip()
+            raise RuntimeError("pool.json 未通过 sing-box check：" + out[:400])
+        return True
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def commit_library(nodes, meta=None, *, nodes_path=None, pool_path=None, active_path=None,
+                   validate=True, port=DEFAULT_PORT, clash_api=CLASH_API, write_active=True):
+    """生成 pool、校验、原子写 nodes.json / pool.json / active/pool.json 三者一致。
+
+    调用方需先持有 nodes_lock（本函数不再取锁，避免重入）；失败抛异常且不改正式文件。
+    """
+    nodes_path = nodes_path or NODES_JSON
+    pool_path = pool_path or POOL_JSON
+    active_path = active_path or ACTIVE_POOL
+    meta = dict(meta if meta is not None else load_meta(nodes_path))
+    manual = meta.get("manual_tag") or None
+    pool = build_pool(nodes, port=port, clash_api=clash_api, manual_tag=manual,
+                      write_picked=False)
+    meta.update(_picked_meta(nodes, manual))
+    nodes_text = json.dumps({"meta": meta, "nodes": list(nodes)}, ensure_ascii=False, indent=1) + "\n"
+    pool_text = json.dumps(pool, ensure_ascii=False, indent=1) + "\n"
+    if validate:
+        _validate_pool_text(pool_text)
+    files = [(nodes_path, nodes_text), (pool_path, pool_text)]
+    if write_active:
+        files.append((active_path, pool_text))
+    _write_files_atomic(files)
+    return pool, meta
 
 
 def set_manual(tag, path=None):
@@ -565,11 +746,16 @@ def v2rayn_nodes(db_path=None):
     return out
 
 
-def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_dir=None,
-          db_path=None, include_v2rayn=True):
-    """抓源 -> 解析 -> 过滤 -> 去重 -> TCP 粗筛 -> 合并旧库 -> 写 nodes.json / pool.json。"""
+def _identity(n):
+    return (n or {}).get("raw_uri") or (n or {}).get("id") or ""
+
+
+def collect_nodes(sources=None, use_probe=True, probe_timeout=2, keep_dead=False,
+                  db_path=None, include_v2rayn=True):
+    """抓源 -> 解析 -> 过滤 -> 去重 -> TCP 粗筛 -> 并入 v2rayn 旧库。不读不写正式库。"""
     db_path = db_path or V2RAYN_DB
-    stats = dict(raw=0, parsed=0, drop_scheme=0, drop_xhttp=0, drop_invalid=0, dup=0, tcp_ok=0, tcp_bad=0)
+    stats = dict(raw=0, parsed=0, drop_scheme=0, drop_xhttp=0, drop_invalid=0, dup=0,
+                 tcp_ok=0, tcp_bad=0)
     seen, nodes = set(), []
     for source, uri in iter_subs(SUB_SOURCES if sources is None else sources):
         stats["raw"] += 1
@@ -593,8 +779,8 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
         nodes.append({
             "id": "%s-%s" % (SRC_ABBR.get(source, "sub"), hashlib.sha1(uri.encode("utf-8")).hexdigest()[:10]),
             "tag": "", "remark": p["remark"] or "%s:%d" % (p["server"], p["port"]), "type": p["type"],
-            "server": p["server"], "port": p["port"], "enabled": True, "source": source, "delay_ms": None,
-            "last_test": None, "last_ok": None, "raw_uri": uri, "note": ""})
+            "server": p["server"], "port": p["port"], "enabled": True, "source": source,
+            "delay_ms": None, "last_test": None, "last_ok": None, "raw_uri": uri, "note": ""})
     if use_probe and nodes:
         with ThreadPoolExecutor(max_workers=32) as ex:
             oks = list(ex.map(lambda n: probe_tcp(n["server"], n["port"], probe_timeout), nodes))
@@ -603,28 +789,75 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
             stats["tcp_ok" if ok else "tcp_bad"] += 1
             if not ok:
                 n["enabled"], n["note"] = False, "TCP 粗筛不通"
-            if ok or keep_dead: kept.append(n)   # 默认丢弃不通节点（2026-12-15 用户裁决：节点总数不再设上限，只留能用的）
+            if ok or keep_dead:
+                kept.append(n)   # 默认丢弃不通节点（2026-12-15 用户裁决：只留能用的）
         nodes = kept
-    nodes += v2rayn_nodes(db_path) if include_v2rayn else []
-    out_dir = out_dir or POOL_DIR
-    nodes_path, pool_path = os.path.join(out_dir, "nodes.json"), os.path.join(out_dir, "pool.json")
-    prev = {n.get("raw_uri"): n for n in load_nodes(nodes_path) if n.get("raw_uri")}
+    if include_v2rayn:
+        nodes += v2rayn_nodes(db_path)
+    return nodes, stats
+
+
+def merge_prev(nodes, prev_nodes):
+    """按稳定身份（raw_uri/id）合并新旧数据：客观节点信息用新的，用户管理字段保留旧的。
+
+    保留：tag / enabled / remark（旧值非空时）/ note / last_test / last_ok / delay_ms；
+    source=manual 的手动节点即使不在订阅里也原样保留。
+    """
+    prev_nodes = prev_nodes or []
+    prev_by_uri = {n.get("raw_uri"): n for n in prev_nodes if n.get("raw_uri")}
+    prev_by_id = {n.get("id"): n for n in prev_nodes if n.get("id")}
+    out, seen = [], set()
+    for n in nodes:
+        p = prev_by_uri.get(n.get("raw_uri")) or prev_by_id.get(n.get("id"))
+        if p:
+            if p.get("tag"):
+                n["tag"] = p["tag"]
+            if "enabled" in p:
+                n["enabled"] = bool(p.get("enabled"))
+            if str(p.get("remark") or "").strip():
+                n["remark"] = p["remark"]
+            n["note"] = p.get("note", n.get("note", ""))
+            for k in ("delay_ms", "last_test", "last_ok"):
+                if p.get(k) is not None:
+                    n[k] = p[k]
+            if p.get("preserve"):
+                n["preserve"] = True
+        out.append(n)
+        if _identity(n):
+            seen.add(_identity(n))
+    for p in prev_nodes:
+        if p.get("source") == "manual" and _identity(p) not in seen:
+            out.append(dict(p))
+            seen.add(_identity(p))
+    return out
+
+
+def _assign_tags(nodes, prev_nodes):
+    """tag 按身份沿用旧库；新节点按来源续编号，避开旧库已占用的 tag。"""
+    prev_by_key = {}
+    for p in prev_nodes or []:
+        k = _identity(p)
+        if k:
+            prev_by_key[k] = p
     used, seq = set(), collections.Counter()
-    for n in prev.values():   # 先占掉上一轮出现过的全部 tag：消失节点的号不许被新节点顶替
-        t = n.get("tag") or ""
+    for p in prev_nodes or []:
+        t = p.get("tag") or ""
         if t:
             used.add(t)
             ab, _, num = t.rpartition("-")
             if ab and num.isdigit():
                 seq[ab] = max(seq[ab], int(num))
-    for n in nodes:       # tag 按 raw_uri 沿用上一轮：订阅重建不该让「pd-006」悄悄指向另一条节点
-        t = (prev.get(n.get("raw_uri")) or {}).get("tag") or ""
-        if t:
-            n["tag"] = t
-    for n in nodes:       # 新出现的节点按来源续编号，避开已占用的 tag
-        if n["tag"]:
+    for n in nodes:
+        if not n.get("tag"):
+            p = prev_by_key.get(_identity(n))
+            t = (p or {}).get("tag") or ""
+            if t:
+                n["tag"] = t
+    for n in nodes:
+        if n.get("tag"):
+            used.add(n["tag"])
             continue
-        ab = SRC_ABBR.get(n["source"], "sub")
+        ab = SRC_ABBR.get(n.get("source"), "sub")
         while True:
             seq[ab] += 1
             cand = "%s-%03d" % (ab, seq[ab])
@@ -632,16 +865,31 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
                 n["tag"] = cand
                 used.add(cand)
                 break
-    if prev:              # 订阅重建不该忘掉「哪条上次是通的」：按 raw_uri 把测速结果带过来
-        for n in nodes:
-            p = prev.get(n.get("raw_uri"))
-            if p:
-                for k in ("delay_ms", "last_test", "last_ok"):
-                    if p.get(k) is not None:
-                        n[k] = p[k]
-    save_nodes(nodes, nodes_path)
-    pool = build_pool(nodes)
-    save_nodes(pool, pool_path)
+
+
+def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_dir=None,
+          db_path=None, include_v2rayn=True):
+    """抓源 -> 解析 -> 过滤 -> 去重 -> TCP 粗筛 -> 合并旧库 -> 写 nodes.json / pool.json。
+
+    写入阶段持有跨进程节点库锁，并把 nodes.json / pool.json / active/pool.json 作为一组提交。
+    """
+    out_dir = out_dir or POOL_DIR
+    nodes_path = os.path.join(out_dir, "nodes.json")
+    pool_path = os.path.join(out_dir, "pool.json")
+    is_default = os.path.abspath(out_dir) == os.path.abspath(POOL_DIR)
+    active_path = ACTIVE_POOL if is_default else os.path.join(out_dir, "active", "pool.json")
+    lock_path = LOCK_FILE if is_default else os.path.join(out_dir, ".nodes.lock")
+    fresh, stats = collect_nodes(sources=sources, use_probe=use_probe,
+                                 probe_timeout=probe_timeout, keep_dead=keep_dead,
+                                 db_path=db_path, include_v2rayn=include_v2rayn)
+    with nodes_lock(timeout=30.0, lock_path=lock_path):
+        prev = load_nodes(nodes_path)
+        nodes = merge_prev(fresh, prev)
+        _assign_tags(nodes, prev)
+        meta = load_meta(nodes_path)
+        pool, _meta = commit_library(nodes, meta, nodes_path=nodes_path, pool_path=pool_path,
+                                     active_path=active_path, validate=is_default,
+                                     write_active=is_default or os.path.isdir(os.path.dirname(active_path)))
     by_src = dict(collections.Counter(n["source"] for n in nodes))
     print("[build] raw=%d parsed=%d drop_scheme=%d drop_xhttp=%d invalid=%d dup=%d tcp_ok=%d tcp_bad=%d" % (
         stats["raw"], stats["parsed"], stats["drop_scheme"], stats["drop_xhttp"], stats["drop_invalid"],
@@ -664,66 +912,227 @@ def _auto_log(msg):
         pass
 
 
-def _pool_ready(port, api, timeout=30.0):
-    """等临时 sing-box 的 mixed 入站与 clash_api 都起来。"""
+def _port_owner(port):
+    """谁在监听该 TCP 端口（netstat -ano + tasklist 映像名）。返回 {pid, exe}。"""
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, timeout=8,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = r.stdout.decode("gbk", errors="replace")
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[3].upper() == "LISTENING" \
+                    and parts[1].endswith(":" + str(port)):
+                try:
+                    pid = int(parts[4])
+                except ValueError:
+                    continue
+                exe = ""
+                try:
+                    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                                         capture_output=True, timeout=8,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                    txt = out.decode("gbk", errors="replace").strip()
+                    m = re.match(r'"([^"]*)"', txt)
+                    if m:
+                        exe = m.group(1)
+                except Exception:
+                    pass
+                return {"pid": pid, "exe": exe}
+    except Exception:
+        pass
+    return {"pid": None, "exe": ""}
+
+
+def _port_in_use(port):
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.4):
+            return True
+    except Exception:
+        return False
+
+
+def _pool_ready(port, api, proc=None, timeout=30.0):
+    """等本次临时 sing-box 就绪：进程存活 + 端口与 clash_api 的监听者确实是这个 pid。
+
+    只看端口监听或 API 能回包不够：已有其他服务占着 17999/9099 时会被误认为
+    本次临时内核，进而把节点测速打到别的服务的 Clash API 上。
+    """
+    try:
+        api_port = int(str(api).rsplit(":", 1)[-1])
+    except ValueError:
+        return False
     end = time.time() + timeout
     while time.time() < end:
-        if probe_tcp("127.0.0.1", port, 0.5):
-            try:
-                with ur.build_opener(ur.ProxyHandler({})).open(
-                        "http://%s/proxies/proxy" % api, timeout=2) as r:
-                    if r.status == 200:
-                        return True
-            except Exception:
-                pass
+        if proc is not None and proc.poll() is not None:
+            return False
+        owner = _port_owner(port)
+        if owner.get("pid"):
+            ok_pid = (proc is None) or (int(owner["pid"]) == int(proc.pid))
+            if ok_pid:
+                api_owner = _port_owner(api_port)
+                if api_owner.get("pid") and (proc is None or int(api_owner["pid"]) == int(proc.pid)):
+                    try:
+                        with ur.build_opener(ur.ProxyHandler({})).open(
+                                "http://%s/proxies/proxy" % api, timeout=2) as r:
+                            if r.status == 200:
+                                return True
+                    except Exception:
+                        pass
         time.sleep(0.5)
     return False
 
 
-def auto_refresh(workers=16, timeout=5000, keep_dead=False):
-    """开机自动维护节点池：抓源 → TCP 粗筛 → 临时 sing-box 实测延迟 → 只留能用 → 按质量排序 → 重建 pool.json。
+def _stop_temp_proc(proc):
+    """确认临时测速进程退出；返回 (是否已退出, 说明)。"""
+    if proc is None:
+        return True, ""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+    if proc.poll() is None:
+        return False, f"pid={getattr(proc, 'pid', '?')} 仍在运行"
+    return True, ""
 
-    测速用独立端口的临时 sing-box（AUTO_PORT / AUTO_API），**不切在线内核、不碰 TUN**。
-    失败时回滚 nodes.json / pool.json 到调用前的样子并写日志。
+
+def _merge_auto_final(staged, latest_nodes):
+    """把本次自动维护的结果与提交时刻的最新正式库合并，不覆盖期间的用户修改。
+
+    - 最新库里的手动节点（source=manual）全部保留；期间被删掉的手动节点不会被重新加回；
+    - 期间新增的节点、用户禁用状态、备注/备注/标签一律以最新库为准；
+    - 若最新库对同一节点有更新的测速时间，以最新的测速结果为准。
+    """
+    latest_nodes = latest_nodes or []
+    latest_by_id = {_identity(n): n for n in latest_nodes if _identity(n)}
+    out, seen = [], set()
+    for n in staged:
+        ident = _identity(n)
+        if n.get("source") == "manual":
+            continue   # 手动节点以最新正式库为准（避免复活已删的手动节点）
+        cur = latest_by_id.get(ident)
+        if cur is not None:
+            if cur.get("tag"):
+                n["tag"] = cur["tag"]
+            if "enabled" in cur:
+                n["enabled"] = bool(cur.get("enabled"))
+            if str(cur.get("remark") or "").strip():
+                n["remark"] = cur["remark"]
+            n["note"] = cur.get("note", n.get("note", ""))
+            if str(cur.get("last_test") or "") > str(n.get("last_test") or ""):
+                for k in ("delay_ms", "last_test", "last_ok"):
+                    n[k] = cur.get(k)
+        out.append(n)
+        if ident:
+            seen.add(ident)
+    for cur in latest_nodes:
+        ident = _identity(cur)
+        if ident and ident in seen:
+            continue
+        # 保留：手动节点（含期间新增的）+ 用户已禁用的节点（保持禁用状态，不进 pool）
+        if cur.get("source") == "manual" or cur.get("enabled") is False:
+            out.append(dict(cur))
+            if ident:
+                seen.add(ident)
+    return out
+
+
+def _apply_manual_tag_rule(meta, final_nodes, stamp):
+    """manual_tag 只在对应节点仍存在、启用、测速可用时保留；否则清除并留记录。"""
+    tag = meta.get("manual_tag")
+    if not tag:
+        return None
+    by_tag = {n.get("tag"): n for n in final_nodes if n.get("tag")}
+    rec = by_tag.get(tag)
+    reason = ""
+    if rec is None:
+        reason = "节点已不存在"
+    elif not rec.get("enabled"):
+        reason = "被用户禁用"
+    elif _delay(rec) is None or not rec.get("last_ok"):
+        reason = "测速不可用"
+    if reason:
+        meta["manual_tag"] = None
+        meta["manual_tag_cleared"] = {"at": stamp, "tag": tag, "reason": reason}
+        _auto_log(f"清除手动出口选择 {tag}：{reason}")
+        return reason
+    meta.pop("manual_tag_cleared", None)
+    return None
+
+
+def auto_refresh(workers=16, timeout=5000, keep_dead=False):
+    """开机自动维护节点池：抓源 → TCP 粗筛 → 临时 sing-box 实测延迟 → 只留能用 → 按质量排序 → 统一提交。
+
+    中间过程全部在临时目录，不提前覆盖正式 nodes.json / pool.json；
+    提交时在节点库锁内与最新正式库合并（保留手动节点/禁用/备注等用户设置），
+    校验后原子写入 nodes.json / pool.json / active/pool.json。
+    失败时正式文件完全不动（不再用旧备份回写，避免覆盖其他进程的合法修改）。
     """
     t0 = time.time()
-    _auto_log("=== 节点池自动维护开始 ===")
-    backup = {}
-    for path in (NODES_JSON, POOL_JSON):
-        try:
-            with open(path, "rb") as fh:
-                backup[path] = fh.read()
-        except OSError:
-            backup[path] = None
-
-    def _rollback():
-        for path, data in backup.items():
-            try:
-                if data is None:
-                    continue
-                with open(path, "wb") as fh:
-                    fh.write(data)
-            except OSError:
-                pass
-
-    tmpdir = tempfile.mkdtemp(prefix="nodes-auto-")
-    proc = None
     try:
-        nodes, _pool, stats = build(keep_dead=keep_dead)
-        targets = [n for n in nodes if n.get("enabled") and n.get("tag")]
+        with file_lock(AUTO_LOCK_FILE, timeout=0.0, label="节点自动维护"):
+            return _auto_refresh_inner(workers, timeout, keep_dead, t0)
+    except LockError as exc:
+        _auto_log("已有节点自动维护在运行，本次跳过：" + str(exc))
+        return {"ok": False, "busy": True, "error": str(exc), "elapsed_s": round(time.time() - t0, 1)}
+
+
+def _auto_refresh_inner(workers, timeout, keep_dead, t0):
+    _auto_log("=== 节点池自动维护开始 ===")
+    tmpdir = tempfile.mkdtemp(prefix="nodes-auto-")
+    proc, err_fh = None, None
+    keep_tmp = False
+    try:
+        fresh, stats = collect_nodes(keep_dead=keep_dead)
+        with nodes_lock(timeout=10.0):
+            prev_snapshot = load_nodes(NODES_JSON)
+        nodes = merge_prev(fresh, prev_snapshot)
+        _assign_tags(nodes, prev_snapshot)
+        targets = [n for n in nodes
+                   if n.get("enabled") and n.get("tag") and n.get("source") != "manual"]
         _auto_log("抓源完成 raw=%d parsed=%d tcp_ok=%d tcp_bad=%d 入池=%d 待测速=%d" % (
             stats["raw"], stats["parsed"], stats["tcp_ok"], stats["tcp_bad"], len(nodes), len(targets)))
         if not targets:
             raise RuntimeError("抓源后没有可测速的节点")
 
+        # 启动前检查固定端口：被别的服务占着就失败，绝不把已有服务误认为临时内核
+        api_port = int(str(AUTO_API).rsplit(":", 1)[-1])
+        for p in (AUTO_PORT, api_port):
+            if _port_in_use(p):
+                owner = _port_owner(p)
+                raise RuntimeError(
+                    f"临时测速端口 {p} 已被占用（pid={owner.get('pid')}, "
+                    f"exe={owner.get('exe') or '未知'}），本次不测速")
+        if not os.path.isfile(SINGBOX_EXE):
+            raise RuntimeError("缺少临时测速用的 sing-box 二进制：" + SINGBOX_EXE)
+
         cfg_path = os.path.join(tmpdir, "pool-test.json")
         with open(cfg_path, "w", encoding="utf-8") as fh:
             json.dump(build_pool(nodes, port=AUTO_PORT, clash_api=AUTO_API, write_picked=False),
                       fh, ensure_ascii=False)
+        err_path = os.path.join(tmpdir, "singbox-stderr.log")
+        err_fh = open(err_path, "wb")
         proc = subprocess.Popen([SINGBOX_EXE, "run", "-c", cfg_path], cwd=HERE,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not _pool_ready(AUTO_PORT, AUTO_API, 30):
-            raise RuntimeError("临时 sing-box 没起来（端口 %d / clash_api %s）" % (AUTO_PORT, AUTO_API))
+                                stdout=err_fh, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if not _pool_ready(AUTO_PORT, AUTO_API, proc=proc, timeout=30):
+            try:
+                err_fh.flush()
+                with open(err_path, "rb") as fh:
+                    tail = fh.read()[-400:].decode("utf-8", "replace")
+            except Exception:
+                tail = ""
+            raise RuntimeError("临时 sing-box 没起来（端口 %d / clash_api %s，exit=%s）：%s" % (
+                AUTO_PORT, AUTO_API, proc.poll(), tail.strip()))
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
             delays = list(ex.map(
                 lambda n: clash_delay(n["tag"], timeout=timeout, api=AUTO_API), targets))
@@ -738,42 +1147,45 @@ def auto_refresh(workers=16, timeout=5000, keep_dead=False):
             ok, len(targets) - ok, time.time() - t0, len(kept), dropped))
         if not kept:
             raise RuntimeError("测速后没有可用节点")
-        meta = {"tested_at": stamp, "total_nodes": len(nodes), "enabled": len(nodes), "ok": ok,
+
+        with nodes_lock(timeout=10.0):
+            latest_nodes = load_nodes(NODES_JSON)
+            latest_meta = dict(load_meta(NODES_JSON) or {})
+            final = _merge_auto_final(kept, latest_nodes)
+            meta = latest_meta
+            meta.update({
+                "tested_at": stamp, "total_nodes": len(nodes),
+                "enabled": sum(1 for n in final if n.get("enabled")), "ok": ok,
                 "fail": len(targets) - ok, "clash_api": AUTO_API, "delay_url": DELAY_URL,
                 "timeout_ms": int(timeout), "workers": int(workers),
                 "elapsed_s": round(time.time() - t0, 1),
-                "note": "auto_refresh：临时 sing-box 测速；只留 last_ok 且有 delay 的节点，按延迟升序排"}
-        save_nodes(kept, None, meta)
-        pool2 = build_pool(kept)
-        save_nodes(pool2, POOL_JSON)
-        active = os.path.join(HERE, "runtime", "active", "pool.json")
-        if os.path.isdir(os.path.dirname(active)):
-            tmp = active + ".auto-new"
-            with open(tmp, "wb") as fh:
-                with open(POOL_JSON, "rb") as src:
-                    fh.write(src.read())
-            os.replace(tmp, active)
-        fastest = [{"tag": n["tag"], "delay_ms": n.get("delay_ms")} for n in kept[:3]]
+                "note": "auto_refresh：临时 sing-box 测速；只留 last_ok 且有 delay 的节点，按延迟升序排；"
+                        "手动节点与用户禁用状态保留",
+            })
+            _apply_manual_tag_rule(meta, final, stamp)
+            _pool, meta = commit_library(final, meta, validate=True)
+        fastest = [{"tag": n["tag"], "delay_ms": n.get("delay_ms")}
+                   for n in sorted(final, key=rank_key)[:3] if _delay(n) is not None]
         _auto_log("=== 完成 保留=%d 剔除=%d 最快=%s 耗时=%.1fs ===" % (
-            len(kept), dropped, fastest[:1], time.time() - t0))
-        return {"ok": True, "kept": len(kept), "dropped": dropped, "ok_count": ok,
+            len(final), dropped, fastest[:1], time.time() - t0))
+        return {"ok": True, "kept": len(final), "dropped": dropped, "ok_count": ok,
                 "fastest": fastest, "elapsed_s": round(time.time() - t0, 1)}
     except Exception as exc:  # noqa: BLE001
-        _rollback()
-        _auto_log("失败，已回滚节点库：%s: %s" % (type(exc).__name__, exc))
+        _auto_log("失败（正式节点库未改动）：%s: %s" % (type(exc).__name__, exc))
         return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc),
                 "elapsed_s": round(time.time() - t0, 1)}
     finally:
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        try:
+            if err_fh is not None:
+                err_fh.close()
+        except Exception:
+            pass
+        gone, why = _stop_temp_proc(proc)
+        if not gone:
+            keep_tmp = True
+            _auto_log(f"警告：临时测速内核未能退出（{why}），诊断目录保留：{tmpdir}")
+        if not keep_tmp:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def main(argv):
