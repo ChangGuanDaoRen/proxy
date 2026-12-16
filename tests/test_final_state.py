@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import shutil
@@ -651,6 +652,94 @@ class TestServerOriginSecurity(Base):
         self.assertFalse(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer wrong")))
         mod.C.config = {"service": {"auth_enabled": True, "auth_token": ""}}
         self.assertFalse(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer ")))
+
+
+
+class TestStaticPathSecurity(Base):
+    """静态资源只能访问 STATIC 内部与明确的 panel.html，越界统一 404。"""
+
+    def _load_server(self):
+        self.set_reg()
+        c = self.make()
+        c._save_state()
+        name = "server_static_sec_test_mod"
+        spec = importlib.util.spec_from_file_location(name, ROOT / "server.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        self.addCleanup(lambda: sys.modules.pop(name, None))
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _start(self):
+        mod = self._load_server()
+        root = self.tmp / "webtest"
+        static = root / "static"
+        (static / "sub").mkdir(parents=True)
+        (root / "panel.html").write_text("<html><body>PANEL-OK</body></html>", encoding="utf-8")
+        (root / "config.json").write_text("SECRET-ROOT-CONFIG", encoding="utf-8")
+        (self.tmp / "core.py").write_text("SECRET-OUTSIDE-CORE", encoding="utf-8")
+        (static / "app.js").write_text("console.log('ok');", encoding="utf-8")
+        (static / "sub" / "nested.css").write_text("body{color:red}", encoding="utf-8")
+        mod.HERE = root
+        mod.STATIC = static
+        mod.C.config = {"service": {"allow_lan": False, "auth_enabled": False,
+                                    "auth_token": "", "port": 8801, "bind": "127.0.0.1"}}
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        def stop():
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+        self.addCleanup(stop)
+        return mod, port
+
+    @staticmethod
+    def _get(port, path):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", "replace")
+            return resp.status, body
+        finally:
+            conn.close()
+
+    def test_normal_static_and_root_and_nested(self):
+        _mod, port = self._start()
+        status, body = self._get(port, "/")
+        self.assertEqual(status, 200)
+        self.assertIn("PANEL-OK", body)
+        status2, body2 = self._get(port, "/static/app.js")
+        self.assertEqual(status2, 200)
+        self.assertIn("console.log", body2)
+        status3, body3 = self._get(port, "/static/sub/nested.css")
+        self.assertEqual(status3, 200)
+        self.assertIn("color:red", body3)
+
+    def test_traversal_paths_return_404_and_never_leak(self):
+        _mod, port = self._start()
+        for path in ("/static/../config.json",
+                     "/static/../../core.py",
+                     "/static/%2e%2e/config.json",
+                     "/static/%2e%2e%2fconfig.json",
+                     "/static/..%5cconfig.json",
+                     "/static/sub/../../config.json",
+                     "/static/",
+                     "/static//app.js",
+                     "/static/./app.js"):
+            status, body = self._get(port, path)
+            self.assertEqual(status, 404, path)
+            self.assertNotIn("SECRET", body, path)
+
+    def test_safe_resolve_rejects_unsafe_forms(self):
+        mod = self._load_server()
+        base = self.tmp
+        for bad in ("../x", "a/../../x", "/etc/passwd", "a\\..\\x", "", "a//b", "a\x00b",
+                    "C:/Windows/win.ini", "C:\\Windows\\win.ini"):
+            self.assertIsNone(mod.Handler._safe_resolve(base, bad), repr(bad))
 
 
 if __name__ == "__main__":

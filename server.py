@@ -176,10 +176,29 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return None
 
-    def _static(self, rel):
-        target = (HERE / rel).resolve()
-        allowed = (STATIC.resolve(), HERE.resolve())
-        if target.parent not in allowed or not target.is_file():
+    @staticmethod
+    def _safe_resolve(base, rel):
+        """把相对路径严格限制在 base 目录内部（拒绝 .. / 绝对路径 / 反斜杠 / NUL）。"""
+        if not isinstance(rel, str) or not rel:
+            return None
+        if rel.startswith(("/", "\\")) or "\\" in rel or "\x00" in rel:
+            return None
+        parts = rel.split("/")
+        if any(p in ("", ".", "..") or ":" in p for p in parts):
+            return None
+        try:
+            base_r = Path(base).resolve()
+            target = (base_r / Path(*parts)).resolve()
+            target.relative_to(base_r)
+        except (ValueError, OSError):
+            return None
+        return target
+
+    def _static(self, rel, base=None):
+        """只服务指定目录内的静态文件；任何越界访问统一 404。"""
+        base_dir = STATIC if base is None else Path(base)
+        target = self._safe_resolve(base_dir, rel)
+        if target is None or not target.is_file():
             return self._send(404, {"ok": False, "error": "not found"})
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or "javascript" in ctype:
@@ -189,11 +208,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._guard():
             return
-        path = urllib.parse.urlparse(self.path).path
+        raw_path = urllib.parse.urlparse(self.path).path
+        try:
+            path = urllib.parse.unquote(raw_path, errors="strict")
+        except Exception:  # noqa: BLE001
+            return self._send(404, {"ok": False, "error": "not found"})
+        if "\\" in path or "\x00" in path:
+            return self._send(404, {"ok": False, "error": "not found"})
         if path == "/":
-            return self._static("panel.html")
+            # 根路径只服务明确指定的 panel.html，不接受其它相对路径
+            return self._static("panel.html", base=HERE)
         if path.startswith("/static/"):
-            return self._static(path.lstrip("/"))
+            # /static/... 只允许访问 STATIC 目录内部的真实文件
+            return self._static(path[len("/static/"):], base=STATIC)
         if path == "/api/state":
             return self._send(200, {"ok": True, "state": C.state()})
         if path == "/api/config":
