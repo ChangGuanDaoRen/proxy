@@ -27,6 +27,18 @@ try:
 except ImportError:  # pragma: no cover - 非 POSIX
     fcntl = None
 
+def _configure_stdio():
+    """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+_configure_stdio()
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 POOL_DIR = os.path.join(HERE, "runtime", "pools")
 NODES_JSON = os.path.join(POOL_DIR, "nodes.json")

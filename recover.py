@@ -24,6 +24,18 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+def _configure_stdio():
+    """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+_configure_stdio()
+
+
 ROOT = Path(__file__).resolve().parent          # 本文件所在目录（proxy）
 PANEL_PORT = 8801
 UNIFIED_PORT = 17890
