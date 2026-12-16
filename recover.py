@@ -325,6 +325,15 @@ def _wait_new_panel(spawned_pid, timeout=40):
 
 def main():
     log("=== recover 开始 ===")
+    # 0) 配置读取/解析/结构校验必须最先完成：在任何恢复副作用（包括旧面板重启时的
+    #    tun.stop / taskkill、targets.set_active、tun.enable、spawn_detached）之前。
+    #    配置未知时 fail-closed，不能当作 tun.enabled=false，也不能擅自启用/停止 TUN。
+    want_tun, cfg_stage, cfg_err = _read_tun_enabled()
+    if cfg_err:
+        log(f"[配置阶段 {cfg_stage}] {cfg_err}；无法判断 TUN 是否应恢复，中止恢复"
+            f"（配置未知，不启用或停止 TUN）")
+        log(f"[结果] 配置{cfg_stage}失败，返回 10（未改动 TUN/代理/面板状态）")
+        return 10
     # 1) 面板（2026-12-14 PAC 下线：不再有 8767 服务要拉）
     #    面板在听但源码/配置比它新 → 它内存里是过期规则，先优雅停 TUN 再重启面板。
     #    重启前先核对监听进程身份，taskkill 后必须确认旧 PID 消失且端口释放。
@@ -343,10 +352,41 @@ def main():
         if started and newest > started + 1:
             log(f"面板 pid={pid} 起于 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started))}，"
                 f"配置/源码改于 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(newest))} → 重启面板")
+            # 先停 TUN：必须 tun.stop 返回 ok is True，且 tun.status 明确确认 state=off；
+            # 任何一步失败都保留旧面板，不 taskkill、不启动第二个面板。
             try:
-                action("tun.stop", {"reason": "recover: 面板过期，先停 TUN 再重启面板"})
+                stop_res = action("tun.stop",
+                                  {"reason": "recover: 面板过期，先停 TUN 再重启面板"})
             except Exception as e:  # noqa: BLE001
-                log(f"停 TUN 失败（继续重启）：{type(e).__name__}: {e}")
+                log(f"TUN 停止失败：tun.stop 异常：{type(e).__name__}: {e}；"
+                    f"保留旧面板 pid={pid}，不 taskkill、不启动新面板（退出码 11）")
+                return 11
+            if not isinstance(stop_res, dict) or stop_res.get("ok") is not True:
+                if isinstance(stop_res, dict):
+                    detail = (f"ok={stop_res.get('ok')!r} state={stop_res.get('state')!r} "
+                              f"error={stop_res.get('error') or '未知原因'}")
+                else:
+                    detail = f"返回值不是对象（{type(stop_res).__name__}）"
+                log(f"TUN 停止失败：tun.stop 未确认成功（{detail}）；"
+                    f"保留旧面板 pid={pid}，不 taskkill、不启动新面板（退出码 11）")
+                return 11
+            try:
+                status_res = action("tun.status")
+            except Exception as e:  # noqa: BLE001
+                log(f"TUN 停止后状态确认失败：tun.status 异常：{type(e).__name__}: {e}；"
+                    f"保留旧面板 pid={pid}，不 taskkill、不启动新面板（退出码 12）")
+                return 12
+            if not isinstance(status_res, dict):
+                log(f"TUN 停止后状态确认失败：tun.status 返回值不是对象"
+                    f"（{type(status_res).__name__}）；保留旧面板 pid={pid}，"
+                    f"不 taskkill、不启动新面板（退出码 12）")
+                return 12
+            if status_res.get("state") != "off":
+                log(f"TUN 停止后状态确认失败：tun.status state={status_res.get('state')!r}"
+                    f"（期望 'off'），last_error={status_res.get('last_error') or '无'}；"
+                    f"保留旧面板 pid={pid}，不 taskkill、不启动新面板（退出码 12）")
+                return 12
+            log("TUN 已确认停止（tun.stop ok=true，tun.status state=off），继续重启旧面板")
             time.sleep(2)
             try:
                 r = subprocess.run(["taskkill", "/F", "/PID", str(pid)],
@@ -380,14 +420,6 @@ def main():
         if not ok:
             log("面板没起来或健康检查未通过，放弃（不改 HKCU）")
             return 2
-    # 1.5) 配置读取/解析/结构校验必须成功，才能判断是否需要恢复 TUN。
-    #      配置未知时 fail-closed：不能当作 tun.enabled=false 跳过 TUN，也不能擅自启用/停止 TUN。
-    want_tun, cfg_stage, cfg_err = _read_tun_enabled()
-    if cfg_err:
-        log(f"[配置阶段 {cfg_stage}] {cfg_err}；无法判断 TUN 是否应恢复，中止恢复"
-            f"（配置未知，不启用或停止 TUN）")
-        log(f"[结果] 配置{cfg_stage}失败，返回 10（未改动 TUN/代理状态）")
-        return 10
     # 2) 让「系统全局」生效：面板按选中内核起内核并写固定端口代理
     log("[阶段2 代理内核恢复] targets.set_active 开始")
     try:

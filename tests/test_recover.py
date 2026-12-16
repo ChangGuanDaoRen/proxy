@@ -63,6 +63,13 @@ class RecoverCase(unittest.TestCase):
         svc.update(service)
         (self.tmp / "config.json").write_text(json.dumps({"service": svc}), encoding="utf-8")
 
+    def write_full_config(self, tun_enabled=True, **service):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        svc.update(service)
+        cfg = {"service": svc, "tun": {"enabled": bool(tun_enabled)}}
+        (self.tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
 
 class TestAuth(RecoverCase):
     def test_auth_headers_variants(self):
@@ -121,6 +128,7 @@ class TestAuth(RecoverCase):
 
 class TestRestartLogic(RecoverCase):
     def test_refuses_foreign_listener_and_does_not_kill(self):
+        self.write_full_config(tun_enabled=False)
         with mock.patch.object(recover, "port_open", return_value=True), \
                 mock.patch.object(recover, "_panel_pid", return_value=4321), \
                 mock.patch.object(recover, "_is_our_panel", return_value=(False, "不是本项目")), \
@@ -131,13 +139,23 @@ class TestRestartLogic(RecoverCase):
         self.assertFalse(run_mock.called, "不得 taskkill 不明进程")
 
     def test_aborts_when_old_panel_will_not_die(self):
-        self.write_config()
+        self.write_full_config(tun_enabled=False)
+        actions = []
+
+        def fake_action(name, params=None, timeout=180):
+            actions.append(name)
+            if name == "tun.stop":
+                return {"ok": True}
+            if name == "tun.status":
+                return {"state": "off"}
+            return {"ok": True}
+
         with mock.patch.object(recover, "port_open", return_value=True), \
                 mock.patch.object(recover, "_panel_pid", return_value=4321), \
                 mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
                 mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
                 mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
-                mock.patch.object(recover, "action", return_value={"ok": True}), \
+                mock.patch.object(recover, "action", side_effect=fake_action), \
                 mock.patch.object(recover.time, "sleep", return_value=None), \
                 mock.patch.object(recover, "_pid_alive", return_value=True), \
                 mock.patch.object(recover.subprocess, "run",
@@ -145,6 +163,7 @@ class TestRestartLogic(RecoverCase):
                 mock.patch.object(recover, "spawn_detached", side_effect=AssertionError("不得启动第二个实例")) as spawn:
             rc = recover.main()
         self.assertEqual(rc, 7)
+        self.assertEqual(actions, ["tun.stop", "tun.status"])
         self.assertFalse(spawn.called)
 
     def test_wait_new_panel_requires_same_listener_pid_and_health(self):
@@ -382,6 +401,300 @@ class TestRecoverPhaseResults(RecoverCase):
         rc, actions, spawned, txt = self._run_main(
             config_text=json.dumps({"service": svc}))
         self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
+
+
+
+
+class TestOldPanelRestartSafety(RecoverCase):
+    """旧面板重启前：配置校验最先执行；必须确认 tun.stop ok=true 且 tun.status off。"""
+
+    def _stale_abort(self, action_fn):
+        self.write_full_config(tun_enabled=True)
+        actions = []
+
+        def wrapped(name, params=None, timeout=180):
+            actions.append(name)
+            return action_fn(name, params, timeout)
+
+        run_mock = mock.Mock(return_value=mock.Mock(returncode=0, stdout="", stderr=""))
+        spawn_mock = mock.Mock(return_value=5555)
+        with mock.patch.object(recover, "port_open", return_value=True), \
+                mock.patch.object(recover, "_panel_pid", return_value=4321), \
+                mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
+                mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
+                mock.patch.object(recover, "action", side_effect=wrapped), \
+                mock.patch.object(recover.time, "sleep", return_value=None), \
+                mock.patch.object(recover, "_pid_alive", return_value=True), \
+                mock.patch.object(recover.subprocess, "run", run_mock), \
+                mock.patch.object(recover, "spawn_detached", spawn_mock):
+            rc = recover.main()
+        txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8") \
+            if (self.tmp / "recover.log").exists() else ""
+        return rc, actions, run_mock, spawn_mock, txt
+
+    def test_invalid_tun_config_precedes_old_panel_restart(self):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        (self.tmp / "config.json").write_text(
+            json.dumps({"service": svc, "tun": {"enabled": "false"}}), encoding="utf-8")
+        action_mock = mock.Mock(side_effect=AssertionError("配置校验失败不得调用 action"))
+        run_mock = mock.Mock(side_effect=AssertionError("配置校验失败不得 taskkill"))
+        spawn_mock = mock.Mock(side_effect=AssertionError("配置校验失败不得启动新面板"))
+        with mock.patch.object(recover, "port_open", return_value=True), \
+                mock.patch.object(recover, "_panel_pid", return_value=4321), \
+                mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
+                mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
+                mock.patch.object(recover, "action", action_mock), \
+                mock.patch.object(recover.time, "sleep", return_value=None), \
+                mock.patch.object(recover, "_pid_alive", return_value=True), \
+                mock.patch.object(recover.subprocess, "run", run_mock), \
+                mock.patch.object(recover, "spawn_detached", spawn_mock):
+            rc = recover.main()
+        txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8")
+        self.assertEqual(rc, 10)
+        self.assertFalse(action_mock.called, "配置无效时不得调用 tun.stop 或其他 action")
+        self.assertFalse(run_mock.called, "配置无效时不得 taskkill 旧面板")
+        self.assertFalse(spawn_mock.called, "配置无效时不得启动新面板")
+        self.assertIn("配置阶段", txt)
+        self.assertIn("结构校验", txt)
+        self.assertIn("无法判断 TUN 是否应恢复", txt)
+        self.assertNotIn("重启面板", txt)
+
+    def test_missing_corrupt_and_non_dict_config_precede_restart(self):
+        cases = (
+            ("missing", None, "读取"),
+            ("invalid_json", "{not json", "解析"),
+            ("root_not_dict", "[]", "结构校验"),
+        )
+        for label, content, stage_word in cases:
+            with self.subTest(case=label):
+                cfg_path = self.tmp / "config.json"
+                if content is None:
+                    cfg_path.unlink(missing_ok=True)
+                else:
+                    cfg_path.write_text(content, encoding="utf-8")
+                action_mock = mock.Mock(side_effect=AssertionError("不得调用 action"))
+                run_mock = mock.Mock(side_effect=AssertionError("不得 taskkill"))
+                spawn_mock = mock.Mock(side_effect=AssertionError("不得启动新面板"))
+                with mock.patch.object(recover, "port_open", return_value=True), \
+                        mock.patch.object(recover, "_panel_pid", return_value=4321), \
+                        mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                        mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
+                        mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
+                        mock.patch.object(recover, "action", action_mock), \
+                        mock.patch.object(recover.time, "sleep", return_value=None), \
+                        mock.patch.object(recover, "_pid_alive", return_value=True), \
+                        mock.patch.object(recover.subprocess, "run", run_mock), \
+                        mock.patch.object(recover, "spawn_detached", spawn_mock):
+                    rc = recover.main()
+                txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8") \
+                    if (self.tmp / "recover.log").exists() else ""
+                self.assertEqual(rc, 10, label)
+                self.assertFalse(action_mock.called, label)
+                self.assertFalse(run_mock.called, label)
+                self.assertFalse(spawn_mock.called, label)
+                self.assertIn(stage_word, txt, label)
+
+    def test_tun_stop_failure_aborts_before_taskkill(self):
+        rc, actions, run_mock, spawn_mock, txt = self._stale_abort(
+            lambda name, params, timeout: {"ok": False, "state": "degraded",
+                                           "error": "进程无法确认终止"}
+            if name == "tun.stop" else {"ok": True})
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rc, 11)
+        self.assertEqual(actions, ["tun.stop"])
+        self.assertFalse(run_mock.called, "TUN 停止失败不得 taskkill 旧面板")
+        self.assertFalse(spawn_mock.called, "TUN 停止失败不得启动新面板")
+        self.assertIn("TUN 停止失败", txt)
+        self.assertIn("进程无法确认终止", txt)
+        self.assertIn("保留旧面板 pid=4321", txt)
+
+    def test_tun_stop_non_dict_or_not_true_ok_aborts(self):
+        for label, result in (("non_dict", ["ok"]), ("none", None),
+                              ("ok_one", {"ok": 1}), ("no_ok", {"state": "off"})):
+            with self.subTest(case=label):
+                rc, actions, run_mock, spawn_mock, txt = self._stale_abort(
+                    lambda name, params, timeout, res=result: res
+                    if name == "tun.stop" else {"ok": True})
+                self.assertEqual(rc, 11, label)
+                self.assertEqual(actions, ["tun.stop"], label)
+                self.assertFalse(run_mock.called, label)
+                self.assertFalse(spawn_mock.called, label)
+                self.assertIn("TUN 停止失败", txt, label)
+
+    def test_tun_stop_exception_aborts_before_taskkill(self):
+        def boom(name, params, timeout):
+            if name == "tun.stop":
+                raise RuntimeError("面板连接失败")
+            return {"ok": True}
+
+        rc, actions, run_mock, spawn_mock, txt = self._stale_abort(boom)
+        self.assertEqual(rc, 11)
+        self.assertEqual(actions, ["tun.stop"])
+        self.assertFalse(run_mock.called)
+        self.assertFalse(spawn_mock.called)
+        self.assertIn("TUN 停止失败", txt)
+        self.assertIn("面板连接失败", txt)
+
+    def test_tun_stop_ok_but_status_not_off_aborts_before_taskkill(self):
+        for label, status in (
+            ("running", {"state": "running"}),
+            ("degraded", {"state": "degraded", "last_error": "路由未恢复"}),
+            ("unknown", {"state": "unknown"}),
+            ("missing", {}),
+            ("none", None),
+            ("string", "off"),
+        ):
+            with self.subTest(case=label):
+                def act(name, params, timeout, st=status):
+                    if name == "tun.stop":
+                        return {"ok": True}
+                    if name == "tun.status":
+                        return st
+                    return {"ok": True}
+
+                rc, actions, run_mock, spawn_mock, txt = self._stale_abort(act)
+                self.assertNotEqual(rc, 0, label)
+                self.assertEqual(rc, 12, label)
+                self.assertEqual(actions, ["tun.stop", "tun.status"], label)
+                self.assertFalse(run_mock.called, f"{label}: 状态未确认 off 不得 taskkill")
+                self.assertFalse(spawn_mock.called, f"{label}: 状态未确认 off 不得启动新面板")
+                self.assertIn("状态确认失败", txt, label)
+
+    def test_tun_status_exception_aborts_before_taskkill(self):
+        def act(name, params, timeout):
+            if name == "tun.stop":
+                return {"ok": True}
+            if name == "tun.status":
+                raise OSError("状态接口超时")
+            return {"ok": True}
+
+        rc, actions, run_mock, spawn_mock, txt = self._stale_abort(act)
+        self.assertEqual(rc, 12)
+        self.assertEqual(actions, ["tun.stop", "tun.status"])
+        self.assertFalse(run_mock.called)
+        self.assertFalse(spawn_mock.called)
+        self.assertIn("状态确认失败", txt)
+        self.assertIn("状态接口超时", txt)
+
+    def _normal_restart(self, new_listener_pid=5555, health=(True, "ok"), wait_timeout=40):
+        self.write_full_config(tun_enabled=True)
+        orig_wait_new_panel = recover._wait_new_panel
+        state = {"old_alive": True, "old_listening": True, "new_ready": False}
+        actions = []
+        action_calls = []
+        spawns = []
+        taskkills = []
+        status_n = {"n": 0}
+
+        def fake_port_open(port, host="127.0.0.1", timeout=0.6):
+            if port == recover.PANEL_PORT:
+                return state["old_listening"] or state["new_ready"]
+            if port == recover.UNIFIED_PORT:
+                return True
+            return False
+
+        def fake_panel_pid(port):
+            if state["new_ready"]:
+                return new_listener_pid
+            return 4321 if state["old_listening"] else None
+
+        def fake_pid_alive(pid):
+            if pid == 4321:
+                return state["old_alive"]
+            if pid == 5555:
+                return state["new_ready"]
+            return False
+
+        def fake_action(name, params=None, timeout=180):
+            actions.append(name)
+            action_calls.append((name, dict(params or {})))
+            if name == "tun.stop":
+                return {"ok": True}
+            if name == "tun.status":
+                status_n["n"] += 1
+                if status_n["n"] == 1:
+                    return {"state": "off"}
+                return {"state": "running", "pid": 123}
+            if name == "targets.set_active":
+                return {"ok": True, "kernel_running": True}
+            if name == "tun.enable":
+                return {"ok": True, "state": "running", "pid": 123}
+            return {"ok": True}
+
+        def fake_run(cmd, **kw):
+            if cmd and str(cmd[0]).lower().endswith("taskkill"):
+                taskkills.append(list(cmd))
+                state["old_alive"] = False
+                state["old_listening"] = False
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        def fake_spawn(args, cwd):
+            spawns.append([str(a) for a in args])
+            if any("server.py" in str(a) for a in args):
+                state["new_ready"] = True
+                return 5555
+            return 4321
+
+        import nodes as nodes_mod
+        with mock.patch.object(recover, "port_open", side_effect=fake_port_open), \
+                mock.patch.object(recover, "_wait_new_panel",
+                                  side_effect=lambda pid, timeout=40: orig_wait_new_panel(pid, wait_timeout)), \
+                mock.patch.object(recover, "_panel_pid", side_effect=fake_panel_pid), \
+                mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
+                mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
+                mock.patch.object(recover, "panel_health", return_value=health), \
+                mock.patch.object(recover, "action", side_effect=fake_action), \
+                mock.patch.object(recover, "probe",
+                                  return_value="HTTP/1.1 204 No Content (0.01s)"), \
+                mock.patch.object(recover.time, "sleep", return_value=None), \
+                mock.patch.object(recover, "_pid_alive", side_effect=fake_pid_alive), \
+                mock.patch.object(recover.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(recover, "spawn_detached", side_effect=fake_spawn), \
+                mock.patch.object(nodes_mod, "AUTO_LOCK_FILE", str(self.tmp / ".auto.lock")):
+            rc = recover.main()
+        txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8") \
+            if (self.tmp / "recover.log").exists() else ""
+        return rc, actions, action_calls, spawns, taskkills, txt
+
+    def test_normal_restart_path_checks_stop_status_then_pid_and_health(self):
+        rc, actions, action_calls, spawns, taskkills, txt = self._normal_restart()
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["tun.stop", "tun.status", "targets.set_active",
+                                   "tun.enable", "tun.status"])
+        self.assertEqual(taskkills, [["taskkill", "/F", "/PID", "4321"]])
+        self.assertEqual(len(spawns), 2)
+        self.assertTrue(any("server.py" in a for a in spawns[0]))
+        self.assertTrue(any("nodes.py" in a for a in spawns[1]))
+        self.assertIn("TUN 已确认停止", txt)
+        self.assertIn("旧面板已停止", txt)
+        self.assertIn("面板拉起 pid=5555 就绪=True", txt)
+        self.assertIn("阶段2 代理内核恢复", txt)
+        self.assertIn("阶段3 TUN恢复", txt)
+        self.assertIn("阶段5 节点池维护", txt)
+
+    def test_restart_new_panel_pid_mismatch_aborts_before_phase2(self):
+        rc, actions, _calls, spawns, taskkills, txt = self._normal_restart(
+            new_listener_pid=9999, wait_timeout=0.05)
+        self.assertEqual(rc, 2)
+        self.assertEqual(actions, ["tun.stop", "tun.status"])
+        self.assertEqual(len(taskkills), 1)
+        self.assertEqual(len(spawns), 1, "新面板未通过 PID 一致性检查时不得继续启动节点任务")
+        self.assertIn("不是新拉起的 pid=5555", txt)
+        self.assertNotIn("阶段2 代理内核恢复", txt)
+
+    def test_restart_new_panel_health_failure_aborts_before_phase2(self):
+        rc, actions, _calls, spawns, taskkills, txt = self._normal_restart(
+            health=(False, "state 缺失"), wait_timeout=0.05)
+        self.assertEqual(rc, 2)
+        self.assertEqual(actions, ["tun.stop", "tun.status"])
+        self.assertEqual(len(taskkills), 1)
+        self.assertEqual(len(spawns), 1)
+        self.assertIn("健康检查失败", txt)
+        self.assertNotIn("阶段2 代理内核恢复", txt)
 
 
 if __name__ == "__main__":
