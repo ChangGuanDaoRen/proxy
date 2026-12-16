@@ -162,11 +162,29 @@ def tun_adapters():
 _ROUTE_LINE = re.compile(r"^\s*(0\.0\.0\.0)\s+(0\.0\.0\.0)\s+(\S+)\s+(\S+)\s+(\d+)\s*$")
 
 
+_UNSAFE_PS_ARG = re.compile(r"[\r\n\x00-\x1f]")
+
+
+def _ps_single_quote(value):
+    """把值安全放进 PowerShell 单引号字符串：单引号双写，拒绝换行/控制字符。
+
+    配置值（如 tun.interface_name）绝不能直接拼进脚本变成可执行语句。
+    返回 None 表示值不安全，调用方必须拒绝执行而不是继续拼。
+    """
+    s = str(value if value is not None else "")
+    if not s.strip() or _UNSAFE_PS_ARG.search(s):
+        return None
+    return "'" + s.replace("'", "''") + "'"
+
+
 def default_v4_routes():
-    """当前IPv4默认路由（0.0.0.0/0）：[{gateway, interface, metric}]，只读。"""
+    """当前IPv4默认路由（0.0.0.0/0）：[{gateway, interface, metric}]，只读。
+
+    读不到（命令失败）返回 None：调用方必须把 None 当作「未知」，不能当成空表。
+    """
     rc, out = run(["route", "print", "-4"], timeout=15)
     if rc != 0:
-        return []
+        return None
     routes = []
     for line in out.splitlines():
         m = _ROUTE_LINE.match(line)
@@ -177,15 +195,15 @@ def default_v4_routes():
 
 
 def default_routes(version=4):
-    """默认路由（含网关、接口、metric），v4 与 v6 分开取。只读。"""
+    """默认路由（含网关、接口、metric），v4 与 v6 分开取。只读；读不到返回 None。"""
     if version == 4:
         return default_v4_routes()
     rc, out = powershell(
         "Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | "
         "ForEach-Object {$_.NextHop + '|' + $_.InterfaceAlias + '|' + $_.RouteMetric}")
-    routes = []
     if rc != 0:
-        return routes
+        return None
+    routes = []
     for line in out.splitlines():
         parts = [x.strip() for x in line.strip().split("|")]
         if len(parts) == 3 and parts[0]:
@@ -199,8 +217,11 @@ def default_routes(version=4):
 
 def routes_on_interface(alias):
     """某块网卡上的全部路由前缀（v4+v6），用于确认 TUN 加的路由已经撤掉。只读。"""
+    q = _ps_single_quote(alias)
+    if q is None:
+        return None            # 网卡名不安全/为空：拒绝执行，按读不到处理
     rc, out = powershell(
-        f"Get-NetRoute -InterfaceAlias '{alias}' -ErrorAction SilentlyContinue | "
+        f"Get-NetRoute -InterfaceAlias {q} -ErrorAction SilentlyContinue | "
         f"ForEach-Object {{$_.DestinationPrefix + '|' + $_.NextHop}}")
     if rc != 0:
         return None            # 读不到要如实返回 None，不能当成「没有残留」
@@ -214,8 +235,11 @@ def routes_on_interface(alias):
 
 def dns_servers(adapter_name):
     """某个网卡上配置的DNS服务器（只在启用前记录一次，用来说明自己没动过DNS）。"""
+    q = _ps_single_quote(adapter_name)
+    if q is None:
+        return []
     rc, out = powershell(
-        f"(Get-DnsClientServerAddress -InterfaceAlias '{adapter_name}' -AddressFamily IPv4 "
+        f"(Get-DnsClientServerAddress -InterfaceAlias {q} -AddressFamily IPv4 "
         f"-ErrorAction SilentlyContinue).ServerAddresses")
     if rc != 0:
         return []
@@ -228,8 +252,11 @@ def active_adapter():
     if not routes:
         return ""
     ip = routes[0]["interface"]
+    q = _ps_single_quote(ip)
+    if q is None:
+        return ""
     rc, out = powershell(
-        f"(Get-NetIPAddress -IPAddress '{ip}' -ErrorAction SilentlyContinue "
+        f"(Get-NetIPAddress -IPAddress {q} -ErrorAction SilentlyContinue "
         f"| Select-Object -First 1).InterfaceAlias")
     return out.strip() if rc == 0 else ""
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 
 DEFAULT_ADDRESS = "172.19.0.1/30"
 DEFAULT_IFACE = "proxy-tun"
@@ -146,6 +147,11 @@ def validate(tun_cfg):
                 raise ConfigError(f"tun.{key}={tun[key]} 不是合法网段：{e}") from e
     if not str(tun["interface_name"]).strip():
         raise ConfigError("tun.interface_name不能为空")
+    # 网卡名会被拼进 PowerShell 探针命令：只允许安全字符，拒绝引号/分号/换行等。
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", str(tun["interface_name"])):
+        raise ConfigError(
+            "tun.interface_name只能包含字母、数字、下划线、点和短横线（最长64），"
+            f"实际 {tun['interface_name']!r}")
     for key in ("dns_local", "dns_remote"):
         if not str(tun[key]).strip():
             raise ConfigError(f"tun.{key} 不能为空")

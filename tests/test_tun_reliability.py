@@ -15,6 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+ENGINE_EXE = str(ROOT / "kernels" / "singbox" / "sing-box.exe")
 
 import adapters  # noqa: E402
 import core  # noqa: E402
@@ -96,8 +97,7 @@ def ctx(tun=None, outlet=None):
             "outlet": outlet or {"type": "socks", "host": "127.0.0.1", "port": 17890},
             "udp_capable": True, "warnings": [], "outlet_preset": "singbox",
             "outlet_label": "sing-box",
-            "engine": {"exe": str(ROOT / "kernels" / "singbox" / "sing-box.exe"),
-                       "work_dir": str(ROOT / "kernels" / "singbox")}}
+            "engine": {"exe": str(ENGINE_EXE), "work_dir": str(Path(ENGINE_EXE).parent)}}
 
 
 class ManagerCase(unittest.TestCase):
@@ -113,11 +113,22 @@ class ManagerCase(unittest.TestCase):
             self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
             return p
 
+        self.fake_engine = self.tmp / "sing-box.exe"
+        self.fake_engine.write_bytes(b"stub")
+        p_exe = mock.patch.object(sys.modules[__name__], "ENGINE_EXE", str(self.fake_engine))
+        self.addCleanup(p_exe.stop)
+        p_exe.start()
         self.m = TunManager(self.tmp, probe=self.probe, spawn=spawn)
+        def fake_alive(pid):
+            return bool(pid) and any(s["pid"] == pid for s in self.spawned) and int(pid) not in self.killed
+        def fake_identity(pid):
+            if not fake_alive(pid):
+                return {"alive": False, "exe": None, "created": None}
+            return {"alive": True, "exe": str(ENGINE_EXE),
+                    "created": 133000000000000000 + int(pid)}
         for patcher in (
-            mock.patch.object(manager_mod, "_proc_alive",
-                              side_effect=lambda pid: bool(pid) and any(
-                                  s["pid"] == pid for s in self.spawned) and int(pid) not in self.killed),
+            mock.patch.object(manager_mod, "_proc_alive", side_effect=fake_alive),
+            mock.patch.object(manager_mod, "_proc_identity", side_effect=fake_identity),
             mock.patch.object(manager_mod, "engine_version", return_value=("1.13.13", (1, 13, 13))),
             mock.patch.object(TunManager, "check_config", return_value=(True, "ok")),
             mock.patch.object(manager_mod.subprocess, "run",
@@ -258,25 +269,49 @@ class CoreHarness(unittest.TestCase):
         core.LOG_PATH = rt / "panel.log"
         core.KERNEL_LOG = rt / "kernel.log"
         core.CONFIG_PATH = self.tmp / "config.json"
-        core.CONFIG_PATH.write_text(json.dumps(self.MINIMAL, ensure_ascii=False), encoding="utf-8")
+        self.fake_engine = self.tmp / "sing-box.exe"
+        self.fake_engine.write_bytes(b"stub")
+        cfg = json.loads(json.dumps(self.MINIMAL))
+        for k in cfg.get("kernels") or []:
+            k["exe"] = str(self.fake_engine)
+            k["work_dir"] = str(self.tmp)
+        cfg["tun"] = {"exe": str(self.fake_engine), "work_dir": str(self.tmp)}
+        core.CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
         self.probe = Probe()
         self._real_stop = core.Core.stop          # 打桩前抓住真实实现
         self.hkcu_writes = []                     # 记录「本会写到注册表」的值，绝不真写
+        self.reg = {"enable": 0, "server": "", "autoconfig": "",
+                    "has_enable": True, "has_server": False, "has_autoconfig": False}
+
+        def _fake_read():
+            return dict(self.reg)
+
+        def _fake_write_legacy(en, sv, ac=None):
+            self.hkcu_writes.append((en, sv, ac))
+            self.reg = {"enable": int(en), "server": str(sv), "autoconfig": str(ac or ""),
+                        "has_enable": True, "has_server": True,
+                        "has_autoconfig": bool(ac)}
+
+        def _fake_write_exact(f):
+            self.hkcu_writes.append(dict(f or {}))
+            nf = dict(f or {})
+            for k in ("enable", "server", "autoconfig"):
+                if ("has_" + k) not in nf:
+                    nf["has_" + k] = bool(nf.get(k)) if k == "autoconfig" else True
+            self.reg = nf
+
         for patcher in (
-            mock.patch.object(core.Core, "_read_proxy_fields",
-                              staticmethod(lambda: {"enable": 0, "server": "", "autoconfig": "",
-                                                   "has_enable": True, "has_server": False,
-                                                   "has_autoconfig": False})),
-            mock.patch.object(core.Core, "_write_proxy",
-                              staticmethod(lambda en, sv, ac=None: self.hkcu_writes.append((en, sv, ac)))),
-            mock.patch.object(core.Core, "_write_proxy_fields_exact",
-                              staticmethod(lambda f: self.hkcu_writes.append(dict(f or {})))),
+            mock.patch.object(core.Core, "_read_proxy_fields", staticmethod(_fake_read)),
+            mock.patch.object(core.Core, "_write_proxy", staticmethod(_fake_write_legacy)),
+            mock.patch.object(core.Core, "_write_proxy_fields_exact", staticmethod(_fake_write_exact)),
             mock.patch.object(core.Core, "start", return_value={"ok": True, "pid": 999, "port": 17890}),
             mock.patch.object(core.Core, "stop", return_value={"ok": True}),
             mock.patch.object(core.Core, "stop_kernel_only", return_value={"ok": True}),
             mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)),
             mock.patch.object(core.Core, "_wait_port_open", staticmethod(lambda port, timeout=12.0: True)),
             mock.patch.object(core.Core, "_probe_endpoint", return_value="socks"),
+            mock.patch.object(manager_mod, "engine_version",
+                              return_value=("1.13.13", (1, 13, 13))),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -627,7 +662,203 @@ class TestStopGuard(CoreHarness):
         self.assertTrue(ts.called)                                 # 看门狗触发 → 关 TUN
 
 
+class TestCoreStopTransactions(CoreHarness):
+    """Core.stop 事务：任何关键步骤失败都不能继续破坏后续依赖，也不能谎报已停止。"""
+
+    KEXE = r"C:\fake\sing-box.exe"
+
+    def _prep(self, c, browsers=None):
+        c.st.update({"kernel_pid": 4321, "kernel_exe": self.KEXE,
+                     "kernel_preset": "singbox", "protocol": "mixed",
+                     "run_copy": str(core.RUN / "run-keep.json"),
+                     "browser_pids": browsers or [], "clean_exit": False,
+                     "system_proxy_modified": False})
+        (core.RUN / "run-keep.json").write_text("{}", encoding="utf-8")
+        c._save_state()
+
+    def test_proxy_restore_failure_aborts_before_kernel_kill(self):
+        c = self.make()
+        self._prep(c)
+        c.st["system_proxy_modified"] = True
+        c.st["proxy_original"] = {"enable": 0, "server": "", "autoconfig": "",
+                                  "has_enable": True, "has_server": False, "has_autoconfig": False}
+        c._save_state()
+        c._write_proxy_fields_exact = lambda f: (_ for _ in ()).throw(OSError("拒绝访问"))
+        calls = []
+        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["stage"], "proxy")
+        self.assertIn("系统代理还原失败", r["error"])
+        self.assertEqual(calls, [], "系统代理仍指向本机端口时不得关闭内核")
+        self.assertTrue(c.st.get("system_proxy_modified"))
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertEqual(c.st.get("kernel_exe"), self.KEXE)
+        self.assertFalse(c.st.get("clean_exit"))
+        self.assertTrue((core.RUN / "run-keep.json").exists(), "内核还在，不能删它的运行副本")
+
+    def test_browser_kill_failure_aborts_before_kernel_kill(self):
+        c = self.make()
+        b = {"pid": 5555, "obj_id": "A", "name": "浏览器A", "exe": r"C:\fake\chrome.exe"}
+        self._prep(c, [b])
+        calls = []
+
+        def proc_info(pid):
+            if int(pid) == 5555:
+                return (r"C:\fake\chrome.exe", True)
+            if int(pid) == 4321:
+                return (self.KEXE, True)
+            return (None, False)
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            return mock.Mock(returncode=1, stdout=b"", stderr=b"denied")
+
+        with mock.patch.object(core, "proc_info", side_effect=proc_info), \
+                mock.patch.object(core.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(core.time, "sleep", return_value=None):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["stage"], "browser")
+        self.assertIn("浏览器", r["error"])
+        self.assertTrue(any("5555" in c for c in calls))
+        self.assertFalse(any("4321" in c for c in calls), "浏览器停不掉时不能先停内核")
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertEqual([x.get("pid") for x in c.st.get("browser_pids") or []], [5555])
+        self.assertFalse(c.st.get("clean_exit"))
+        self.assertTrue((core.RUN / "run-keep.json").exists())
+
+    def test_kernel_still_alive_after_taskkill_keeps_record_and_copy(self):
+        c = self.make()
+        self._prep(c)
+        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+                mock.patch.object(core.subprocess, "run",
+                                  return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")), \
+                mock.patch.object(core.time, "sleep", return_value=None):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["stage"], "kernel")
+        self.assertIn("未能终止", r["error"])
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertEqual(c.st.get("kernel_exe"), self.KEXE)
+        self.assertFalse(c.st.get("clean_exit"))
+        self.assertTrue((core.RUN / "run-keep.json").exists(), "内核仍运行时不得删配置副本")
+        self.assertEqual(c.st.get("run_copy"), str(core.RUN / "run-keep.json"))
+
+    def test_kernel_taskkill_nonzero_reported(self):
+        c = self.make()
+        self._prep(c)
+        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+                mock.patch.object(core.subprocess, "run",
+                                  return_value=mock.Mock(returncode=5, stdout=b"", stderr=b"denied")), \
+                mock.patch.object(core.time, "sleep", return_value=None):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["stage"], "kernel")
+        self.assertIn("taskkill", r["error"])
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertFalse(c.st.get("clean_exit"))
+
+    def test_kernel_exe_mismatch_never_taskkills(self):
+        c = self.make()
+        self._prep(c)
+        calls = []
+        with mock.patch.object(core, "proc_info",
+                               return_value=(r"C:\Windows\System32\notepad.exe", True)), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(calls, [], "PID 已属于其他程序时绝不 taskkill")
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertFalse(c.st.get("clean_exit"))
+
+    def test_kernel_taskkill_exception_reported(self):
+        c = self.make()
+        self._prep(c)
+        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+                mock.patch.object(core.subprocess, "run", side_effect=OSError("boom")), \
+                mock.patch.object(core.time, "sleep", return_value=None):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["stage"], "kernel")
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertFalse(c.st.get("clean_exit"))
+
+    def test_stop_success_clears_records_and_deletes_copy(self):
+        c = self.make()
+        self._prep(c)
+        alive = {"kernel": True}
+        calls = []
+
+        def proc_info(pid):
+            if int(pid) == 4321:
+                return (self.KEXE, alive["kernel"])
+            return (None, False)
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            alive["kernel"] = False
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(core, "proc_info", side_effect=proc_info), \
+                mock.patch.object(core.subprocess, "run", side_effect=fake_run):
+            r = self._real_stop(c)
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertTrue(r.get("kernel_stopped"))
+        self.assertTrue(c.st.get("clean_exit"))
+        self.assertIsNone(c.st.get("kernel_pid"))
+        self.assertEqual(c.st.get("kernel_exe"), "")
+        self.assertEqual(c.st.get("run_copy"), "")
+        self.assertFalse((core.RUN / "run-keep.json").exists())
+
+    def test_browser_pid_reused_is_protected_and_dropped(self):
+        c = self.make()
+        b = {"pid": 5555, "obj_id": "A", "name": "浏览器A", "exe": r"C:\fake\chrome.exe"}
+        self._prep(c, [b])
+        alive = {"kernel": True}
+        calls = []
+
+        def proc_info(pid):
+            if int(pid) == 5555:
+                return (r"C:\Windows\System32\notepad.exe", True)
+            if int(pid) == 4321:
+                return (self.KEXE, alive["kernel"])
+            return (None, False)
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if "5555" in cmd:
+                raise AssertionError("不能杀被其他程序复用的 PID")
+            alive["kernel"] = False
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(core, "proc_info", side_effect=proc_info), \
+                mock.patch.object(core.subprocess, "run", side_effect=fake_run):
+            r = self._real_stop(c)
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertFalse(any("5555" in x for x in calls))
+        self.assertEqual(c.st.get("browser_pids"), [])
+        self.assertIsNone(c.st.get("kernel_pid"))
+
+    def test_kill_owned_without_exe_record_refuses_to_kill(self):
+        c = self.make()
+        c.st.update({"kernel_pid": 4321, "kernel_exe": ""})
+        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+                mock.patch.object(core.subprocess, "run") as run_mock:
+            res = c._kill_owned("kernel_pid", "kernel_exe", "内核")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "unverified")
+        self.assertFalse(run_mock.called)
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+
+
+XRAY_CFG = ROOT / "kernels" / "xray" / "config.json"
+CLASH_CFG = ROOT / "kernels" / "clash-meta" / "config.yaml"
+
+
 class TestAdapterEndpoints(unittest.TestCase):
+    @unittest.skipUnless(XRAY_CFG.is_file(), "需要本机 kernels/xray/config.json")
     def test_xray_prefers_its_real_socks_port(self):
         cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
         preset = next(k for k in cfg["kernels"] if k["id"] == "xray")
@@ -646,6 +877,7 @@ class TestAdapterEndpoints(unittest.TestCase):
             self.assertTrue(cands, preset["id"])
             self.assertTrue(all(c["type"] in ("socks", "http") for c in cands), preset["id"])
 
+    @unittest.skipUnless(CLASH_CFG.is_file(), "需要本机 kernels/clash-meta/config.yaml")
     def test_clash_yaml_does_not_mistake_proxy_port_for_inbound(self):
         cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
         preset = next(k for k in cfg["kernels"] if k["id"] == "clash-meta")

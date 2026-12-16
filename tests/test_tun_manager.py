@@ -14,6 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+ENGINE_EXE = str(ROOT / "kernels" / "singbox" / "sing-box.exe")
 
 import rules  # noqa: E402
 from tun import config_builder as cb  # noqa: E402
@@ -103,8 +104,8 @@ def ctx(tun=None, outlet=None):
         "warnings": [],
         "outlet_preset": "singbox",
         "outlet_label": "sing-box",
-        "engine": {"exe": str(ROOT / "kernels" / "singbox" / "sing-box.exe"),
-                   "work_dir": str(ROOT / "kernels" / "singbox")},
+        "engine": {"exe": str(ENGINE_EXE),
+                   "work_dir": str(Path(ENGINE_EXE).parent)},
     }
 
 
@@ -121,22 +122,38 @@ class TunCase(unittest.TestCase):
             self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
             return p
 
+        self.fake_engine = self.tmp / "sing-box.exe"
+        self.fake_engine.write_bytes(b"stub")
+        patcher_exe = mock.patch.object(sys.modules[__name__], "ENGINE_EXE", str(self.fake_engine))
+        self.addCleanup(patcher_exe.stop)
+        patcher_exe.start()
         self.make = lambda: TunManager(self.tmp, probe=self.probe, spawn=spawn)
         self.m = self.make()
+        self.taskkills = []
         def fake_alive(pid):
             if not pid:
                 return False
             live = {s["pid"] for s in self.spawned} - self.killed
             return int(pid) in live
 
+        def fake_identity(pid):
+            if not fake_alive(pid):
+                return {"alive": False, "exe": None, "created": None}
+            return {"alive": True, "exe": str(ENGINE_EXE),
+                    "created": 133000000000000000 + int(pid)}
+
         patcher_alive = mock.patch.object(manager_mod, "_proc_alive", side_effect=fake_alive)
         self.addCleanup(patcher_alive.stop)
         patcher_alive.start()
+        patcher_ident = mock.patch.object(manager_mod, "_proc_identity", side_effect=fake_identity)
+        self.addCleanup(patcher_ident.stop)
+        patcher_ident.start()
 
         def fake_run(cmd, **kw):
             # taskkill：把假进程标成已结束（不真的去杀PID）
             try:
                 if cmd and str(cmd[0]).lower().endswith("taskkill"):
+                    self.taskkills.append(list(cmd))
                     self.killed.add(int(cmd[cmd.index("/PID") + 1]))
             except Exception:
                 pass
@@ -184,12 +201,13 @@ class TestPreflight(TunCase):
         self.assertIn("outlet", pre["failed"])
 
     def test_leftover_adapter_blocks(self):
-        """2026-12-14 起：残留网卡先尝试禁用，禁不掉才算预检失败。"""
+        """预检必须只读：残留网卡只报告、不自行禁用（清理走 tun.recover/reset_state）。"""
         self.probe.adapter = True
         self.m.st.update({"state": "off", "pid": None})
         pre = self.m.preflight(ctx())
-        self.assertTrue(pre["ok"], pre["failed"])
-        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
+        self.assertFalse(pre["ok"])
+        self.assertIn("adapter_clean", pre["failed"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [], "预检不得执行禁用网卡")
 
     def test_leftover_adapter_blocks_when_disable_fails(self):
         self.probe.adapter = True
@@ -199,6 +217,7 @@ class TestPreflight(TunCase):
         pre = self.m.preflight(ctx())
         self.assertFalse(pre["ok"])
         self.assertIn("adapter_clean", pre["failed"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [])
     def test_all_good(self):
         pre = self.m.preflight(ctx())
         self.assertTrue(pre["ok"], pre["failed"])
@@ -215,9 +234,13 @@ class TestStartStop(TunCase):
         self.assertEqual(self.m.st["interface"], "proxy-tun")
         self.assertEqual(len(self.spawned), 1)
         self.assertIn("run", self.spawned[0]["cmd"])
-        # 生成的配置必须能过官方校验器（真实调用，不是打桩）
+
+    @unittest.skipUnless((ROOT / "kernels" / "singbox" / "sing-box.exe").is_file(),
+                         "需要仓库里的 sing-box 二进制才能跑官方校验器")
+    def test_generated_config_passes_official_check(self):
+        self.m.start(ctx())
         ok, msg = TunManager.check_config(self.m, self.m.conf_path,
-                                          ctx()["engine"]["exe"])
+                                          str(ROOT / "kernels" / "singbox" / "sing-box.exe"))
         self.assertTrue(ok, msg)
 
     def test_start_fails_when_no_adapter(self):
@@ -431,7 +454,8 @@ class TestAutoRepair(TunCase):
         self.m.st.update({"state": "running", "pid": 999999,
                           "interface": "proxy-tun",
                           "routes_before": [{"gateway": "10.23.0.1",
-                                             "interface": "10.23.2.143", "metric": 45}]})
+                                             "interface": "10.23.2.143", "metric": 45}],
+                          "routes_before_v6": []})
         self.m._save()
         self.probe.adapter = True
 
@@ -466,21 +490,171 @@ class TestAutoRepair(TunCase):
         self.assertEqual(self.m.st["state"], "running")
         self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
 
-    def test_preflight_disables_leftover_instead_of_failing(self):
+    def test_preflight_does_not_disable_leftover_adapter(self):
         self.probe.adapter = True
         self.m.st.update({"state": "off", "pid": None})
         pre = self.m.preflight(ctx())
         keys = {c["key"]: c["ok"] for c in pre["checks"]}
-        self.assertTrue(keys["adapter_clean"], pre["failed"])
+        self.assertFalse(keys["adapter_clean"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [])
 
     def test_stop_tries_disable_when_adapter_stays(self):
-        self.probe.adapter = True
         self.probe.sticky = True      # 进程退了但网卡不消失
         self.m.start(ctx())
         self.probe.adapter = True
         r = self.m.stop()
         self.assertTrue(r["ok"], r.get("problems"))
         self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
+
+
+class TestProcessIdentity(TunCase):
+    """_stop_proc 必须先核对进程身份（映像+创建时间），PID 被复用后绝不能误杀。"""
+
+    def _running(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        return self.m.st["pid"]
+
+    def test_exe_mismatch_never_taskkills(self):
+        pid = self._running()
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               return_value={"alive": True, "exe": r"C:\Windows\notepad.exe",
+                                             "created": self.m.st["pid_created"]}):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.taskkills, [], "映像不符不得 taskkill")
+        self.assertEqual(getattr(self.probe, "disabled", []), [], "进程未确认终止不得禁用网卡")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["pid"], pid)
+        self.assertIn("identity_mismatch", r["killed"]["status"])
+
+    def test_created_time_mismatch_never_taskkills(self):
+        self._running()
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               return_value={"alive": True, "exe": str(ENGINE_EXE),
+                                             "created": self.m.st["pid_created"] + 1}):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["killed"]["status"], "identity_mismatch")
+        self.assertIn("创建时间", r["killed"]["detail"])
+        self.assertEqual(self.taskkills, [])
+        self.assertEqual(self.m.st["state"], "degraded")
+
+    def test_unreadable_identity_never_taskkills(self):
+        self._running()
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               return_value={"alive": True, "exe": None, "created": None}):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.taskkills, [])
+        self.assertEqual(self.m.st["state"], "degraded")
+
+    def test_taskkill_nonzero_keeps_degraded_and_pid(self):
+        pid = self._running()
+        with mock.patch.object(manager_mod.subprocess, "run",
+                               return_value=mock.Mock(returncode=1, stdout=b"", stderr=b"denied")):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["killed"]["status"], "failed")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["pid"], pid)
+
+    def test_taskkill_success_but_still_alive_is_failure(self):
+        pid = self._running()
+        with mock.patch.object(manager_mod.subprocess, "run",
+                               return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["killed"]["status"], "still_running")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["pid"], pid)
+
+    def test_taskkill_exception_is_reported(self):
+        self._running()
+        with mock.patch.object(manager_mod.subprocess, "run", side_effect=OSError("boom")):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["killed"]["status"], "failed")
+        self.assertEqual(self.m.st["state"], "degraded")
+
+    def test_normal_stop_records_identity_and_taskkills_pid(self):
+        pid = self._running()
+        self.assertTrue(self.m.st.get("pid_created"))
+        r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(len(self.taskkills), 1)
+        self.assertIn(str(pid), self.taskkills[0])
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+
+
+class TestResetStateStrict(TunCase):
+    """reset_state 与 stop 共用同一安全标准：身份、网卡、残留路由、v4/v6 默认路由。"""
+
+    def _dirty(self):
+        self.m.st.update({"state": "degraded", "pid": 999999, "interface": "proxy-tun",
+                          "routes_before": [{"gateway": "10.23.0.1", "interface": "10.23.2.143",
+                                             "metric": 45}],
+                          "routes_before_v6": [{"gateway": "fe80::1", "interface": "WLAN",
+                                                 "metric": 256}]})
+        self.m._save()
+        self.probe.adapter = True
+
+    def test_identity_mismatch_skips_adapter_disable_and_keeps_pid(self):
+        self._dirty()
+        self.probe.sticky = True
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               return_value={"alive": True, "exe": r"C:\Windows\notepad.exe",
+                                             "created": 123}):
+            r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [], "进程身份不明时不得禁用网卡")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["pid"], 999999)
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertEqual(self.taskkills, [])
+
+    def test_v6_route_change_blocks_off(self):
+        self._dirty()
+        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "WLAN", "metric": 256}]
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertIn("IPv6 默认路由", self.m.st["last_error"])
+
+    def test_missing_v6_snapshot_is_unknown_not_success(self):
+        self._dirty()
+        self.m.st.pop("routes_before_v6", None)
+        self.m._save()
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertIn("IPv6 默认路由快照", self.m.st["last_error"])
+
+    def test_unreadable_routes_are_unknown(self):
+        self._dirty()
+        with mock.patch.object(self.probe, "default_v4_routes", return_value=None):
+            r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertIn("读不到 IPv4", self.m.st["last_error"])
+        self.assertEqual(self.m.st["state"], "degraded")
+
+    def test_metric_change_is_detected_and_reported(self):
+        self._dirty()
+        self.probe.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 55}]
+        self.probe.routes_v6 = [{"gateway": "fe80::1", "interface": "WLAN", "metric": 256}]
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertIn("metric=55", self.m.st["last_error"])
+        self.assertIn("metric=45", self.m.st["last_error"])
+
+    def test_success_only_when_everything_verified(self):
+        self._dirty()
+        self.probe.routes_v6 = [{"gateway": "fe80::1", "interface": "WLAN", "metric": 256}]
+        r = self.m.reset_state("单测")
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+        self.assertIsNone(self.m.st["pid"])
 
 
 class TestStatus(TunCase):
@@ -505,6 +679,17 @@ class TestStatus(TunCase):
                     "warnings", "routes_now", "history"):
             self.assertIn(key, s)
         self.assertEqual(s["state"], "off")
+
+    def test_status_does_not_schedule_reset_while_starting(self):
+        """启动中（starting）不能因旧 pid 不存活就触发后台复位，否则会跟 start 并发写乱状态。"""
+        self.m.st.update({"state": "starting", "pid": 4242})
+        self.m._save()
+        s = self.m.status()
+        self.assertEqual(s["state"], "starting")
+        import time as _t
+        _t.sleep(0.2)
+        log_path = self.tmp / "tun" / "manager.log"
+        self.assertFalse(log_path.exists() and "复位" in log_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

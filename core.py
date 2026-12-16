@@ -1033,6 +1033,12 @@ class Core:
         orig = self.st.get("proxy_original") or {"enable": 0, "server": "", "autoconfig": ""}
         try:
             self._restore_orig_proxy(orig)
+            cur = self._read_proxy_fields()
+            if not self._proxy_fields_equal(orig, cur):
+                err = "写入后回读与原始值不一致"
+                self.log(f"系统代理还原失败：{err}（期望 enable={orig.get('enable')} server={orig.get('server')!r}，"
+                         f"回读 enable={cur.get('enable')} server={cur.get('server')!r}）")
+                return {"ok": False, "error": err}
             self.st["system_proxy_modified"] = False
             self._save_state()
             self.log("系统代理已还原为原始值")
@@ -1370,52 +1376,74 @@ class Core:
 
     # ---------------------------------------------------------------- 启停
 
-    def _kill_owned(self, pid_key, exe_key, label):
-        pid = self.st.get(pid_key)
-        if not pid:
-            return
-        cur_exe, alive = proc_info(pid)
-        if alive and not same_path(cur_exe, self.st.get(exe_key)):
-            self.log(f"拒绝回收 {label}：PID {pid} 的exe与启动记录不一致")
-            self.st[pid_key] = None
-            self._save_state()
-            return
-        if alive:
-            try:
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                               capture_output=True, timeout=10)
-                self.log(f"已停止 {label} pid={pid}")
-            except Exception as e:
-                self.log(f"停止 {label} 失败：{e}")
-        self.st[pid_key] = None
-        self.st[exe_key] = ""
-        self._save_state()
+    def _terminate_owned_process(self, pid, expect_exe, label):
+        """只终止确实是本面板拉起的进程，返回结构化结果。
 
-    def _kill_owned_pid(self, pid, label, expect_exe=None):
-        """只杀确实是本面板拉起的进程：先比映像路径，杀完回读。
-
-        只按PID调taskkill有两个坑：PID被系统复用时误杀无关进程；
-        taskkill失败（进程已退出 / 权限不足）时状态被提前清掉。
+        status ∈ terminated / already_exited / identity_mismatch / unverified /
+                 still_running / failed。
+        规则：先查 PID 并核对映像；映像不匹配或无法确认身份时绝不 taskkill；
+        taskkill 后检查返回码并重新查询，只有确认原进程退出才算成功。
         """
         if not pid:
-            return
+            return {"ok": True, "status": "already_exited", "pid": None, "exe": "",
+                    "rc": None, "detail": "无进程记录"}
         exe, alive = proc_info(pid)
         if not alive:
-            return
-        if expect_exe and not same_path(exe, expect_exe):
-            self.log(f"跳过 {label} pid={pid}：进程映像不符（实际 {exe or '未知'}），不杀")
-            return
+            return {"ok": True, "status": "already_exited", "pid": pid, "exe": exe or "",
+                    "rc": None, "detail": "进程已退出"}
+        if not expect_exe:
+            self.log(f"拒绝回收 {label}：pid={pid} 没有记录启动映像，无法确认身份，不杀")
+            return {"ok": False, "status": "unverified", "pid": pid, "exe": exe or "",
+                    "rc": None, "detail": "没有记录进程映像，无法确认身份"}
+        if not same_path(exe, expect_exe):
+            self.log(f"拒绝回收 {label}：PID {pid} 的exe与启动记录不一致（实际 {exe or '未知'}），不杀")
+            return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe or "",
+                    "rc": None, "detail": f"PID {pid} 已属于其他程序（实际 {exe or '未知'}）"}
+        rc, err = None, ""
         try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=10)
-        except Exception as e:
-            self.log(f"停止 {label} 失败：{e}")
-            return
-        exe2, alive2 = proc_info(pid)
-        if alive2:
-            self.log(f"停止 {label} 未生效：pid={pid} 仍在运行")
+            r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+            rc = r.returncode
+            err = ((r.stderr or b"") + (r.stdout or b"")).decode("gbk", errors="replace").strip()[:200]
+        except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"
+        for _ in range(12):
+            exe2, alive2 = proc_info(pid)
+            if not alive2:
+                self.log(f"已停止 {label} pid={pid}")
+                return {"ok": True, "status": "terminated", "pid": pid,
+                        "exe": expect_exe, "rc": rc, "detail": ""}
+            if exe2 and not same_path(exe2, expect_exe):
+                # PID 已被系统分配给另一个程序：原进程已退出
+                self.log(f"已停止 {label} pid={pid}（PID 已被复用）")
+                return {"ok": True, "status": "terminated", "pid": pid,
+                        "exe": expect_exe, "rc": rc, "detail": "PID 已被复用"}
+            time.sleep(0.2)
+        if rc is None:
+            detail = f"taskkill 执行失败：{err}"
+        elif rc != 0:
+            detail = f"taskkill 返回码 {rc}" + (f"：{err}" if err else "")
         else:
-            self.log(f"已停止 {label} pid={pid}")
+            detail = f"taskkill 返回 {rc} 但进程仍在运行"
+        self.log(f"停止 {label} 失败：{detail}")
+        return {"ok": False,
+                "status": "failed" if rc != 0 else "still_running",
+                "pid": pid, "exe": expect_exe, "rc": rc, "detail": detail}
+
+    def _kill_owned(self, pid_key, exe_key, label):
+        """终止 state 中记录的自有进程；成功才清掉 PID/EXE，失败保留记录并如实返回。"""
+        pid = self.st.get(pid_key)
+        res = self._terminate_owned_process(pid, self.st.get(exe_key), label)
+        if res.get("status") in ("terminated", "already_exited"):
+            self.st[pid_key] = None
+            self.st[exe_key] = ""
+            self._save_state()
+            return res
+        return res
+
+    def _kill_owned_pid(self, pid, label, expect_exe=None):
+        """只杀确实是本面板拉起的进程：先比映像路径，杀完回读，返回结构化结果。"""
+        return self._terminate_owned_process(pid, expect_exe, label)
 
     def _tun_running(self):
         return (self.tun is not None
@@ -1433,7 +1461,11 @@ class Core:
             if b.get("obj_id") in active and proc_info(b.get("pid"))[1]:
                 keep.append(b)
             else:
-                self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
+                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
+                if not res.get("ok") and res.get("status") in ("still_running", "failed", "unverified"):
+                    keep.append(b)
+                    warnings.append(f"浏览器对象「{b.get('name') or b.get('obj_id')}」未能终止："
+                                    f"{res.get('detail') or res.get('status')}")
         return keep
 
     def _apply_scope(self, port, protocol):
@@ -1452,8 +1484,11 @@ class Core:
         # 浏览器会先按系统代理走一遍、再被TUN抓走，等于两道分流叠在一起。
         if self._tun_running():
             if self.st.get("system_proxy_modified"):
-                self.restore_proxy()
-                self.log("TUN正在接管：已把系统代理还原为用户原值")
+                rp = self.restore_proxy()
+                if rp.get("ok"):
+                    self.log("TUN正在接管：已把系统代理还原为用户原值")
+                else:
+                    warnings.append("TUN正在接管，但还原系统代理失败：" + str(rp.get("error")))
             warnings.append("TUN模式生效中：系统代理保持原值，未写入HKCU")
             proxy_server = self._default_proxy_server(port, protocol)
             self.st["browser_pids"] = self._reconcile_browsers(active, objs, warnings)
@@ -1476,7 +1511,9 @@ class Core:
                 except Exception as e:
                     warnings.append(f"系统代理设置失败：{e}")
         elif self.st.get("system_proxy_modified"):
-            self.restore_proxy()
+            rp = self.restore_proxy()
+            if not rp.get("ok"):
+                warnings.append("还原系统代理失败：" + str(rp.get("error")))
         # 2) 浏览器对象：回收不再激活的，拉起新增的，保留已在跑的
         existing = self.st.get("browser_pids") or []
         keep = []
@@ -1484,7 +1521,11 @@ class Core:
             if b.get("obj_id") in active and proc_info(b.get("pid"))[1]:
                 keep.append(b)
             else:
-                self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
+                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
+                if not res.get("ok") and res.get("status") in ("still_running", "failed", "unverified"):
+                    keep.append(b)
+                    warnings.append(f"浏览器对象「{b.get('name') or b.get('obj_id')}」未能终止："
+                                    f"{res.get('detail') or res.get('status')}")
         for oid in active:
             if oid in ("system", "none"):
                 continue
@@ -1669,7 +1710,7 @@ class Core:
     def stop(self):
         with self.lock:
             # 顺序固定：关TUN（先释放接管）-> 还原系统代理 -> 停浏览器对象 -> 停内核 -> 收副本
-            # TUN必须在内核之前关：否则会出现「接管层还挂着、出口却已经没了」的一段黑洞。
+            # 任何关键步骤失败都不能继续破坏后续依赖，也不能谎报「已停止」。
             tun_note = None
             if self.tun is not None and self.tun.st.get("state") in ("running", "starting", "degraded"):
                 try:
@@ -1683,19 +1724,58 @@ class Core:
                 self.log(f"TUN 未确认关闭，已中止后续停止动作（出口内核保持运行）：{problems}")
                 self._save_state()
                 return {"ok": False, "error": "TUN 未确认关闭：" + problems,
-                        "tun": tun_note, "kernel_stopped": False, "objects_cleared": False}
-            self.restore_proxy()
-            for b in (self.st.get("browser_pids") or []):
-                self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
-            self.st["browser_pids"] = []
+                        "tun": tun_note, "proxy_restored": False, "browsers_stopped": False,
+                        "kernel_stopped": False, "objects_cleared": False, "stage": "tun"}
+            # 2) 还原系统代理：restore_proxy 自己捕获异常并返回 ok=False，必须检查返回值
+            rp = self.restore_proxy()
+            if not rp.get("ok"):
+                err = rp.get("error") or "未知原因"
+                self.log(f"系统代理还原失败，已中止后续停止动作（内核保持运行）：{err}")
+                self._save_state()
+                return {"ok": False, "error": "系统代理还原失败：" + err, "tun": tun_note,
+                        "proxy_restored": False, "browsers_stopped": False,
+                        "kernel_stopped": False, "objects_cleared": False, "stage": "proxy"}
+            # 3) 浏览器对象：逐个终止，失败的保留记录并中止后续内核关闭
+            keep_browsers, browser_fail = [], []
+            for b in list(self.st.get("browser_pids") or []):
+                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
+                if res.get("ok"):
+                    continue
+                if res.get("status") == "identity_mismatch":
+                    # PID 已被其他程序占用：不杀，也不再把它当成本面板的浏览器
+                    self.log(f"浏览器对象记录已失效（PID 被其他程序占用）：{res.get('detail')}")
+                    continue
+                keep_browsers.append(b)
+                browser_fail.append(f"{b.get('name') or '浏览器'}(pid={b.get('pid')}): {res.get('detail') or res.get('status')}")
+            self.st["browser_pids"] = keep_browsers
+            if browser_fail:
+                self._save_state()
+                msg = "；".join(browser_fail)
+                self.log(f"浏览器进程未能终止，已中止后续停止动作（内核保持运行）：{msg}")
+                return {"ok": False, "error": "浏览器进程未能终止：" + msg, "tun": tun_note,
+                        "proxy_restored": True, "browsers_stopped": False,
+                        "kernel_stopped": False, "objects_cleared": False, "stage": "browser"}
             self.st["browser_profile"] = ""
             self.st["browser_proxy"] = ""
             self.st["browser_started_at"] = ""
-            self._kill_owned("kernel_pid", "kernel_exe", "内核")
+            # 4) 内核：失败时保留 kernel_pid/kernel_exe 与运行副本，不能谎报已停止
+            kres = self._kill_owned("kernel_pid", "kernel_exe", "内核")
+            if not kres.get("ok"):
+                self._save_state()
+                msg = str(kres.get("detail") or kres.get("status") or "未知原因")
+                self.log(f"内核进程未能终止，保留运行记录与配置副本：{msg}")
+                return {"ok": False, "error": "内核进程未能终止：" + msg, "tun": tun_note,
+                        "proxy_restored": True, "browsers_stopped": True,
+                        "kernel_stopped": False, "objects_cleared": False, "stage": "kernel",
+                        "kill": kres}
+            # 5) 只有内核确认退出后才删它用的运行副本
             p = Path(self.st.get("run_copy") or "")
             if p.parent.resolve() == RUN.resolve() and p.is_file():
-                p.unlink()  # 只删本面板本次生成的副本
-                self.log(f"已清理临时配置副本 {p.name}")
+                try:
+                    p.unlink()  # 只删本面板本次生成的副本
+                    self.log(f"已清理临时配置副本 {p.name}")
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"清理临时配置副本失败：{e}")
             self.st["run_copy"] = ""
             self.st["started_at"] = ""
             self.st["port_changes"] = []
@@ -1703,9 +1783,8 @@ class Core:
             self.st["clean_exit"] = True
             self._save_state()
             self.log("停止完成")
-            out = {"ok": True}
-            if tun_note is not None:
-                out["tun"] = tun_note
+            out = {"ok": True, "tun": tun_note, "proxy_restored": True,
+                   "browsers_stopped": True, "kernel_stopped": True}
             return out
 
     def all_off(self):
@@ -1756,7 +1835,12 @@ class Core:
             if want and int(cur) != int(want):
                 return {"ok": True, "state": "not-owned",
                         "detail": "当前内核不是本次桥接启动的（可能已被面板接管），未做任何处理"}
-            self._kill_owned("kernel_pid", "kernel_exe", "内核（桥接）")
+            kres = self._kill_owned("kernel_pid", "kernel_exe", "内核（桥接）")
+            if not kres.get("ok"):
+                self._save_state()
+                return {"ok": False, "state": "failed",
+                        "error": "内核进程未能终止：" + str(kres.get("detail") or kres.get("status")),
+                        "kill": kres}
             p = Path(self.st.get("run_copy") or "")
             if p.parent.resolve() == RUN.resolve() and p.is_file():
                 p.unlink()
@@ -2274,10 +2358,16 @@ class Core:
             if was_alive:
                 if tun_was:
                     # TUN运行中：只换内核（stop() 会先把TUN关掉，那就不是热切换了）
-                    self.stop_kernel_only()
+                    sk = self.stop_kernel_only()
+                    if not sk.get("ok"):
+                        return {"ok": False, "error": "旧内核未能终止，已取消切换：" + str(sk.get("error")),
+                                "kill": sk.get("kill")}
                     self._wait_port_free(int(preset.get("port") or 17890))
                 else:
-                    self.stop()  # 还原系统代理 / 关浏览器 / 停内核，随后由start按原范围重建
+                    sr = self.stop()  # 还原系统代理 / 关浏览器 / 停内核，随后由start按原范围重建
+                    if not sr.get("ok"):
+                        return {"ok": False, "error": "停止旧代理失败，已取消切换：" + str(sr.get("error")),
+                                "stop": sr}
             r = self.start(preset_id)
             if not r.get("ok"):
                 self.log(f"切换内核 {preset_id} 失败，尝试恢复 {old or '(无)'}")
@@ -3468,9 +3558,17 @@ class Core:
                 return {"ok": True, "already_running": True, "from": "pool", "to": "pool",
                         "stopped": None, "started": pid, "build": build}
             if tun_was:      # TUN运行中：只换内核，TUN不重建
-                self.stop_kernel_only()
+                sk = self.stop_kernel_only()
+                if not sk.get("ok"):
+                    return {"ok": False, "error": "旧内核未能终止，已取消应用：" + str(sk.get("error")),
+                            "from": cur or None, "to": "pool", "stopped": None,
+                            "started": None, "build": build, "kill": sk.get("kill")}
             else:
-                self.stop()          # 互斥：原有内核与节点池不能同时跑
+                stp = self.stop()          # 互斥：原有内核与节点池不能同时跑
+                if not stp.get("ok"):
+                    return {"ok": False, "error": "停止旧代理失败，已取消应用：" + str(stp.get("error")),
+                            "from": cur or None, "to": "pool", "stopped": None,
+                            "started": None, "build": build, "stop": stp}
             stopped = pid
             self._wait_port_free(port)   # 等17890真空出来，否则start会因「端口被占」拒绝
         started = self.start("pool")
@@ -3510,9 +3608,17 @@ class Core:
         tun_was = self._tun_running()
         if running:              # 换预设：先停（start会因为端口被占而拒绝）
             if tun_was:
-                self.stop_kernel_only()
+                sk = self.stop_kernel_only()
+                if not sk.get("ok"):
+                    return {"ok": False, "error": "旧内核未能终止，已取消切换：" + str(sk.get("error")),
+                            "from": cur or None, "to": preset_id, "stopped": None,
+                            "started": None, "build": None, "kill": sk.get("kill")}
             else:
-                self.stop()
+                stp = self.stop()
+                if not stp.get("ok"):
+                    return {"ok": False, "error": "停止旧代理失败，已取消切换：" + str(stp.get("error")),
+                            "from": cur or None, "to": preset_id, "stopped": None,
+                            "started": None, "build": None, "stop": stp}
             stopped = pid
             self._wait_port_free(port)
         r = self.start(preset_id)
@@ -3670,7 +3776,9 @@ class Core:
             if not (kalive and cur == adapter.id):
                 if kalive:
                     # 换一条线：两条线共用统一端口，必须先把旧的停下
-                    self.stop_kernel_only()
+                    sk = self.stop_kernel_only()
+                    if not sk.get("ok"):
+                        return fail("outlet", "旧出口内核未能终止，无法切换：" + str(sk.get("error")))
                     self._wait_port_free(port)
                 r = self.start(adapter.id, apply_scope=False, allow_internal=internal)
                 if not r.get("ok"):
@@ -3692,11 +3800,10 @@ class Core:
         # ---- 阶段 3：还原系统代理（记录原值以便回滚）
         if self.st.get("system_proxy_modified"):
             rb["proxy_prev"] = dict(self.st.get("proxy_original") or {})
-            try:
-                self.restore_proxy()
-            except Exception as e:  # noqa: BLE001
+            rp = self.restore_proxy()
+            if not rp.get("ok"):
                 rb["proxy_prev"] = None
-                return fail("proxy", f"还原系统代理失败：{e}")
+                return fail("proxy", f"还原系统代理失败：{rp.get('error')}")
             self.log("进入TUN模式前已还原系统代理（TUN接管一切，避免两道分流叠加）")
 
         # ---- 阶段 4：规则与上下文
@@ -3779,6 +3886,9 @@ class Core:
         if prev is not None:
             try:
                 self._restore_orig_proxy(prev)
+                cur = self._read_proxy_fields()
+                if not self._proxy_fields_equal(prev, cur):
+                    raise RuntimeError("回读与进入TUN前的值不一致")
                 self.st["system_proxy_modified"] = True
                 self.st["proxy_original"] = prev
                 self._save_state()
@@ -3787,8 +3897,11 @@ class Core:
                 undone.append(f"系统代理回滚失败：{e}")
         if (rb or {}).get("started_kernel"):
             try:
-                self.stop_kernel_only()
-                undone.append("已停掉本次为TUN临时启动的出口内核")
+                sk = self.stop_kernel_only()
+                if sk.get("ok"):
+                    undone.append("已停掉本次为TUN临时启动的出口内核")
+                else:
+                    undone.append("出口内核回滚失败：" + str(sk.get("error")))
             except Exception as e:  # noqa: BLE001
                 undone.append(f"出口内核回滚失败：{e}")
         self.log(f"TUN 启动未完成（{reason}），回滚：{'；'.join(undone) or '无副作用'}")
@@ -3834,11 +3947,16 @@ class Core:
     def stop_kernel_only(self):
         """只停内核与代理方式的临时副本，不回滚TUN。"""
         with self.lock:
-            self._kill_owned("kernel_pid", "kernel_exe", "内核")
+            kres = self._kill_owned("kernel_pid", "kernel_exe", "内核")
+            if not kres.get("ok"):
+                self._save_state()
+                return {"ok": False,
+                        "error": "内核进程未能终止：" + str(kres.get("detail") or kres.get("status")),
+                        "kill": kres}
             self.st.update({"run_copy": "", "started_at": "",
                             "port_changes": [], "port_warning": ""})
             self._save_state()
-        return {"ok": True}
+        return {"ok": True, "kill": kres}
 
     @_locked
     def tun_preflight(self, preset_id=None):

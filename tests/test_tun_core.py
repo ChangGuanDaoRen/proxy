@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import core  # noqa: E402
+from tun import manager as manager_mod  # noqa: E402
 
 # 在 setUp 打桩之前抓住真实实现：个别用例要验证「等端口」的真实循环
 _REAL_WAIT_PORT_OPEN = core.Core._wait_port_open
@@ -118,7 +119,14 @@ class CoreTunCase(unittest.TestCase):
         core.LOG_PATH = rt / "panel.log"
         core.KERNEL_LOG = rt / "kernel.log"
         core.CONFIG_PATH = self.tmp / "config.json"
-        self.write_config(json.loads(json.dumps(MINIMAL)))
+        fake_exe = self.tmp / "sing-box.exe"
+        fake_exe.write_bytes(b"stub")
+        cfg = json.loads(json.dumps(MINIMAL))
+        for k in cfg.get("kernels") or []:
+            k["exe"] = str(fake_exe)
+            k["work_dir"] = str(self.tmp)
+        cfg["tun"] = {"exe": str(fake_exe), "work_dir": str(self.tmp)}
+        self.write_config(cfg)
         # 整轮打桩：测试绝不允许拉起真的内核进程。
         # 2026-12-14 踩过：某条用例走 set_active_objects 时没打桩，真起了 sing-box
         # 并留下孤儿进程占着 17890（配置在 temp/coretun-* 下）。
@@ -139,6 +147,8 @@ class CoreTunCase(unittest.TestCase):
             # _wait_port_open 一律 True（否则每条用例真等 12 秒）。需要这两个真实行为的用例会自己再打桩。
             mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)),
             mock.patch.object(core.Core, "_wait_port_open", staticmethod(lambda port, timeout=12.0: True)),
+            mock.patch.object(manager_mod, "engine_version",
+                              return_value=("1.13.13", (1, 13, 13))),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -435,7 +445,7 @@ class TestOrphanAndDesired(CoreTunCase):
 
     def test_adopts_orphan_kernel_on_the_port(self):
         c = self.make()
-        preset_exe = str((ROOT / "kernels" / "singbox" / "sing-box.exe").resolve())
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)), \
                 mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
                 mock.patch.object(core.Core, "port_owner",
@@ -481,6 +491,7 @@ class TestTunPreflight(CoreTunCase):
 
     def test_start_refuses_without_prereqs_and_changes_nothing(self):
         c = self.make()
+        c.tun.probe = Probe(admin=False, wintun=False)
         before = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
         r = c.tun_start()
         self.assertFalse(r["ok"])

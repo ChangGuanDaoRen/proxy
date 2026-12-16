@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -326,3 +327,44 @@ class TestOfficialCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestInterfaceNameAndPsEscaping(unittest.TestCase):
+    """tun.interface_name 会被拼进 PowerShell 探针命令：必须严格校验 + 安全转义。"""
+
+    def test_interface_name_rejects_injection(self):
+        for bad in ("proxy'tun", "a; calc", "a$(calc)", "a`b", "a\nb", "a b", "x" * 65):
+            with self.assertRaises(cb.ConfigError, msg=repr(bad)):
+                cb.validate({"interface_name": bad})
+
+    def test_interface_name_accepts_safe(self):
+        for good in ("proxy-tun", "Proxy_Tun.1", "a"):
+            self.assertEqual(cb.validate({"interface_name": good})["interface_name"], good)
+        self.assertEqual(cb.validate({"interface_name": ""})["interface_name"], "proxy-tun")
+
+    def test_ps_single_quote_escapes_and_rejects_control_chars(self):
+        from tun import windows
+        self.assertEqual(windows._ps_single_quote("a'b; c"), "'a''b; c'")
+        self.assertIsNone(windows._ps_single_quote("bad\nname"))
+        self.assertIsNone(windows._ps_single_quote(""))
+        self.assertIsNone(windows._ps_single_quote("x\x00y"))
+
+    def test_routes_on_interface_quotes_alias_safely(self):
+        from tun import windows
+        captured = {}
+
+        def fake_powershell(script, timeout=20):
+            captured["script"] = script
+            return 0, "0.0.0.0/1|172.19.0.2"
+
+        with mock.patch.object(windows, "powershell", side_effect=fake_powershell):
+            items = windows.routes_on_interface("x'; calc; '")
+        self.assertEqual(items, [{"prefix": "0.0.0.0/1", "next_hop": "172.19.0.2"}])
+        # 单引号被双写，整串留在单个 PowerShell 字符串字面量里，不会变成可执行语句
+        self.assertIn("'x''; calc; '''", captured["script"])
+
+    def test_unsafe_alias_never_calls_powershell(self):
+        from tun import windows
+        with mock.patch.object(windows, "powershell", side_effect=AssertionError("不应执行")):
+            self.assertIsNone(windows.routes_on_interface("bad\nname"))
+            self.assertEqual(windows.dns_servers("bad\rname"), [])
