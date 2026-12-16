@@ -91,10 +91,19 @@ def spawn_detached(args, cwd):
 
 
 def _read_tun_enabled():
-    """读取并校验 config.json 的 tun.enabled。
+    """读取并校验 config.json 的 tun.enabled（兼容 Core 的旧配置迁移语义）。
 
     返回 (enabled, stage, error)：任何读取/解析/结构错误都返回 enabled=None，
     调用方必须 fail-closed，不能把配置未知当成 tun.enabled=false。
+
+    兼容规则与 core._normalize_tun() 一致：
+    - 没有 tun 段（旧配置，可能只有 tun_enabled 或什么也没有）：合法，不报错；
+      Core 会补默认值/迁移。旧 tun_enabled=true 只保留其历史迁移语义，
+      不视为用户刚刚明确要求自动启用 TUN，因此本次恢复不自动 tun.enable。
+    - tun 存在但缺少 enabled：Core 会补默认 False，合法，不自动启用。
+    - tun.enabled=true 且带 _migrated_from=tun_enabled 标记：是旧字段迁移来的意图，
+      不自动启用；只有显式的新版完整 tun.enabled=true 才执行 TUN 恢复。
+    - tun / tun.enabled / tun_enabled 明确类型错误仍按结构校验 fail-closed。
     """
     path = ROOT / "config.json"
     try:
@@ -107,17 +116,26 @@ def _read_tun_enabled():
         return None, "解析", f"解析 config.json 失败：{type(e).__name__}: {e}"
     if not isinstance(cfg, dict):
         return None, "结构校验", f"config.json 结构校验失败：根对象必须是对象(dict)，实际 {type(cfg).__name__}"
-    if "tun" not in cfg:
-        return None, "结构校验", "config.json 结构校验失败：缺少 tun 对象"
-    tun = cfg.get("tun")
-    if not isinstance(tun, dict):
-        return None, "结构校验", f"config.json 结构校验失败：tun 必须是对象(dict)，实际 {type(tun).__name__}"
-    if "enabled" not in tun:
-        return None, "结构校验", "config.json 结构校验失败：tun.enabled 缺失"
-    en = tun.get("enabled")
-    if not isinstance(en, bool):
-        return None, "结构校验", f"config.json 结构校验失败：tun.enabled 必须是布尔值，实际 {type(en).__name__}"
-    return en, "", ""
+    if "tun_enabled" in cfg and not isinstance(cfg.get("tun_enabled"), bool):
+        return None, "结构校验", ("config.json 结构校验失败：tun_enabled 必须是布尔值，"
+                                   f"实际 {type(cfg.get('tun_enabled')).__name__}")
+    if "tun" in cfg:
+        tun = cfg.get("tun")
+        if not isinstance(tun, dict):
+            return None, "结构校验", f"config.json 结构校验失败：tun 必须是对象(dict)，实际 {type(tun).__name__}"
+        if "enabled" not in tun:
+            # Core _normalize_tun 会补默认 False；合法的旧/部分配置，不自动启用 TUN
+            return False, "", ""
+        en = tun.get("enabled")
+        if not isinstance(en, bool):
+            return None, "结构校验", (f"config.json 结构校验失败：tun.enabled 必须是布尔值，"
+                                       f"实际 {type(en).__name__}")
+        if en and tun.get("_migrated_from") == "tun_enabled":
+            # 旧 tun_enabled=true 的迁移结果：保留用户意图字段，但不是本次自动启用请求
+            return False, "", ""
+        return en, "", ""
+    # 旧配置没有 tun 段：合法，Core 会迁移补默认值；本次不自动启用 TUN
+    return False, "", ""
 
 
 def _read_service_cfg():

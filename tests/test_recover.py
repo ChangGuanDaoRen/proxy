@@ -395,12 +395,129 @@ class TestRecoverPhaseResults(RecoverCase):
             config_text=json.dumps({"service": svc, "tun": {"enabled": "false"}}))
         self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
 
-    def test_config_tun_missing_returns_nonzero(self):
+    def _legacy_cfg(self, **extra):
         svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
                "auth_enabled": False, "auth_token": ""}
+        cfg = {"service": svc}
+        cfg.update(extra)
+        return json.dumps(cfg)
+
+    def test_config_legacy_only_service_without_tun_proceeds(self):
+        # 旧配置只有 service、完全没有 tun 段：合法，按 Core 迁移语义补默认（不自动启用 TUN）
+        rc, actions, spawned, txt = self._run_main(config_text=self._legacy_cfg())
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["targets.set_active"])
+        self.assertNotIn("tun.enable", actions)
+        self.assertNotIn("tun.status", actions)
+        self.assertNotIn("配置阶段", txt)
+        self.assertTrue(any("nodes.py" in " ".join(map(str, a)) for a in spawned))
+
+    def test_config_legacy_tun_enabled_false_proceeds_without_tun_enable(self):
         rc, actions, spawned, txt = self._run_main(
-            config_text=json.dumps({"service": svc}))
-        self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
+            config_text=self._legacy_cfg(tun_enabled=False))
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["targets.set_active"])
+        self.assertNotIn("tun.enable", actions)
+        self.assertNotIn("配置阶段", txt)
+
+    def test_config_legacy_tun_enabled_true_not_auto_enabled(self):
+        # 旧 tun_enabled=true 只保留迁移语义，首次恢复不得擅自自动启用 TUN
+        rc, actions, spawned, txt = self._run_main(
+            config_text=self._legacy_cfg(tun_enabled=True))
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["targets.set_active"])
+        self.assertNotIn("tun.enable", actions)
+        self.assertNotIn("tun.status", actions)
+        self.assertNotIn("配置阶段", txt)
+
+    def test_config_tun_exists_without_enabled_proceeds_default_false(self):
+        rc, actions, spawned, txt = self._run_main(
+            config_text=self._legacy_cfg(tun={"ipv6": False}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["targets.set_active"])
+        self.assertNotIn("tun.enable", actions)
+        self.assertNotIn("配置阶段", txt)
+
+    def test_config_migrated_tun_enabled_true_marker_not_auto_enabled(self):
+        rc, actions, spawned, txt = self._run_main(
+            config_text=self._legacy_cfg(tun={"enabled": True,
+                                              "_migrated_from": "tun_enabled"}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["targets.set_active"])
+        self.assertNotIn("tun.enable", actions)
+
+    def test_config_legacy_tun_enabled_wrong_type_fails_closed(self):
+        for bad in ("true", 1, 0):
+            with self.subTest(value=bad):
+                rc, actions, spawned, txt = self._run_main(
+                    config_text=self._legacy_cfg(tun_enabled=bad))
+                self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
+
+    def test_config_tun_enabled_number_fails_closed(self):
+        for bad in (1, 0):
+            with self.subTest(value=bad):
+                rc, actions, spawned, txt = self._run_main(
+                    config_text=self._legacy_cfg(tun={"enabled": bad}))
+                self._assert_config_fail_closed(rc, actions, spawned, txt, "结构校验")
+
+    def test_config_new_complete_true_still_enables_tun(self):
+        rc, actions, spawned, txt = self._run_main(
+            config_text=self._legacy_cfg(tun={"enabled": True}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["targets.set_active", "tun.enable", "tun.status"])
+
+    def test_legacy_config_can_start_panel_and_continue_recovery_without_tun_enable(self):
+        (self.tmp / "config.json").write_text(
+            self._legacy_cfg(tun_enabled=True), encoding="utf-8")
+        state = {"ready": False}
+        actions = []
+        spawns = []
+
+        def fake_port_open(port, host="127.0.0.1", timeout=0.6):
+            if port == recover.PANEL_PORT:
+                return state["ready"]
+            if port == recover.UNIFIED_PORT:
+                return True
+            return False
+
+        def fake_panel_pid(port):
+            return 5555 if state["ready"] else None
+
+        def fake_spawn(args, cwd):
+            spawns.append([str(a) for a in args])
+            if any("server.py" in str(a) for a in args):
+                state["ready"] = True
+                return 5555
+            return 4321
+
+        def fake_action(name, params=None, timeout=180):
+            actions.append(name)
+            if name == "tun.enable":
+                raise AssertionError("旧 tun_enabled=true 首次迁移不得自动启用 TUN")
+            if name == "targets.set_active":
+                return {"ok": True, "kernel_running": True}
+            return {"ok": True}
+
+        import nodes as nodes_mod
+        with mock.patch.object(recover, "port_open", side_effect=fake_port_open), \
+                mock.patch.object(recover, "_panel_pid", side_effect=fake_panel_pid), \
+                mock.patch.object(recover, "_pid_alive", return_value=True), \
+                mock.patch.object(recover, "panel_health", return_value=(True, "ok")), \
+                mock.patch.object(recover, "action", side_effect=fake_action), \
+                mock.patch.object(recover, "probe",
+                                  return_value="HTTP/1.1 204 No Content (0.01s)"), \
+                mock.patch.object(recover.time, "sleep", return_value=None), \
+                mock.patch.object(recover, "spawn_detached", side_effect=fake_spawn), \
+                mock.patch.object(nodes_mod, "AUTO_LOCK_FILE", str(self.tmp / ".auto.lock")):
+            rc = recover.main()
+        txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8")
+        self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(len(spawns), 2)
+        self.assertTrue(any("server.py" in a for a in spawns[0]))
+        self.assertIn("面板拉起 pid=5555 就绪=True", txt)
+        self.assertIn("阶段2 代理内核恢复", txt)
+        self.assertNotIn("配置阶段", txt)
 
 
 
