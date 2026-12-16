@@ -241,7 +241,7 @@ class TestRecoverPhaseResults(RecoverCase):
 
         def fake_action(name, params=None, timeout=180):
             actions.append(name)
-            if name == "targets.set_active":
+            if name == "kernel.ensure":
                 return set_active if set_active is not None else {"ok": True, "kernel_running": True}
             if name == "tun.enable":
                 return enable if enable is not None else {"ok": True, "state": "running", "pid": 123}
@@ -289,7 +289,7 @@ class TestRecoverPhaseResults(RecoverCase):
             set_active={"ok": False, "error": "TUN启动失败"})
         self.assertNotEqual(rc, 0)
         self.assertEqual(rc, 3)
-        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(actions, ["kernel.ensure"])
         self.assertIn("阶段2 代理内核恢复", txt)
         self.assertIn("失败", txt)
         self.assertEqual(spawned, [], "代理内核恢复失败时不应继续启动后台任务")
@@ -317,6 +317,8 @@ class TestRecoverPhaseResults(RecoverCase):
     def test_tun_disabled_does_not_require_tun_running(self):
         rc, actions, spawned, txt = self._run_main(tun_enabled=False)
         self.assertEqual(rc, 0)
+        self.assertEqual(actions, ["kernel.ensure"],
+                         "TUN 未启用时只确保出口内核在跑，不得改选 TUN 或启用 TUN")
         self.assertNotIn("tun.enable", actions)
         self.assertNotIn("tun.status", actions)
         self.assertIn("跳过 TUN", txt)
@@ -347,7 +349,7 @@ class TestRecoverPhaseResults(RecoverCase):
     def _assert_config_fail_closed(self, rc, actions, spawned, txt, stage_word):
         self.assertNotEqual(rc, 0)
         self.assertEqual(rc, 10)
-        self.assertEqual(actions, [], "配置未知时不得调用任何 action（含 targets.set_active/tun.*）")
+        self.assertEqual(actions, [], "配置未知时不得调用任何 action（含 kernel.ensure/tun.*）")
         self.assertEqual(spawned, [])
         self.assertNotIn("跳过 TUN", txt)
         self.assertIn("配置阶段", txt)
@@ -406,7 +408,7 @@ class TestRecoverPhaseResults(RecoverCase):
         # 旧配置只有 service、完全没有 tun 段：合法，按 Core 迁移语义补默认（不自动启用 TUN）
         rc, actions, spawned, txt = self._run_main(config_text=self._legacy_cfg())
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(actions, ["kernel.ensure"])
         self.assertNotIn("tun.enable", actions)
         self.assertNotIn("tun.status", actions)
         self.assertNotIn("配置阶段", txt)
@@ -416,7 +418,7 @@ class TestRecoverPhaseResults(RecoverCase):
         rc, actions, spawned, txt = self._run_main(
             config_text=self._legacy_cfg(tun_enabled=False))
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(actions, ["kernel.ensure"])
         self.assertNotIn("tun.enable", actions)
         self.assertNotIn("配置阶段", txt)
 
@@ -425,7 +427,7 @@ class TestRecoverPhaseResults(RecoverCase):
         rc, actions, spawned, txt = self._run_main(
             config_text=self._legacy_cfg(tun_enabled=True))
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(actions, ["kernel.ensure"])
         self.assertNotIn("tun.enable", actions)
         self.assertNotIn("tun.status", actions)
         self.assertNotIn("配置阶段", txt)
@@ -434,7 +436,7 @@ class TestRecoverPhaseResults(RecoverCase):
         rc, actions, spawned, txt = self._run_main(
             config_text=self._legacy_cfg(tun={"ipv6": False}))
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(actions, ["kernel.ensure"])
         self.assertNotIn("tun.enable", actions)
         self.assertNotIn("配置阶段", txt)
 
@@ -443,7 +445,7 @@ class TestRecoverPhaseResults(RecoverCase):
             config_text=self._legacy_cfg(tun={"enabled": True,
                                               "_migrated_from": "tun_enabled"}))
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(actions, ["kernel.ensure"])
         self.assertNotIn("tun.enable", actions)
 
     def test_config_legacy_tun_enabled_wrong_type_fails_closed(self):
@@ -464,7 +466,7 @@ class TestRecoverPhaseResults(RecoverCase):
         rc, actions, spawned, txt = self._run_main(
             config_text=self._legacy_cfg(tun={"enabled": True}))
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["targets.set_active", "tun.enable", "tun.status"])
+        self.assertEqual(actions, ["kernel.ensure", "tun.enable", "tun.status"])
 
     def test_legacy_config_can_start_panel_and_continue_recovery_without_tun_enable(self):
         (self.tmp / "config.json").write_text(
@@ -494,7 +496,7 @@ class TestRecoverPhaseResults(RecoverCase):
             actions.append(name)
             if name == "tun.enable":
                 raise AssertionError("旧 tun_enabled=true 首次迁移不得自动启用 TUN")
-            if name == "targets.set_active":
+            if name == "kernel.ensure":
                 return {"ok": True, "kernel_running": True}
             return {"ok": True}
 
@@ -512,7 +514,7 @@ class TestRecoverPhaseResults(RecoverCase):
             rc = recover.main()
         txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8")
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["targets.set_active"])
+        self.assertEqual(actions, ["kernel.ensure"])
         self.assertEqual(len(spawns), 2)
         self.assertTrue(any("server.py" in a for a in spawns[0]))
         self.assertIn("面板拉起 pid=5555 就绪=True", txt)
@@ -736,7 +738,7 @@ class TestOldPanelRestartSafety(RecoverCase):
                 if status_n["n"] == 1:
                     return {"state": "off"}
                 return {"state": "running", "pid": 123}
-            if name == "targets.set_active":
+            if name == "kernel.ensure":
                 return {"ok": True, "kernel_running": True}
             if name == "tun.enable":
                 return {"ok": True, "state": "running", "pid": 123}
@@ -782,7 +784,7 @@ class TestOldPanelRestartSafety(RecoverCase):
     def test_normal_restart_path_checks_stop_status_then_pid_and_health(self):
         rc, actions, action_calls, spawns, taskkills, txt, run_kwargs = self._normal_restart()
         self.assertEqual(rc, 0)
-        self.assertEqual(actions, ["tun.stop", "tun.status", "targets.set_active",
+        self.assertEqual(actions, ["tun.stop", "tun.status", "kernel.ensure",
                                    "tun.enable", "tun.status"])
         self.assertEqual(taskkills, [["taskkill", "/F", "/PID", "4321"]])
         self.assertEqual(len(run_kwargs), 1)

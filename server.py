@@ -43,6 +43,7 @@ def dispatch(name, params):
     table = {
         "state": lambda: {"ok": True, "state": C.state()},
         "kernel.start": lambda: C.start(p.get("preset_id")),
+        "kernel.ensure": lambda: C.kernel_ensure(),
         "kernel.stop": lambda: C.stop(),
         "all.off": lambda: C.all_off(),
         "proxy.restore": lambda: C.restore_proxy(),

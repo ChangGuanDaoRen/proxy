@@ -15,7 +15,7 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
 - **系统代理可还原**：改之前记住原值，停止时逐字段还原；有幂等标志，不会漏还原。
 - **开机自恢复**：`recover.py`依次拉起面板、内核，再做出网自检（可选，需自己建快捷方式/计划任务）；
   当 `allow_lan=true` 时会带 Bearer 令牌调用面板 API，重启旧面板前核对命令行身份/旧 PID 退出/端口释放，
-  新面板要监听 PID 匹配且 `/api/state` 健康检查通过才算就绪；`targets.set_active` 返回 `ok=false` 直接判失败。
+  新面板要监听 PID 匹配且 `/api/state` 健康检查通过才算就绪；`kernel.ensure` 返回 `ok=false` 直接判失败。
   与 `tun.recover` 的分工：Core 的 `tun.recover` 只接管仍在运行的旧引擎或清理已退出残留（回到 `off`），不等于重新启用 TUN；
   `recover.py` 按新版 `tun.enabled` 决定是否恢复 TUN：`tun.enabled=true` 时检查 `tun.enable` 返回值并用 `tun.status`
   确认最终 `state=running`，否则返回非零；`tun.enabled=false` 不要求 TUN running。旧 `tun_enabled=true` 首次迁移只保留标记，

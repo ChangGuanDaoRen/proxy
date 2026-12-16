@@ -132,3 +132,12 @@ class TestShouldRevive(unittest.TestCase):
     def test_no_trace_does_not_revive(self):
         self.assertFalse(core.should_revive({}, False))
         self.assertFalse(core.should_revive({"system_proxy_modified": False}, False))
+
+
+class TestManualNodeTag(unittest.TestCase):
+    def test_allocates_next_unused_tag_after_delete(self):
+        nodes = [{"tag": "man-001"}, {"tag": "man-003"}, {"tag": "pd-001"}]
+        self.assertEqual(core._next_manual_tag(nodes), "man-002")
+        self.assertEqual(core._next_manual_tag([]), "man-001")
+        self.assertEqual(core._next_manual_tag([{"tag": "man-001"}, {"tag": "man-002"}]),
+                         "man-003")

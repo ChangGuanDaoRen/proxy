@@ -350,7 +350,7 @@ def _wait_new_panel(spawned_pid, timeout=40):
 def main():
     log("=== recover 开始 ===")
     # 0) 配置读取/解析/结构校验必须最先完成：在任何恢复副作用（包括旧面板重启时的
-    #    tun.stop / taskkill、targets.set_active、tun.enable、spawn_detached）之前。
+    #    tun.stop / taskkill、kernel.ensure、tun.enable、spawn_detached）之前。
     #    配置未知时 fail-closed，不能当作 tun.enabled=false，也不能擅自启用/停止 TUN。
     want_tun, cfg_stage, cfg_err = _read_tun_enabled()
     if cfg_err:
@@ -445,20 +445,23 @@ def main():
         if not ok:
             log("面板没起来或健康检查未通过，放弃（不改 HKCU）")
             return 2
-    # 2) 让「系统全局」生效：面板按选中内核起内核并写固定端口代理
-    log("[阶段2 代理内核恢复] targets.set_active 开始")
+    # 2) 确保出口内核在跑：只按选中内核启动内核，不改代理对象选择、不碰 TUN
+    #    （旧实现调用 targets.set_active ["system"]，在系统全局卡被 TUN 取代后会
+    #    被映射成选择 TUN 并自动启用 TUN，违反 tun.enabled 意图）。
+    log("[阶段2 代理内核恢复] kernel.ensure 开始")
     try:
-        r = action("targets.set_active", {"ids": ["system"]})
+        r = action("kernel.ensure")
     except Exception as e:  # noqa: BLE001
-        log(f"[阶段2 代理内核恢复] targets.set_active 异常：{type(e).__name__}: {e}")
+        log(f"[阶段2 代理内核恢复] kernel.ensure 异常：{type(e).__name__}: {e}")
         return 3
     if not isinstance(r, dict) or not r.get("ok"):
         err = (r or {}).get("error") if isinstance(r, dict) else "返回值不是对象"
-        log(f"[阶段2 代理内核恢复] targets.set_active 失败：ok={r.get('ok') if isinstance(r, dict) else None} "
+        log(f"[阶段2 代理内核恢复] kernel.ensure 失败：ok={r.get('ok') if isinstance(r, dict) else None} "
             f"error={err or '未知原因'}；中止恢复")
         return 3
-    log(f"[阶段2 代理内核恢复] targets.set_active -> ok=True "
-        f"kernel_running={r.get('kernel_running')} warning={r.get('warning') or ''}")
+    log(f"[阶段2 代理内核恢复] kernel.ensure -> ok=True "
+        f"kernel_running={r.get('kernel_running')} pid={r.get('pid')} "
+        f"already={r.get('already_running')} warning={r.get('warning') or ''}")
     if not wait_port(UNIFIED_PORT, 30):
         log(f"[阶段2 代理内核恢复] 统一端口 {UNIFIED_PORT} 仍未监听")
         return 4

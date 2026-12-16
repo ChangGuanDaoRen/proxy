@@ -173,6 +173,15 @@ def _safe(name):
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))[:64]
 
 
+def _next_manual_tag(nodes):
+    """为手动节点分配下一个未被占用的 man-NNN 标签（删除中间节点后也不撞号）。"""
+    used = {str(n.get("tag") or "") for n in (nodes or []) if isinstance(n, dict)}
+    n = 1
+    while f"man-{n:03d}" in used:
+        n += 1
+    return f"man-{n:03d}"
+
+
 def _rotate_log(path: Path, max_bytes: int):
     """超过阈值就滚动成 <name>.1（只留一份），避免kernel.log无限增长。"""
     try:
@@ -1938,6 +1947,7 @@ class Core:
 
     def stop(self):
         with self.lock:
+            self._tun_retry_cancel()
             # 顺序固定：关TUN（先释放接管）-> 还原系统代理 -> 停浏览器对象 -> 停内核 -> 收副本
             # 任何关键步骤失败都不能继续破坏后续依赖，也不能谎报「已停止」。
             tun_note = None
@@ -2069,7 +2079,15 @@ class Core:
                 except Exception:
                     pass
                 return {"ok": True, "state": "already-gone"}
-            if want and int(cur) != int(want):
+            if not want:
+                return {"ok": True, "state": "not-owned",
+                        "detail": "没有本次桥接启动的归属标记，未做任何处理"}
+            try:
+                want_pid = int(want)
+            except (TypeError, ValueError):
+                return {"ok": True, "state": "not-owned",
+                        "detail": "桥接归属标记的 PID 无效，未做任何处理"}
+            if int(cur) != want_pid:
                 return {"ok": True, "state": "not-owned",
                         "detail": "当前内核不是本次桥接启动的（可能已被面板接管），未做任何处理"}
             kres = self._kill_owned("kernel_pid", "kernel_exe", "内核（桥接）")
@@ -3172,7 +3190,11 @@ class Core:
             ap = self._active_path(preset)
             # 顺序：停内核 -> 备份 -> 落盘 -> 记hash与来源
             if self.st.get("kernel_pid") and proc_info(self.st["kernel_pid"])[1]:
-                self.stop()
+                sr = self.stop()
+                if not isinstance(sr, dict) or sr.get("ok") is not True:
+                    err = (sr.get("error") if isinstance(sr, dict) else None) or "停止旧代理失败"
+                    self.pending[token] = info
+                    return {"ok": False, "error": "停止旧代理失败，未落盘：" + str(err)}
             if ap.exists():
                 shutil.copy2(ap, SNAPSHOTS / f"{_stamp()}-{_safe(preset['id'])}{ap.suffix}")
             os.replace(staging, ap)
@@ -3676,7 +3698,7 @@ class Core:
         all_nodes = mod.load_nodes()
         if any((n.get("raw_uri") or "") == uri for n in all_nodes):
             return {"ok": False, "error": "该节点已存在"}
-        tag = "man-%03d" % (sum(1 for n in all_nodes if n.get("source") == "manual") + 1)
+        tag = _next_manual_tag(all_nodes)
         item = {"id": "man-" + hashlib.sha1(uri.encode("utf-8")).hexdigest()[:10], "tag": tag,
                 "remark": p["remark"] or ("%s:%d" % (p["server"], p["port"])), "type": p["type"],
                 "server": p["server"], "port": p["port"], "enabled": True, "source": "manual",
@@ -3686,7 +3708,7 @@ class Core:
                 all_nodes = mod.load_nodes()   # 锁内重新读取，避免覆盖其他进程刚写入的修改
                 if any((n.get("raw_uri") or "") == uri for n in all_nodes):
                     return {"ok": False, "error": "该节点已存在"}
-                tag = "man-%03d" % (sum(1 for n in all_nodes if n.get("source") == "manual") + 1)
+                tag = _next_manual_tag(all_nodes)
                 item["tag"] = tag
                 all_nodes.append(item)
                 mod.save_nodes(all_nodes)
@@ -4406,10 +4428,54 @@ class Core:
                 "outlet_label": adapter.preset.get("label") or adapter.id,
                 "warnings": warns}
 
+    def kernel_ensure(self):
+        """恢复/自启动用：确保出口内核在跑；不碰 TUN、系统代理和代理对象选择。"""
+        with self.lock:
+            pid = self.st.get("kernel_pid")
+            if pid:
+                info = proc_identity(pid)
+                stat = info.get("status") or STATUS_UNKNOWN
+                if stat == STATUS_UNKNOWN:
+                    return {"ok": False, "state": "unknown",
+                            "error": f"内核进程 pid={pid} 状态无法确认"
+                                     f"（{info.get('error') or '查询失败'}），保留现场"}
+                if stat == STATUS_RUNNING:
+                    actual_exe = info.get("exe")
+                    state_exe = str(self.st.get("kernel_exe") or "")
+                    actual_created = info.get("created")
+                    state_created = self.st.get("kernel_created")
+                    id_err = ""
+                    if not actual_exe or not state_exe or not same_path(actual_exe, state_exe):
+                        id_err = "实际 EXE 与 state.json 记录不一致或不可读"
+                    elif actual_created is None or state_created is None:
+                        id_err = "进程创建时间不可读或未记录"
+                    else:
+                        try:
+                            if int(actual_created) != int(state_created):
+                                id_err = "进程创建时间与 state.json 记录不一致"
+                        except (TypeError, ValueError):
+                            id_err = "进程创建时间记录格式非法"
+                    if id_err:
+                        return {"ok": False,
+                                "error": f"已有内核 pid={pid} 身份校验失败：{id_err}；保留现场，不启动第二个内核"}
+                    return {"ok": True, "already_running": True, "pid": pid,
+                            "preset": self.st.get("kernel_preset") or "",
+                            "port": (self._preset(self.st.get("kernel_preset")) or {}).get("port")
+                                    or self.config["proxy"]["unified_port"]}
+            sel = self._selected_kernel_id()
+            if not sel:
+                return {"ok": False, "error": "没有可用的内核预设"}
+            r = self.start(sel)
+            if isinstance(r, dict):
+                r.setdefault("preset", sel)
+                r["kernel_running"] = bool(r.get("ok"))
+            return r
+
     def tun_start(self, preset_id=None):
         """启用TUN：确保出口内核在跑 -> 生成配置 -> 引擎校验 -> 拉起 -> 校验网卡。"""
         if self.tun is None:
             return {"ok": False, "error": f"TUN模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
+        self._tun_retry_cancel()
         with self.lock:
             ctx = self.tun_ctx(preset_id)
             if not ctx.get("ok"):
@@ -4423,6 +4489,48 @@ class Core:
                                              ctx["udp_capable"])
             self.log("TUN模式已接管系统流量")
         return r
+
+    def _tun_retry_cancel(self):
+        """取消尚未触发的 TUN 自动重试（用户改主意/已成功启动时调用）。"""
+        with self.lock:
+            self._tun_retry_token = None
+
+    def _tun_retry_later(self, delay, preset_id=None):
+        """冷启动建卡失败后安排一次后台自动重试（只重试一次，可被取消/覆盖）。"""
+        with self.lock:
+            token = object()
+            self._tun_retry_token = token
+
+        def worker():
+            try:
+                time.sleep(max(0.0, float(delay)))
+            except Exception:
+                return
+            with self.lock:
+                if getattr(self, "_tun_retry_token", None) is not token:
+                    return
+                self._tun_retry_token = None
+                if self.tun is None:
+                    return
+                if self.tun.st.get("state") in ("running", "starting", "stopping"):
+                    return
+                try:
+                    r = self.tun_start(preset_id)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"TUN 自动重试异常：{type(e).__name__}: {e}")
+                    return
+                if not isinstance(r, dict) or r.get("ok") is not True:
+                    err = (r.get("error") if isinstance(r, dict) else None) or "未知原因"
+                    self.log("TUN 自动重试失败：" + str(err)[:200])
+                    return
+                saved = self._tun_flag(True, clear_migrated=True)
+                self.log("TUN 自动重试成功：已接管系统流量" +
+                         ("" if saved.get("ok") else "（写回 tun.enabled 失败：" +
+                          str(saved.get("error") or "未知原因") + "）"))
+
+        th = threading.Thread(target=worker, name="tun-retry", daemon=True)
+        th.start()
+        return {"scheduled": True, "after_s": float(delay), "preset": preset_id or ""}
 
     def _tun_flag(self, on, clear_migrated=None):
         """把 tun.enabled 与 tun_enabled 镜像写成 on（运行态与用户意图保持一致）。
@@ -4471,6 +4579,7 @@ class Core:
         """
         if self.tun is None:
             return {"ok": False, "error": f"TUN模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
+        self._tun_retry_cancel()
         with self.lock:
             r = self.tun.stop(reason)
         if r.get("ok"):
@@ -4496,6 +4605,7 @@ class Core:
         if self.tun is None:
             return {"ok": False, "error": f"TUN模块未加载：{_TUN_IMPORT_ERROR or '未知原因'}"}
         on = bool(on)
+        self._tun_retry_cancel()
         if on and self.tun is not None and self.tun.st.get("state") == "running":
             # 已经在跑：幂等返回成功。否则连点两次会弹「TUN已在运行」的失败，白吓一跳。
             pid = self.tun.st.get("pid")

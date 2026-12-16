@@ -396,6 +396,93 @@ class TestCardSwap(CoreTunCase):
         c = self.make()
         self.assertEqual(c.stop().get("ok"), True)
 
+    def test_kernel_ensure_starts_selected_kernel_without_touching_tun(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "start",
+                               return_value={"ok": True, "pid": 999, "port": 17890}) as st:
+            r = c.kernel_ensure()
+        self.assertTrue(r.get("ok"), r.get("error"))
+        st.assert_called_once_with("singbox")
+        self.assertNotIn("tun", c.config.get("proxy", {}).get("active_objects", []))
+
+    def test_kernel_ensure_skips_when_verified_kernel_already_running(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        c.st.update({"kernel_pid": 4321, "kernel_exe": preset_exe, "kernel_created": 777,
+                     "kernel_preset": "singbox"})
+        ident = {"status": "running", "alive": True, "exe": preset_exe,
+                 "created": 777, "winerror": 0, "error": ""}
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "start", side_effect=AssertionError("不得重复启动")):
+            r = c.kernel_ensure()
+        self.assertTrue(r.get("ok"), r.get("error"))
+        self.assertTrue(r.get("already_running"))
+        self.assertEqual(r.get("pid"), 4321)
+
+    def test_kernel_ensure_refuses_running_identity_mismatch(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        c.st.update({"kernel_pid": 4321, "kernel_exe": preset_exe, "kernel_created": 777,
+                     "kernel_preset": "singbox"})
+        ident = {"status": "running", "alive": True, "exe": r"C:\Windows\notepad.exe",
+                 "created": 777, "winerror": 0, "error": ""}
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "start", side_effect=AssertionError("不得启动")):
+            r = c.kernel_ensure()
+        self.assertFalse(r.get("ok"))
+        self.assertIn("身份校验失败", r.get("error", ""))
+
+    def test_kernel_ensure_refuses_unknown_process(self):
+        c = self.make()
+        c.st.update({"kernel_pid": 4321, "kernel_exe": "x", "kernel_created": 777})
+        ident = {"status": "unknown", "alive": False, "exe": None, "created": None,
+                 "winerror": 5, "error": "OpenProcess 拒绝访问"}
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "start", side_effect=AssertionError("不得启动")):
+            r = c.kernel_ensure()
+        self.assertFalse(r.get("ok"))
+        self.assertIn("无法确认", r.get("error", ""))
+
+    def test_agent_stop_without_bridge_marker_does_not_kill_current_kernel(self):
+        c = self.make()
+        c.st.update({"kernel_pid": 4321, "kernel_exe": "x", "kernel_created": 777})
+        ident = {"status": "running", "alive": True, "exe": "x", "created": 777,
+                 "winerror": 0, "error": ""}
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "_kill_owned", side_effect=AssertionError("不得杀非桥接内核")):
+            r = c.agent_stop()
+        self.assertTrue(r.get("ok"), r.get("error"))
+        self.assertEqual(r.get("state"), "not-owned")
+
+    def test_tun_enable_retryable_schedules_retry_without_attribute_error(self):
+        c = self.make()
+        with mock.patch.object(core.Core, "tun_start",
+                               return_value={"ok": False, "retryable": True, "error": "冷启动"}):
+            r = c.tun_set_enabled(True)
+        self.assertFalse(r.get("ok"))
+        self.assertTrue((r.get("retry") or {}).get("scheduled"))
+        c._tun_retry_cancel()
+
+    def test_tun_retry_worker_runs_and_can_be_cancelled(self):
+        import time as _t
+        c = self.make()
+        called = []
+        with mock.patch.object(core.Core, "tun_start",
+                               side_effect=lambda *a, **k: (called.append(a) or {"ok": True})) as ts, \
+                mock.patch.object(core.Core, "_tun_flag", return_value={"ok": True}):
+            r = c._tun_retry_later(0.01, "singbox")
+            self.assertTrue(r.get("scheduled"))
+            for _ in range(50):
+                if called:
+                    break
+                _t.sleep(0.01)
+            self.assertTrue(called)
+            called.clear()
+            c._tun_retry_later(0.05, "singbox")
+            c._tun_retry_cancel()
+            _t.sleep(0.1)
+            self.assertEqual(called, [])
+
 
 class TestOutletPortWait(CoreTunCase):
     """TUN 启动前必须等出口端口真的监听（2026-12-14 实测踩到：内核刚起来就点了 TUN 卡）。"""
