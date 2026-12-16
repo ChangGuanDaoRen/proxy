@@ -149,31 +149,35 @@ def main() -> int:
         ok(False, "读取runtime/tun/state.json", str(e))
 
     # 3) 状态
-    try:
-        st = read_json(HERE / "runtime" / "state.json")
-        pid = st.get("kernel_pid")
-        if pid:
-            alive = False
-            try:
-                import ctypes
-
-                h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-                if h:
-                    code = ctypes.c_ulong()
-                    ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-                    ctypes.windll.kernel32.CloseHandle(h)
-                    alive = code.value == 259  # STILL_ACTIVE
-            except Exception:  # noqa: BLE001
+    state_file = HERE / "runtime" / "state.json"
+    if not state_file.is_file():
+        print("SKIP  runtime/state.json（尚未启动过内核/面板，无运行状态）")
+    else:
+        try:
+            st = read_json(state_file)
+            pid = st.get("kernel_pid")
+            if pid:
                 alive = False
-            ok(alive, f"state.kernel_pid={pid} 对应进程存活")
-        else:
-            ok(True, "state.kernel_pid为空（内核未启动，正常）")
-        if "system_proxy_modified" not in st:
-            ok(False, "state缺system_proxy_modified标志")
-        else:
-            ok(True, "state.system_proxy_modified存在")
-    except Exception as e:  # noqa: BLE001
-        ok(False, "读取runtime/state.json", str(e))
+                try:
+                    import ctypes
+
+                    h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+                    if h:
+                        code = ctypes.c_ulong()
+                        ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+                        ctypes.windll.kernel32.CloseHandle(h)
+                        alive = code.value == 259  # STILL_ACTIVE
+                except Exception:  # noqa: BLE001
+                    alive = False
+                ok(alive, f"state.kernel_pid={pid} 对应进程存活")
+            else:
+                ok(True, "state.kernel_pid为空（内核未启动，正常）")
+            if "system_proxy_modified" not in st:
+                ok(False, "state缺system_proxy_modified标志")
+            else:
+                ok(True, "state.system_proxy_modified存在")
+        except Exception as e:  # noqa: BLE001
+            ok(False, "读取runtime/state.json", str(e))
 
     # 4) PAC 已下线：8767 不该再有服务在听（旧进程可能残留，只提示不判失败）
     try:
@@ -190,7 +194,8 @@ def main() -> int:
 
     # 5) 面板
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PANEL_PORT}/api/state", timeout=5) as r:
+        _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with _opener.open(f"http://127.0.0.1:{PANEL_PORT}/api/state", timeout=5) as r:
             data = json.loads(r.read().decode("utf-8"))
         ok(data.get("ok") is True, "面板 /api/state ok=true")
         ok("state" in data and "preset" in data["state"], "面板返回state.preset")
