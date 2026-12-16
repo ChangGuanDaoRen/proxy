@@ -15,7 +15,9 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
 - **系统代理可还原**：改之前记住原值，停止时逐字段还原；有幂等标志，不会漏还原。
 - **开机自恢复**：`recover.py`依次拉起面板、内核，再做出网自检（可选，需自己建快捷方式/计划任务）；
   当 `allow_lan=true` 时会带 Bearer 令牌调用面板 API，重启旧面板前核对命令行身份/旧 PID 退出/端口释放，
-  新面板要监听 PID 匹配且 `/api/state` 健康检查通过才算就绪；后台以单实例方式拉起 `nodes.py auto`（节点池自动维护）。
+  新面板要监听 PID 匹配且 `/api/state` 健康检查通过才算就绪；`targets.set_active` 返回 `ok=false` 直接判失败，
+  `tun.enabled=true` 时除检查 `tun.enable` 返回值外还要用 `tun.status` 确认最终 `state=running`，否则恢复脚本返回非零；
+  `tun.enabled=false` 不要求 TUN running；后台以单实例方式拉起 `nodes.py auto`（节点池自动维护，独立日志，不影响代理恢复结论）。
 - **TUN全局接管（可选）**：独立sing-box实例把系统流量抓进虚拟网卡，按统一规则分DIRECT、PROXY、BLOCK；
   IPv4与IPv6一起接管；换出口内核不重建网卡。**只要内核能开一个socks5或http本地入站就能当TUN出口**，
   端口由程序内部决定的内核（psiphon）会在启动后自动识别其端口。需要管理员权限与`wintun.dll`，
@@ -36,14 +38,19 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
   后端写入前重新诊断并核对这份快照——期间被别的程序改写、或端口又重新监听，一律取消、注册表零写入。
 - **TUN 预检严格只读**：预检只查权限、`wintun.dll`、引擎/版本、端口、网卡、出口，不会启用/禁用网卡或改路由；
   发现残留网卡只报告（`adapter_clean` 不通过），要清理请点「清理残留」或调 `tun.recover`（先核对进程身份再动网卡）。
-- **TUN 关闭/复位宁可报 degraded 也不谎报成功**：按「进程映像+创建时间」核对后再 `taskkill`；
-  只有确认进程退出、网卡消失、残留路由与 IPv4/IPv6 默认路由（网关/接口/metric）都回到启用前，才写 `off`。
-  任一步失败（含身份不明、探针读不到）保留 PID/现场与错误信息，进入 `degraded`，不会再去禁用活引擎的网卡。
+- **TUN 关闭/复位宁可报 degraded 也不谎报成功**：启动前必须先取得 IPv4（以及 `tun.ipv6=true` 时的 IPv6）默认路由快照，
+  读不到就拒绝启动（不 spawn 引擎）；按「进程映像+创建时间」核对后再 `taskkill`；启动建网卡失败时只有确认进程终止且现场清理通过
+  才允许冷启动重试或回到 `off`。区分网卡 `absent` / `enabled` / `disabled` / `unknown`：只有核对归属（Wintun 设备身份/启动记录）
+  后才允许 `admin=disable`，设备仍存在但已确认禁用且无残留路由按安全回落处理；任一步失败（含身份/状态未知、探针读不到）
+  保留 PID/现场与错误信息，进入 `degraded`，不会再去禁用活引擎的网卡。
 - **节点池自动维护不覆盖用户设置**：`nodes.py auto` 与 `build()` 按稳定身份（`raw_uri/id`）合并旧库，
   保留 `tag`、`enabled`（已禁用不会自动重新启用）、`remark`、`note`、测速结果与 `meta.manual_tag`；
   `source=manual` 的手动节点即使不在订阅里也会保留，`manual_tag` 仅在对应节点不存在/被禁用/测速不可用时清除并记 `manual_tag_cleared` 原因。
   自动维护在临时目录测速，通过校验后才在跨进程锁内一次性原子提交 `nodes.json` / `pools/pool.json` / `active/pool.json`；
   失败不改正式文件（不再用旧备份回写，不会覆盖期间面板的合法修改）。
+  逐源记录 `fetch_status`（`ok`/`empty`/`failed`）、`fetched_at`、`error_type`、`raw_count`（不记 URL/凭据/链接）：
+  成功空源按明确清理策略移除旧节点，失败源的历史节点保留并标 `stale`（重新测速，超过 `STALE_TTL_DAYS=7` 不再保留）；
+  所有源都失败时拒绝覆盖正式节点库。
 - **节点库跨进程锁**：节点操作与自动维护共用 `runtime/pools/.nodes.lock`（Windows `msvcrt.locking`）与单实例 `.auto.lock`；
   拿不到锁会返回明确的「节点库被占用」/`busy` 状态，不静默并发写；每次原子写入用唯一临时文件名。
 - **LAN 安全边界**：`allow_lan=false` 时只能绑定回环地址，且按真实 socket 对端地址校验请求（不使用客户端可伪造的 `Host` 头）；
