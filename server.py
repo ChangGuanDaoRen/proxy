@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import atexit
+import hmac
+import ipaddress
 import json
 import mimetypes
 import socket
@@ -127,16 +129,30 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _host_ok(self):
-        if C.config["service"].get("allow_lan"):
+        """按真实 socket 对端地址判断来源，不信任客户端提供的 Host 头。"""
+        svc = C.config.get("service") or {}
+        if svc.get("allow_lan"):
             return True
-        host = self.headers.get("Host", "").split(":")[0].strip("[]")
-        return host in ("127.0.0.1", "localhost", "::1")
+        try:
+            peer = str(self.client_address[0])
+        except Exception:
+            return False
+        if peer.startswith("::ffff:"):
+            peer = peer[7:]
+        try:
+            return ipaddress.ip_address(peer).is_loopback
+        except ValueError:
+            return False
 
     def _auth_ok(self):
-        svc = C.config["service"]
+        svc = C.config.get("service") or {}
         if not svc.get("auth_enabled"):
             return True
-        return self.headers.get("Authorization", "") == "Bearer " + svc.get("auth_token", "")
+        token = str(svc.get("auth_token") or "")
+        if not token:
+            return False          # 开了认证却没有令牌：fail-closed
+        got = str(self.headers.get("Authorization", ""))
+        return hmac.compare_digest(got, "Bearer " + token)
 
     def _guard(self):
         if not self._host_ok():
@@ -244,7 +260,14 @@ def _start_watchdog(core_obj):
 
 def main():
     svc = C.config["service"]
-    bind = "0.0.0.0" if svc.get("allow_lan") else svc.get("bind", "127.0.0.1")
+    if svc.get("allow_lan"):
+        bind = "0.0.0.0"
+    else:
+        bind = str(svc.get("bind") or "127.0.0.1").strip()
+        if bind not in ("127.0.0.1", "localhost", "::1"):
+            print("allow_lan=false 但 service.bind 不是回环地址，已强制绑定 127.0.0.1",
+                  file=sys.stderr)
+            bind = "127.0.0.1"
     port = int(svc["port"])
     # fail-closed：监听0.0.0.0却不开令牌，等于把面板暴露给整个局域网。
     if svc.get("allow_lan"):

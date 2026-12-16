@@ -780,8 +780,23 @@ class Core:
         if not isinstance(new_cfg, dict):
             return {"ok": False, "error": "配置必须是对象"}
         svc = new_cfg.get("service") or {}
+        if not isinstance(svc, dict):
+            return {"ok": False, "error": "service必须是对象"}
         if not isinstance(svc.get("port"), int) or not (1 <= svc["port"] <= 65535):
             return {"ok": False, "error": "服务端口必须是1-65535的整数"}
+        # LAN 安全边界：allow_lan=false 只能绑回环；allow_lan=true 必须带令牌认证。
+        # 普通配置更新不允许把 LAN 服务改成无认证状态。
+        allow_lan = bool(svc.get("allow_lan"))
+        bind = str(svc.get("bind") or "127.0.0.1").strip()
+        if not allow_lan:
+            if bind not in ("127.0.0.1", "localhost", "::1"):
+                return {"ok": False,
+                        "error": "allow_lan=false 时 service.bind 只能绑定回环地址（127.0.0.1/localhost/::1）"}
+        else:
+            if not svc.get("auth_enabled") or not str(svc.get("auth_token") or "").strip():
+                return {"ok": False,
+                        "error": "allow_lan=true 必须同时开启令牌认证（auth_enabled=true 且 auth_token 非空）"}
+        old_svc = (self.config.get("service") or {}) if isinstance(getattr(self, "config", None), dict) else {}
         px = new_cfg.get("proxy") or {}
         up = px.get("unified_port")
         if not isinstance(up, int) or not (1 <= up <= 65535):
@@ -810,7 +825,16 @@ class Core:
             pass
         self.config = new_cfg
         self.log("config.json已更新（已备份旧版）")
-        return {"ok": True}
+        out = {"ok": True}
+        old_bind = "0.0.0.0" if old_svc.get("allow_lan") else str(old_svc.get("bind") or "127.0.0.1")
+        new_bind = "0.0.0.0" if allow_lan else bind
+        if (bool(old_svc.get("allow_lan")) != allow_lan or old_bind != new_bind
+                or int(old_svc.get("port") or 0) != svc["port"]):
+            out["restart_required"] = True
+            out["restart_hint"] = ("服务绑定/监听设置已改变：需要重启面板后生效；"
+                                   "当前进程仍在旧地址监听，配置与实际监听可能暂时不一致")
+            self.log("服务绑定设置变化，已要求重启面板后生效")
+        return out
 
     # ---------------------------------------------------------------- 端口
 

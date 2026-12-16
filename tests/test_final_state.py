@@ -551,5 +551,107 @@ class TestSetActiveRealState(Base):
         self.assertEqual(c.config["proxy"]["active_objects"], [])
 
 
+class TestServiceSecurity(Base):
+    """LAN 安全边界：allow_lan=false 只能绑回环；allow_lan=true 必须有令牌认证。"""
+
+    def _cfg(self, c):
+        return json.loads(json.dumps(c.config))
+
+    def test_allow_lan_requires_token_auth(self):
+        c = self.make()
+        cfg = self._cfg(c)
+        cfg["service"].update({"allow_lan": True, "auth_enabled": False, "auth_token": ""})
+        r = c.save_config(cfg)
+        self.assertFalse(r.get("ok"))
+        self.assertIn("认证", r.get("error", ""))
+        cfg["service"].update({"auth_enabled": True, "auth_token": ""})
+        self.assertFalse(c.save_config(cfg).get("ok"))
+        cfg["service"].update({"auth_enabled": True, "auth_token": "tok123"})
+        r = c.save_config(cfg)
+        self.assertTrue(r.get("ok"), r.get("error"))
+        self.assertTrue(r.get("restart_required"))
+        self.assertIn("重启", r.get("restart_hint", ""))
+
+    def test_cannot_downgrade_lan_to_no_auth(self):
+        c = self.make()
+        cfg = self._cfg(c)
+        cfg["service"].update({"allow_lan": True, "auth_enabled": True, "auth_token": "tok123"})
+        self.assertTrue(c.save_config(cfg).get("ok"))
+        cfg2 = self._cfg(c)
+        cfg2["service"]["auth_enabled"] = False
+        r = c.save_config(cfg2)
+        self.assertFalse(r.get("ok"))
+        cfg3 = self._cfg(c)
+        cfg3["service"]["auth_token"] = ""
+        self.assertFalse(c.save_config(cfg3).get("ok"))
+
+    def test_bind_must_be_loopback_when_lan_disabled(self):
+        c = self.make()
+        for bad in ("0.0.0.0", "192.168.1.5"):
+            cfg = self._cfg(c)
+            cfg["service"].update({"bind": bad, "allow_lan": False})
+            r = c.save_config(cfg)
+            self.assertFalse(r.get("ok"), bad)
+            self.assertIn("回环", r.get("error", ""))
+        cfg = self._cfg(c)
+        cfg["service"]["bind"] = "127.0.0.1"
+        r = c.save_config(cfg)
+        self.assertTrue(r.get("ok"), r.get("error"))
+        self.assertFalse(r.get("restart_required"))
+
+
+class TestServerOriginSecurity(Base):
+    """来源校验按真实 socket peer 地址，不信任 Host 头；认证 fail-closed。"""
+
+    def _load_server(self):
+        self.set_reg()
+        c = self.make()
+        c._save_state()
+        name = "server_sec_test_mod"
+        spec = importlib.util.spec_from_file_location(name, ROOT / "server.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        self.addCleanup(lambda: sys.modules.pop(name, None))
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _handler(mod, peer, host="localhost", auth=None):
+        h = object.__new__(mod.Handler)
+        h.client_address = (peer, 12345)
+        h.headers = {"Host": host}
+        if auth is not None:
+            h.headers["Authorization"] = auth
+        return h
+
+    def test_forged_host_from_remote_peer_rejected(self):
+        mod = self._load_server()
+        mod.C.config = {"service": {"allow_lan": False, "auth_enabled": False}}
+        h = self._handler(mod, "192.168.1.50", host="localhost")
+        self.assertFalse(mod.Handler._host_ok(h), "非回环来源伪造 Host: localhost 不得绕过")
+        h2 = self._handler(mod, "10.0.0.8", host="127.0.0.1")
+        self.assertFalse(mod.Handler._host_ok(h2))
+
+    def test_loopback_peer_allowed_regardless_of_host_header(self):
+        mod = self._load_server()
+        mod.C.config = {"service": {"allow_lan": False, "auth_enabled": False}}
+        for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            h = self._handler(mod, peer, host="evil.example")
+            self.assertTrue(mod.Handler._host_ok(h), peer)
+
+    def test_allow_lan_allows_remote_peer(self):
+        mod = self._load_server()
+        mod.C.config = {"service": {"allow_lan": True, "auth_enabled": True, "auth_token": "t"}}
+        self.assertTrue(mod.Handler._host_ok(self._handler(mod, "192.168.1.50")))
+
+    def test_auth_ok_compare_and_fail_closed(self):
+        mod = self._load_server()
+        mod.C.config = {"service": {"auth_enabled": True, "auth_token": "secret"}}
+        self.assertTrue(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer secret")))
+        self.assertFalse(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer wrong")))
+        mod.C.config = {"service": {"auth_enabled": True, "auth_token": ""}}
+        self.assertFalse(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer ")))
+
+
 if __name__ == "__main__":
     unittest.main()
