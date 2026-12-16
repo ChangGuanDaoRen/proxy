@@ -325,6 +325,100 @@ class TestOfficialCheck(unittest.TestCase):
         self.assertIn("unknown inbound type", out)
 
 
+
+class TestAdapterDetailsProbe(unittest.TestCase):
+    """网卡状态探针必须区分 absent/enabled/disabled/unknown，不依赖本地化文本。"""
+
+    def _details(self, rc, out, name="proxy-tun"):
+        from tun import windows
+        with mock.patch.object(windows, "powershell", return_value=(rc, out)):
+            return windows.adapter_details(name)
+
+    def test_enabled_adapter(self):
+        d = self._details(0, "OK|proxy-tun|Up|Up|sing-tun Tunnel|SWD\\Wintun\\{ABC}")
+        self.assertEqual(d["status"], "enabled")
+        self.assertEqual(d["desc"], "sing-tun Tunnel")
+        self.assertEqual(d["pnp"], "SWD\\Wintun\\{ABC}")
+
+    def test_disabled_adapter_still_present(self):
+        d = self._details(0, "OK|proxy-tun|Disabled|Down|sing-tun Tunnel|SWD\\Wintun\\{ABC}")
+        self.assertEqual(d["status"], "disabled")
+        self.assertEqual(d["admin_status"], "Down")
+
+    def test_absent_adapter(self):
+        self.assertEqual(self._details(0, "ABSENT")["status"], "absent")
+
+    def test_query_failures_are_unknown(self):
+        self.assertEqual(self._details(1, "boom")["status"], "unknown")
+        self.assertEqual(self._details(0, "ERROR|Access denied")["status"], "unknown")
+        self.assertEqual(self._details(0, "")["status"], "unknown")
+        self.assertEqual(self._details(0, "OK|proxy-tun|Up|weird")["status"], "unknown")
+        self.assertEqual(self._details(0, "OK|proxy-tun|Up|Maybe|desc|pnp")["status"], "unknown")
+
+    def test_adapter_name_quoted_safely(self):
+        from tun import windows
+        captured = {}
+
+        def fake_ps(script, timeout=20):
+            captured["script"] = script
+            return 0, "ABSENT"
+
+        with mock.patch.object(windows, "powershell", side_effect=fake_ps):
+            windows.adapter_details("x'; calc; '")
+        self.assertIn("'x''; calc; '''", captured["script"])
+        self.assertIn("Get-NetAdapter", captured["script"])
+
+    def test_tun_adapters_exposes_device_evidence(self):
+        from tun import windows
+        out = ("proxy-tun|Up|sing-tun Tunnel|Up|SWD\\Wintun\\{ABC}\n"
+               "proxy-tun2|Disabled|sing-box Tunnel|Down|SWD\\Wintun\\{DEF}\n")
+        with mock.patch.object(windows, "powershell", return_value=(0, out)):
+            items = windows.tun_adapters()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["name"], "proxy-tun")
+        self.assertEqual(items[0]["pnp"], "SWD\\Wintun\\{ABC}")
+        self.assertEqual(items[1]["admin_status"], "Down")
+        with mock.patch.object(windows, "powershell", return_value=(1, "")):
+            self.assertEqual(windows.tun_adapters(), [])
+
+
+class TestAdapterOwnership(unittest.TestCase):
+    def test_physical_nic_with_same_name_is_not_treated_as_tun(self):
+        from tun.manager import TunManager
+        import tempfile
+        import shutil
+        tmp = Path(tempfile.mkdtemp(prefix="own-"))
+        try:
+            m = TunManager(tmp, probe=object())
+            ok, why = m._adapter_is_ours("proxy-tun", {
+                "name": "proxy-tun", "desc": "Realtek PCIe FE Family Controller",
+                "pnp": "PCI\\VEN_10EC&DEV_8136"})
+            self.assertFalse(ok, why)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_wintun_device_is_recognized_and_recorded_identity_must_match(self):
+        from tun.manager import TunManager
+        import tempfile
+        import shutil
+        tmp = Path(tempfile.mkdtemp(prefix="own-"))
+        try:
+            m = TunManager(tmp, probe=object())
+            info = {"name": "proxy-tun", "desc": "sing-tun Tunnel",
+                    "pnp": "SWD\\Wintun\\{ABC}"}
+            ok, why = m._adapter_is_ours("proxy-tun", info)
+            self.assertTrue(ok, why)
+            m.st["adapter_identity"] = {"name": "proxy-tun", "desc": "sing-tun Tunnel",
+                                        "pnp": "SWD\\Wintun\\{ABC}"}
+            ok2, why2 = m._adapter_is_ours("proxy-tun", info)
+            self.assertTrue(ok2, why2)
+            ok3, why3 = m._adapter_is_ours("proxy-tun", dict(info, pnp="SWD\\Wintun\\{OTHER}"))
+            self.assertFalse(ok3)
+            self.assertIn("不一致", why3)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
 

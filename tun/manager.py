@@ -13,7 +13,6 @@
 """
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import json
 import os
@@ -23,11 +22,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from ctypes import wintypes
 from pathlib import Path
 
 from . import config_builder as cb
 from . import windows
+from lib.procid import query_process, STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
@@ -44,7 +43,8 @@ DEFAULT_STATE = {
     "outlet": {}, "outlet_preset": "", "outlet_label": "",
     "routes_before": [], "routes_before_v6": None, "routes_after": [], "dns_before": [], "active_adapter": "",
     "steps": [], "warnings": [], "last_error": "", "clean_exit": True,
-    "pid_created": None, "switches": 0, "history": [],
+    "pid_created": None, "ipv6_managed": True, "adapter_identity": None,
+    "attempts": [], "switches": 0, "history": [],
 }
 
 
@@ -71,40 +71,20 @@ def _proc_alive(pid):
 
 
 def _proc_identity(pid):
-    """只读查询 PID 的进程身份：{alive, exe, created}。
+    """只读查询 PID 的进程身份（统一走 lib.procid，区分 running/exited/unknown）。
 
-    created 是 FILETIME 整数（100ns 精度），与 exe 一起用于防止 PID 被系统复用后
-    误杀其他程序。查询不到（进程不存在/无权限/非 Windows）时 alive=False。
+    返回 {status, alive, exe, created, winerror, error}；created 是 FILETIME 整数。
     """
-    out = {"alive": False, "exe": None, "created": None}
-    if not pid:
-        return out
-    try:
-        k32 = ctypes.windll.kernel32
-        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-    except Exception:
-        return out
-    if not h:
-        return out
-    try:
-        code = wintypes.DWORD(0)
-        if k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == STILL_ACTIVE:
-            out["alive"] = True
-        buf = ctypes.create_unicode_buffer(32768)
-        size = wintypes.DWORD(32768)
-        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            out["exe"] = buf.value
-        c, e, k, u = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
-        if k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
-            out["created"] = (int(c.dwHighDateTime) << 32) | int(c.dwLowDateTime)
-    except Exception:
-        pass
-    finally:
-        try:
-            k32.CloseHandle(h)
-        except Exception:
-            pass
-    return out
+    return query_process(pid)
+
+
+def _identity_status(info):
+    """兼容旧测试/旧补丁返回的 {alive, exe, created}（无 status 字段）。"""
+    info = info or {}
+    st = info.get("status")
+    if st in (STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN):
+        return st
+    return STATUS_RUNNING if info.get("alive") else STATUS_EXITED
 
 
 def _route_key(r):
@@ -244,8 +224,12 @@ class TunManager:
             f"{ver or '读不到版本'}（需要 ≥ {'.'.join(map(str, MIN_VERSION))}）")
         # TUN 正在跑时，9091 与 proxy-tun 本来就是它自己在用：那不是「残留/冲突」，
         # 预检不能把自家运行中的占用报成失败（否则面板一开着TUN就满屏红）。
+        pid_now = self.st.get("pid")
+        pstat = _identity_status(_proc_identity(pid_now)) if pid_now else STATUS_EXITED
         running = (str(self.st.get("state") or "") == "running"
-                   and _proc_alive(self.st.get("pid")))
+                   and pstat == STATUS_RUNNING)
+        if str(self.st.get("state") or "") == "running" and pstat == STATUS_UNKNOWN:
+            running = True   # 无法确认时不能当作残留去清理；后续启动会被拒绝
         port_busy = self.probe.port_listening(api_port)
         add("api_port", (not port_busy) or running,
             f"{api_port} 可用" if not port_busy else
@@ -257,12 +241,22 @@ class TunManager:
                 f"出口127.0.0.1:{outlet.get('port', '?')} 在听" if outlet_ok
                 else f"出口127.0.0.1:{outlet.get('port', '?')} 没有监听：先启动一个出口内核")
         # 预检必须只读：发现残留网卡只报告，绝不在这里禁用/清理。
-        # 清理动作只能走 tun.recover / reset_state（那里会先核对进程身份再动网卡）。
-        left = self.probe.adapter_exists(iface)
-        add("adapter_clean", (not left) or running,
-            "无残留网卡" if not left else
-            (f"网卡 {iface} 是当前TUN引擎正在用的（运行中，正常）" if running
-             else f"网卡 {iface} 残留（上次未退干净）：预检只报告不清理，请先执行「清理残留」(tun.recover) 或重启一次"))
+        ainfo = self._adapter_snapshot(iface)
+        astate = ainfo["status"]
+        if astate == "absent":
+            add("adapter_clean", True, "无残留网卡")
+        elif astate == "disabled":
+            add("adapter_clean", True,
+                f"网卡 {iface} 仍存在但已禁用（残留设备不会接管流量，可继续启用）")
+        elif astate == "unknown":
+            add("adapter_clean", False,
+                f"无法确认网卡 {iface} 状态：{ainfo.get('detail') or '查询失败'}")
+        elif running:
+            add("adapter_clean", True, f"网卡 {iface} 是当前TUN引擎正在用的（运行中，正常）")
+        else:
+            add("adapter_clean", False,
+                f"网卡 {iface} 残留且处于启用状态（上次未退干净）：预检只报告不清理，"
+                f"请先执行「清理残留」(tun.recover) 或重启一次")
         svc = {}
         try:
             svc = self.probe.wintun_service_state()
@@ -304,13 +298,22 @@ class TunManager:
             return self._start_locked(ctx)
 
     def _start_locked(self, ctx):
-        """启动TUN接管引擎。失败时保证把半成品清干净（进程杀掉、状态写error）。"""
-        if self.st.get("state") in ("starting", "running") and _proc_alive(self.st.get("pid")):
+        """启动TUN接管引擎。失败时先确认进程终止与现场清理，不能把未知包装成 off。"""
+        pid0 = self.st.get("pid")
+        info0 = _proc_identity(pid0) if pid0 else None
+        st0 = _identity_status(info0) if pid0 else STATUS_EXITED
+        if self.st.get("state") in ("starting", "running", "stopping") and st0 == STATUS_UNKNOWN:
+            msg = (f"上次TUN引擎进程 pid={pid0} 状态无法确认"
+                   f"（{(info0 or {}).get('error') or '未知原因'}）：拒绝启动第二个TUN引擎")
+            self.st.update({"state": "degraded", "clean_exit": False, "last_error": msg})
+            self._save()
+            self.log(msg)
+            return {"ok": False, "error": msg, "state": "degraded"}
+        if self.st.get("state") in ("starting", "running") and st0 == STATUS_RUNNING:
             return {"ok": False, "error": "TUN已在运行；请先停止再启动", "state": self.st}
         if self.st.get("state") in ("starting", "running", "degraded", "error", "stopping") \
-                and not _proc_alive(self.st.get("pid")):
+                and st0 == STATUS_EXITED:
             # 上次没退干净（包括状态还写 running 但进程已不在）：先收拾现场
-            # （按身份核对、必要时禁用残留网卡），别让用户卡在「点启用就失败」。
             r = self.reset_state("启用前清理")
             if not r["ok"]:
                 return {"ok": False, "error": "上次残留没清干净：" + "；".join(r["problems"]),
@@ -328,6 +331,31 @@ class TunManager:
             self._save()
             return {"ok": False, "error": self.st["last_error"], "preflight": pre}
 
+        # 启动前必须有完整路由快照：IPv4 必须有值；tun.ipv6=true 时 IPv6 也必须可读。
+        need_v6 = bool(tun.get("ipv6", True))
+        routes_before = self.probe.default_v4_routes()
+        if routes_before is None or not routes_before:
+            msg = "启动前路由快照失败：读不到有效的 IPv4 默认路由（route print 失败或为空），拒绝启动 TUN"
+            self.st.update({"state": "off", "last_error": msg, "warnings": []})
+            self._save()
+            self.log(msg)
+            return {"ok": False, "error": msg, "phase": "snapshot", "route_snapshot": "v4"}
+        v6_err = ""
+        try:
+            routes_before_v6 = self.probe.default_routes(6)
+        except Exception as e:  # noqa: BLE001
+            routes_before_v6 = None
+            v6_err = f"{type(e).__name__}: {e}"
+        if need_v6 and routes_before_v6 is None:
+            msg = ("启动前路由快照失败：tun.ipv6=true 但读不到 IPv6 默认路由快照"
+                   + (f"（{v6_err}）" if v6_err else "") + "，拒绝启动 TUN")
+            self.st.update({"state": "off", "last_error": msg, "warnings": []})
+            self._save()
+            self.log(msg)
+            return {"ok": False, "error": msg, "phase": "snapshot", "route_snapshot": "v6"}
+        ad = self.probe.active_adapter()
+        dns_before = self.probe.dns_servers(ad) if ad else []
+
         try:
             cfg = cb.build(ctx["rule_set"], tun, ctx["outlet"],
                            log_path=str(self.engine_log),
@@ -338,15 +366,29 @@ class TunManager:
             self.log(f"配置生成失败：{e}")
             return {"ok": False, "error": self.st["last_error"]}
 
-        # 进入 starting 时清掉上一轮 pid/身份记录：否则并发的 status() 会把旧 pid 当成
-        # 「引擎已退出」触发后台复位，打断本次启动。
-        self.st.update({"state": "starting", "steps": list(pre["checks"]),
-                        "warnings": list(ctx.get("warnings") or []),
-                        "last_error": "", "pid": None, "pid_created": None})
-        self._save()
+        iface = str(tun.get("interface_name") or cb.DEFAULT_IFACE)
+        addr = str(cfg["inbounds"][0]["address"][0])
+        api = str(cfg["experimental"]["clash_api"]["external_controller"])
         text = cb.dumps(cfg)
         self.conf_path.write_text(text, encoding="utf-8")
         sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        # 进入 starting：把本次配置/快照/身份字段先记下来，失败尝试可完整关联
+        self.st.update({
+            "state": "starting", "steps": list(pre["checks"]),
+            "warnings": list(ctx.get("warnings") or []), "last_error": "",
+            "pid": None, "pid_created": None, "engine_exe": exe,
+            "engine_identity_status": "", "engine_identity_error": "",
+            "interface": iface, "address": addr, "api": api,
+            "config": str(self.conf_path), "config_sha256": sha,
+            "outlet": dict(ctx["outlet"]), "outlet_preset": ctx.get("outlet_preset", ""),
+            "outlet_label": ctx.get("outlet_label", ""),
+            "routes_before": routes_before, "routes_before_v6": routes_before_v6,
+            "ipv6_managed": need_v6, "dns_before": dns_before, "active_adapter": ad,
+            "adapter_identity": None, "attempts": [], "routes_after": [],
+            "clean_exit": False,
+        })
+        self._save()
         ok, msg = self.check_config(self.conf_path, exe)
         self._step("config_check", ok, msg or "sing-box check通过")
         if not ok:
@@ -356,82 +398,112 @@ class TunManager:
             self.log(f"引擎校验脚本失败：{msg}")
             return {"ok": False, "error": self.st["last_error"], "steps": self.st["steps"]}
 
-        # 记下「有没有动过系统网络」的证据：路由、DNS、活动网卡（只读快照）
-        routes_before = self.probe.default_v4_routes()
-        try:
-            routes_before_v6 = self.probe.default_routes(6)
-        except Exception:
-            routes_before_v6 = None
-        ad = self.probe.active_adapter()
-        dns_before = self.probe.dns_servers(ad) if ad else []
-        iface = str(tun.get("interface_name") or cb.DEFAULT_IFACE)
-        addr = str(cfg["inbounds"][0]["address"][0])
-        api = str(cfg["experimental"]["clash_api"]["external_controller"])
-
-        # 引擎日志只在一次启用内截断，避免跨启用日志混在一起
+        # 引擎日志只在一次启用内截断；第二次尝试前另存第一份，不能覆盖排障数据
         try:
             self.engine_log.write_text("", encoding="utf-8")
         except Exception:
             pass
 
-        # 建网卡失败要重试一次：Wintun 上一次会话刚结束（驱动 STOPPED）时，第一次
-        # CreateAdapter 可能卡到超时（实测报 "open interface take too much time"），
-        # 隔两秒再试通常就好了。只重试一次，第二次还失败就如实报错。
+        attempts = []
         proc = None
         for attempt in (1, 2):
+            rec = {"attempt": attempt, "at": _now(), "pid": None, "engine_exe": exe,
+                   "pid_created": None, "config": str(self.conf_path), "config_sha256": sha}
             try:
                 proc = self.spawn([exe, "run", "-c", str(self.conf_path)], work_dir)
             except Exception as e:  # noqa: BLE001
-                self.st.update({"state": "error", "clean_exit": True,
-                                "last_error": f"拉起引擎失败：{e}"})
+                msg = f"拉起引擎失败：{e}"
+                self.st.update({"state": "error", "clean_exit": True, "last_error": msg})
                 self._save()
-                self.log(f"拉起引擎失败：{e}")
-                return {"ok": False, "error": self.st["last_error"]}
+                self.log(msg)
+                return {"ok": False, "error": msg}
             self._proc = proc
-            self.st.update({"pid": proc.pid, "interface": iface, "address": addr, "api": api,
-                            "engine_exe": exe, "engine_version": engine_version(exe)[0],
-                            "config": str(self.conf_path), "config_sha256": sha,
-                            "outlet": dict(ctx["outlet"]),
-                            "outlet_preset": ctx.get("outlet_preset", ""),
-                            "outlet_label": ctx.get("outlet_label", ""),
-                            "routes_before": routes_before,
-                            "routes_before_v6": routes_before_v6,
-                            "dns_before": dns_before,
-                            "active_adapter": ad, "clean_exit": False,
-                            "pid_created": None})
+            self.st.update({"pid": proc.pid, "engine_exe": exe, "pid_created": None,
+                            "engine_identity_status": "", "engine_identity_error": "",
+                            "clean_exit": False})
             self._record_engine_identity(proc.pid)
+            rec.update({"pid": proc.pid, "engine_exe": self.st.get("engine_exe"),
+                        "pid_created": self.st.get("pid_created"),
+                        "identity_status": self.st.get("engine_identity_status") or "",
+                        "identity_error": self.st.get("engine_identity_error") or ""})
             self._save()
             ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=25)
             self._step("adapter", ok, f"第{attempt}次 {secs}s status={last or '无'}")
-            alive = _proc_alive(proc.pid)
-            if ok and alive:
+            pstatus = _identity_status(_proc_identity(proc.pid))
+            rec["adapter_ok"] = bool(ok)
+            rec["proc_status"] = pstatus
+            if ok and pstatus == STATUS_RUNNING:
+                self._record_adapter_identity(iface)
                 break
             tail = "\n".join(self.tail_engine_log(15))
-            self._stop_proc(proc)
-            self.probe.wait_adapter(iface, False, timeout=8)
+            rec["tail"] = tail[-600:]
+            killed = self._stop_proc(proc)
+            rec["killed"] = killed
+            attempts.append(rec)
+            self.st["attempts"] = attempts
+            self._step(f"attempt{attempt}_kill", bool(killed.get("ok")),
+                       json.dumps(killed, ensure_ascii=False))
+            if not killed.get("ok"):
+                msg = (f"第{attempt}次启动失败，且引擎进程未能确认终止"
+                       f"（pid={killed.get('pid') or proc.pid}）：{killed.get('detail') or '原因未知'}；"
+                       f"保留 pid/engine_exe/pid_created/配置路径，禁止启动第二个引擎，也不要手动禁用网卡")
+                self.st.update({"state": "degraded", "clean_exit": False, "last_error": msg})
+                self._save()
+                self.log(msg)
+                return {"ok": False, "error": msg, "state": "degraded",
+                        "kill": killed, "attempts": attempts, "retryable": False}
+            # 进程已确认退出：才允许清理/验证网卡与路由
+            self.st["pid"] = None
+            self._save()
+            problems, adapter_state, routes_after = self._cleanup_adapter_and_verify(
+                iface, routes_before, routes_before_v6, need_v6, wait_secs=8)
+            rec["cleanup_problems"] = problems
+            rec["adapter_state_after"] = adapter_state
+            self.st.update({"routes_after": routes_after or [], "attempts": attempts})
+            self._save()
+            if problems:
+                msg = f"第{attempt}次启动失败后的现场未能清理：{'；'.join(problems)}"
+                self.st.update({"state": "degraded", "clean_exit": False, "pid": None,
+                                "adapter_identity": None, "last_error": msg})
+                self._save()
+                self.log(msg)
+                return {"ok": False, "error": msg, "state": "degraded",
+                        "problems": problems, "attempts": attempts, "retryable": False}
             slow = "take too much time" in tail
             if attempt == 1 and (slow or not ok):
-                # 实测：Wintun 驱动刚卸载后第一次 CreateAdapter 要 20~30 秒（甚至先失败一次），
-                # 第二次通常就好。所以这里给足等待时间，再重试一次。
-                self.log(f"第1次建网卡失败（{'驱动慢' if slow else '网卡没出现'}），3秒后重试一次")
+                # 只有进程已终止且现场清理验证通过，才允许按冷启动策略重试一次
+                try:
+                    log_copy = self.dir / f"engine.log.attempt{attempt}"
+                    log_copy.write_bytes(self.engine_log.read_bytes() if self.engine_log.is_file() else b"")
+                    rec["log_copy"] = str(log_copy)
+                except Exception as e:  # noqa: BLE001
+                    rec["log_copy_error"] = str(e)
+                self.st.update({"attempts": attempts, "pid": None, "pid_created": None,
+                                "adapter_identity": None})
+                self._save()
+                self.log(f"第1次建网卡失败（{'驱动慢' if slow else '网卡没出现'}），"
+                         f"已确认进程退出且现场清理完成，3秒后重试一次")
                 time.sleep(3)
                 try:
                     self.engine_log.write_text("", encoding="utf-8")
                 except Exception:
                     pass
                 continue
-            # 失败后回到 off（带 last_error），不要留 error/degraded：
-            # 那些状态在面板上会被读成「上次未完整退出」，误导用户以为要手动收拾。
+            # 最终失败：进程已退出且清理验证通过，才允许回到 off
+            msg = ("引擎启动后没建出网卡（或立刻退出）："
+                   + (tail[-600:] or "无日志")
+                   + "。Wintun 驱动刚卸载时首次建卡可能要 20~30 秒，"
+                     "等 10 秒再点一次通常就成功")
             self.st.update({"state": "off", "clean_exit": True, "pid": None,
-                            "last_error": ("引擎启动后没建出网卡（或立刻退出）："
-                                           + (tail[-600:] or "无日志")
-                                           + "。Wintun 驱动刚卸载时首次建卡可能要 20~30 秒，"
-                                             "等 10 秒再点一次通常就成功")})
+                            "pid_created": None, "adapter_identity": None,
+                            "last_error": msg, "routes_after": routes_after or [],
+                            "attempts": attempts})
             self._save()
-            self.log(f"TUN 启动失败（已回到 off，可直接重试）：{self.st['last_error'][:200]}")
-            return {"ok": False, "error": self.st["last_error"], "state": "off",
+            self.log(f"TUN 启动失败（已回到 off，可直接重试）：{msg[:200]}")
+            return {"ok": False, "error": msg, "state": "off",
                     "retryable": True, "steps": self.st["steps"],
-                    "engine_log": self.tail_engine_log(20)}
+                    "engine_log": self.tail_engine_log(20), "attempts": attempts}
+
         self.st["started_at"] = _now()
         self.st["ended_at"] = ""
         self._save()
@@ -459,6 +531,9 @@ class TunManager:
     def _record_engine_identity(self, pid):
         """记录本次引擎进程的映像与创建时间，供之后终止前核对身份（防 PID 复用误杀）。"""
         info = _proc_identity(pid)
+        st = _identity_status(info)
+        self.st["engine_identity_status"] = st
+        self.st["engine_identity_error"] = info.get("error") or ""
         if info.get("exe"):
             self.st["engine_exe"] = info["exe"]
         if info.get("created") is not None:
@@ -480,13 +555,11 @@ class TunManager:
         self._proc = None
 
     def _stop_proc(self, proc=None):
-        """终止本项目拉起的 TUN 引擎。
+        """终止本项目拉起的 TUN 引擎（fail-closed：未知状态绝不当作已退出/可杀）。
 
-        只凭 PID 调 taskkill 的隐患：PID 被 Windows 复用后会误杀其他程序。
-        这里先核对「映像路径 + 进程创建时间」与启动记录一致；不一致或读不到身份时
-        绝不 taskkill。taskkill 之后重新查询，只有确认原进程已退出才算终止成功。
         返回结构化结果：{ok, status, pid, killed, rc, detail}，status 取值：
-        terminated / already_exited / identity_mismatch / unverified / still_running / failed。
+        terminated / already_exited / identity_mismatch / unverified /
+        unknown / still_running / failed。
         """
         pid = None
         if proc is not None:
@@ -499,25 +572,40 @@ class TunManager:
         expected_exe = str(self.st.get("engine_exe") or "")
         expected_created = self.st.get("pid_created")
         info = _proc_identity(pid)
-        if not info.get("alive"):
+        status = _identity_status(info)
+        if status == STATUS_EXITED:
             self._close_proc(proc)
             return {"ok": True, "status": "already_exited", "pid": pid,
                     "killed": False, "detail": "进程已退出"}
+        if status == STATUS_UNKNOWN:
+            return {"ok": False, "status": "unknown", "pid": pid, "killed": False,
+                    "detail": "无法确认进程状态：" + (info.get("error") or "查询失败")}
         cur_exe = info.get("exe")
         cur_created = info.get("created")
-        if expected_exe and cur_exe and not self._same_exe(expected_exe, cur_exe):
+        if not expected_exe:
+            return {"ok": False, "status": "unverified", "pid": pid, "killed": False,
+                    "detail": f"没有记录 PID {pid} 的引擎映像，无法确认身份，拒绝终止"}
+        if not cur_exe:
+            return {"ok": False, "status": "unverified", "pid": pid, "killed": False,
+                    "detail": f"读不到 PID {pid} 的进程映像"
+                              + (f"（{info.get('exe_error')}）" if info.get("exe_error") else "")
+                              + "，不能仅凭配置里的 EXE 路径终止进程"}
+        if not self._same_exe(expected_exe, cur_exe):
             return {"ok": False, "status": "identity_mismatch", "pid": pid, "killed": False,
                     "detail": f"PID {pid} 的映像是 {cur_exe}，与记录的引擎 {expected_exe} 不符，拒绝终止"}
-        if not expected_exe and expected_created is None:
+        if expected_created is None:
             return {"ok": False, "status": "unverified", "pid": pid, "killed": False,
-                    "detail": f"没有记录 PID {pid} 的引擎映像/创建时间，无法确认身份，拒绝终止"}
-        if expected_created is not None:
-            if cur_created is None:
-                return {"ok": False, "status": "unverified", "pid": pid, "killed": False,
-                        "detail": f"读不到 PID {pid} 的创建时间，无法确认身份，拒绝终止"}
-            if int(cur_created) != int(expected_created):
-                return {"ok": False, "status": "identity_mismatch", "pid": pid, "killed": False,
-                        "detail": f"PID {pid} 的创建时间与启动记录不符（PID 已被系统复用），拒绝终止"}
+                    "detail": f"启动记录里没有 PID {pid} 的进程创建时间（旧状态或记录缺失），"
+                              f"无法验证身份，拒绝终止"}
+        if cur_created is None:
+            return {"ok": False, "status": "unverified", "pid": pid, "killed": False,
+                    "detail": f"读不到 PID {pid} 的进程创建时间"
+                              + (f"（{info.get('created_error')}）" if info.get("created_error") else "")
+                              + "，无法确认身份，拒绝终止"}
+        if int(cur_created) != int(expected_created):
+            return {"ok": False, "status": "identity_mismatch", "pid": pid, "killed": False,
+                    "detail": f"PID {pid} 的创建时间与启动记录不符（PID 已被同 EXE 或其他进程复用），拒绝终止"}
+        rc, err = None, ""
         try:
             r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                                capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
@@ -528,37 +616,169 @@ class TunManager:
         deadline = time.time() + 5.0
         for _ in range(26):
             last = _proc_identity(pid)
-            if not last.get("alive"):
+            lst = _identity_status(last)
+            if lst == STATUS_EXITED:
                 self._close_proc(proc)
                 return {"ok": True, "status": "terminated", "pid": pid, "killed": True,
                         "rc": rc, "detail": ""}
-            if (expected_created is not None and last.get("created") is not None
-                    and int(last["created"]) != int(expected_created)):
-                # 原进程已退出，PID 已被系统分配给另一个进程
+            if lst == STATUS_UNKNOWN:
+                return {"ok": False, "status": "unknown", "pid": pid, "killed": False,
+                        "rc": rc, "detail": "taskkill 后无法确认进程状态：" + (last.get("error") or "查询失败")}
+            lexe, lcreated = last.get("exe"), last.get("created")
+            if lexe and not self._same_exe(expected_exe, lexe):
                 self._close_proc(proc)
                 return {"ok": True, "status": "terminated", "pid": pid, "killed": True,
-                        "rc": rc, "detail": "原进程已退出（PID 被复用）"}
+                        "rc": rc, "detail": "原进程已退出（PID 被其他映像复用）"}
+            if lcreated is not None and int(lcreated) != int(expected_created):
+                self._close_proc(proc)
+                return {"ok": True, "status": "terminated", "pid": pid, "killed": True,
+                        "rc": rc, "detail": "原进程已退出（PID 被新的进程复用）"}
             if time.time() >= deadline:
                 break
             time.sleep(0.2)
-        if rc is not None and rc != 0:
-            return {"ok": False, "status": "failed", "pid": pid, "killed": False, "rc": rc,
-                    "detail": f"taskkill 返回码 {rc}" + (f"：{err}" if err else "")}
         if rc is None:
             return {"ok": False, "status": "failed", "pid": pid, "killed": False,
                     "detail": f"执行 taskkill 失败：{err}"}
+        if rc != 0:
+            return {"ok": False, "status": "failed", "pid": pid, "killed": False, "rc": rc,
+                    "detail": f"taskkill 返回码 {rc}" + (f"：{err}" if err else "")}
         return {"ok": False, "status": "still_running", "pid": pid, "killed": False,
                 "rc": rc, "detail": f"taskkill 返回 {rc} 但进程仍在运行"}
 
-    def _verify_routes_restored(self, iface, gone, before4, before6):
-        """核对网卡残留路由与 IPv4/IPv6 默认路由（网关+接口+metric）。
+    # ------------------------------------------------ 网卡状态/归属/回收
 
-        探针读不到（None）一律当作未知，不当作成功；返回 (problems, now4, now6)。
+    def _adapter_snapshot(self, iface):
+        """查询网卡真实状态：absent / enabled / disabled / unknown。
+
+        不依赖「存在即启用」；探针不支持或查询失败一律 unknown（未知不当成功）。
+        """
+        fn = getattr(self.probe, "adapter_details", None)
+        if fn is None:
+            return {"status": "unknown", "name": iface, "desc": "", "pnp": "",
+                    "detail": "探针不支持 adapter_details，无法区分网卡启用/禁用状态"}
+        try:
+            info = fn(iface) or {}
+        except Exception as e:  # noqa: BLE001
+            return {"status": "unknown", "name": iface, "desc": "", "pnp": "",
+                    "detail": f"网卡状态查询异常：{type(e).__name__}: {e}"}
+        status = str(info.get("status") or "unknown")
+        if status not in ("absent", "enabled", "disabled", "unknown"):
+            status = "unknown"
+        out = dict(info)
+        out["status"] = status
+        out.setdefault("name", iface)
+        out.setdefault("desc", "")
+        out.setdefault("pnp", "")
+        out.setdefault("detail", "")
+        return out
+
+    def _record_adapter_identity(self, iface):
+        info = self._adapter_snapshot(iface)
+        if info.get("status") in ("enabled", "disabled") and (info.get("desc") or info.get("pnp")):
+            self.st["adapter_identity"] = {
+                "name": info.get("name") or iface,
+                "desc": info.get("desc") or "",
+                "pnp": info.get("pnp") or "",
+            }
+
+    def _adapter_is_ours(self, iface, info):
+        """确认残留接口确实是本项目创建的 TUN 网卡（不能只按名字判断）。"""
+        name = str(info.get("name") or iface)
+        if name.lower() != str(iface).lower():
+            return False, f"接口名称不符（{name!r} != {iface!r}）"
+        desc = str(info.get("desc") or "")
+        pnp = str(info.get("pnp") or "")
+        recorded = self.st.get("adapter_identity")
+        if isinstance(recorded, dict):
+            rec_pnp = str(recorded.get("pnp") or "")
+            rec_desc = str(recorded.get("desc") or "")
+            if rec_pnp and pnp:
+                if rec_pnp.lower() != pnp.lower():
+                    return False, "设备身份与启动记录不一致"
+                return True, "设备身份与启动记录一致"
+            if rec_desc and desc:
+                if rec_desc.lower() != desc.lower():
+                    return False, "网卡描述与启动记录不一致"
+                return True, "网卡描述与启动记录一致"
+        pnp_up = pnp.upper()
+        desc_l = desc.lower()
+        if pnp_up.startswith("SWD\\WINTUN\\"):
+            return True, "Wintun 虚拟设备（SWD\\Wintun）"
+        if any(k in desc_l for k in ("sing-tun", "sing-box", "wintun")) and "tun" in desc_l.replace(" ", ""):
+            return True, f"描述匹配 TUN 引擎：{desc}"
+        return False, f"无法确认网卡归属（desc={desc or '未知'}, pnp={pnp or '未知'}）"
+
+    def _disable_stale_adapter(self, iface):
+        """尝试禁用残留网卡并验证真实状态；返回 (是否安全(absent/disabled), 说明, 状态)。"""
+        info = self._adapter_snapshot(iface)
+        if info["status"] == "absent":
+            return True, "网卡不存在", "absent"
+        if info["status"] == "disabled":
+            return True, "网卡已处于禁用状态（设备仍在）", "disabled"
+        if info["status"] == "unknown":
+            return False, "无法确认网卡状态，拒绝禁用：" + (info.get("detail") or "查询失败"), "unknown"
+        ours, why = self._adapter_is_ours(iface, info)
+        if not ours:
+            return False, f"网卡 {iface} 仍启用但身份不匹配/无法确认：{why}；拒绝禁用", "enabled"
+        fn = getattr(self.probe, "disable_adapter", None)
+        if not fn:
+            return False, "当前环境不支持禁用网卡", "enabled"
+        try:
+            ok_cmd, detail = fn(iface)
+        except Exception as e:  # noqa: BLE001
+            return False, f"禁用网卡命令异常：{type(e).__name__}: {e}", "enabled"
+        for _ in range(20):
+            info2 = self._adapter_snapshot(iface)
+            st2 = info2["status"]
+            if st2 == "absent":
+                return True, f"已禁用残留网卡 {iface} 且设备已消失（{detail}）", "absent"
+            if st2 == "disabled":
+                return True, f"已禁用残留网卡 {iface}（设备仍在但已禁用，按安全回落处理；{detail}）", "disabled"
+            if st2 == "unknown":
+                return False, f"禁用命令执行后无法确认网卡状态：{info2.get('detail') or '查询失败'}", "unknown"
+            if not ok_cmd:
+                return False, (f"禁用残留网卡失败（{detail}）；请手动执行 "
+                               f"netsh interface set interface name={iface} admin=disable"), "enabled"
+            time.sleep(0.3)
+        return False, (f"禁用命令返回成功，但网卡 {iface} 仍处于启用状态（未确认禁用生效）；请手动执行 "
+                       f"netsh interface set interface name={iface} admin=disable"), "enabled"
+
+    def _cleanup_adapter_and_verify(self, iface, before4, before6, require_v6=True, wait_secs=12):
+        """引擎确认终止后的统一收尾：等自然销毁 → 必要时核对归属后禁用 → 校验状态/路由/默认路由。
+
+        返回 (problems, adapter_state, routes_now)。
         """
         problems = []
-        # TUN 自己加的路由必须已经消失（网卡还在才查；网卡没了 Windows 会随接口删路由，
-        # 而 -InterfaceAlias 对不存在的接口会报错——那不代表「读不到」）。
-        if not gone:
+        try:
+            gone, secs, last = self.probe.wait_adapter(iface, False, timeout=wait_secs)
+        except Exception as e:  # noqa: BLE001
+            gone, secs, last = False, 0.0, f"probe-error: {type(e).__name__}: {e}"
+        info = self._adapter_snapshot(iface)
+        adapter_state = info["status"]
+        if adapter_state == "absent":
+            pass
+        elif adapter_state == "disabled":
+            pass
+        elif adapter_state == "unknown":
+            problems.append(f"无法确认网卡 {iface} 状态：{info.get('detail') or '查询失败'}")
+        else:  # enabled 残留
+            ok_dis, ddetail, dstate = self._disable_stale_adapter(iface)
+            adapter_state = dstate
+            if not ok_dis:
+                problems.append(ddetail)
+        probs2, routes_now, _now6 = self._verify_routes_restored(
+            iface, adapter_state, before4, before6, require_v6=require_v6)
+        problems += probs2
+        return problems, adapter_state, routes_now
+
+    def _verify_routes_restored(self, iface, adapter_state, before4, before6, require_v6=True):
+        """核对网卡残留路由与 IPv4/IPv6 默认路由（网关+接口+metric）。
+
+        adapter_state: absent / enabled / disabled / unknown。
+        网卡已禁用但设备仍在时仍要检查残留路由；探针读不到一律当作未知。
+        """
+        problems = []
+        if adapter_state != "absent":
             try:
                 left = self.probe.routes_on_interface(iface)
             except Exception:
@@ -583,18 +803,21 @@ class TunManager:
             now6 = self.probe.default_routes(6)
         except Exception:
             now6 = None
-        if now6 is None:
-            problems.append("读不到 IPv6 默认路由（未知），无法确认 IPv6 已恢复")
-        elif before6 is None:
-            problems.append("缺少启用前 IPv6 默认路由快照，无法确认 IPv6 默认路由已恢复")
-        elif sorted(_route_key(r) for r in before6) != sorted(_route_key(r) for r in now6):
-            problems.append("IPv6 默认路由与启用前不一致（启用前 "
-                            f"{_fmt_routes(before6)}，现在 {_fmt_routes(now6)}）")
+        if require_v6:
+            if now6 is None:
+                problems.append("读不到 IPv6 默认路由（未知），无法确认 IPv6 已恢复")
+            elif before6 is None:
+                problems.append("缺少启用前 IPv6 默认路由快照，无法确认 IPv6 默认路由已恢复")
+            elif sorted(_route_key(r) for r in before6) != sorted(_route_key(r) for r in now6):
+                problems.append("IPv6 默认路由与启用前不一致（启用前 "
+                                f"{_fmt_routes(before6)}，现在 {_fmt_routes(now6)}）")
         return problems, now4, now6
 
     def stop(self, reason="用户关闭"):
         """停引擎 + 校验网卡/路由回收。回收不完整就如实报degraded，不宣称「已关闭」。"""
-        if self.st.get("state") == "off" and not _proc_alive(self.st.get("pid")):
+        pid0 = self.st.get("pid")
+        st0 = _identity_status(_proc_identity(pid0)) if pid0 else STATUS_EXITED
+        if self.st.get("state") == "off" and st0 == STATUS_EXITED:
             return {"ok": True, "state": "off", "already": True}
         with self._lifecycle_lock:
             iface = self.st.get("interface") or cb.DEFAULT_IFACE
@@ -605,29 +828,31 @@ class TunManager:
             kill_ok = bool(killed.get("ok"))
             self._step("kill_engine", kill_ok, json.dumps(killed, ensure_ascii=False))
             problems = []
-            secs, last = 0.0, ""
+            adapter_state = "unknown"
+            routes_now = None
             if kill_ok:
-                gone, secs, last = self.probe.wait_adapter(iface, False, timeout=12)
-                if not gone:
-                    gone, detail = self._disable_stale_adapter(iface)
-                    self._step("adapter_disable", gone, detail)
+                problems, adapter_state, routes_now = self._cleanup_adapter_and_verify(
+                    iface, self.st.get("routes_before"), self.st.get("routes_before_v6"),
+                    bool(self.st.get("ipv6_managed", True)), wait_secs=12)
+                self._step("adapter_cleanup", adapter_state in ("absent", "disabled"),
+                           f"state={adapter_state}")
             else:
-                # 进程没确认终止就别去禁用网卡：网卡还归它管，禁掉只会让它的流量全断。
-                gone = not self.probe.adapter_exists(iface)
+                info = self._adapter_snapshot(iface)
+                adapter_state = info["status"]
                 problems.append(
                     f"引擎进程未能终止（pid={killed.get('pid') or self.st.get('pid')}）："
                     f"{killed.get('detail') or '原因未知'}；"
                     f"它可能仍在接管流量，请先处理该进程后重试关闭；"
                     f"在此之前不要假定网络已恢复")
-            self._step("adapter_gone", gone, f"{secs}s status={last or '无'}")
-            if not gone:
-                problems.append(f"网卡 {iface} 仍在：引擎异常退出后驱动可能未卸载，"
-                                f"请手动执行`netsh interface show interface name={iface}`查看，"
-                                f"必要时重启一次系统；在此之前不要假定流量已恢复直连")
-            before4 = self.st.get("routes_before")
-            before6 = self.st.get("routes_before_v6")
-            probs2, routes_now, _now6 = self._verify_routes_restored(iface, gone, before4, before6)
-            problems += probs2
+                if adapter_state == "enabled":
+                    problems.append(f"网卡 {iface} 仍处于启用状态（进程未确认终止，未执行禁用）")
+                elif adapter_state == "unknown":
+                    problems.append(f"无法确认网卡 {iface} 状态：{info.get('detail') or '查询失败'}")
+                probs2, routes_now, _now6 = self._verify_routes_restored(
+                    iface, adapter_state, self.st.get("routes_before"),
+                    self.st.get("routes_before_v6"), bool(self.st.get("ipv6_managed", True)))
+                problems += probs2
+                self._step("adapter_cleanup", False, f"state={adapter_state}")
             ok = not problems
             self.st.update({
                 "state": "off" if ok else "degraded",
@@ -636,14 +861,16 @@ class TunManager:
                 "last_error": "；".join(problems),
                 "routes_after": routes_now if routes_now is not None else [],
             })
+            if ok:
+                self.st["adapter_identity"] = None
             self._save()
             if ok:
-                self.log(f"TUN已关闭：网卡回收 {secs}s，默认路由与启用前一致")
+                self.log(f"TUN已关闭：网卡状态={adapter_state}，默认路由与启用前一致")
             else:
                 self.log("TUN关闭不完整：" + "；".join(problems))
             return {"ok": ok, "state": self.st["state"], "problems": problems,
-                    "routes_before": before4, "routes_now": routes_now,
-                    "adapter_gone_secs": secs, "killed": killed}
+                    "routes_before": self.st.get("routes_before"), "routes_now": routes_now,
+                    "adapter_state": adapter_state, "killed": killed}
 
     # ---------------------------------------------------------------- 出口热切换
 
@@ -668,7 +895,11 @@ class TunManager:
             return {"ok": False, "error": "TUN未运行，无需切换出口"}
         # 状态说 running 还不够：进程可能已经没了（或被别的实例顶掉），
         # 这时去 9091 改 selector 会改到别人的引擎上（单测里真踩到过）。
-        if self.st.get("pid") and not _proc_alive(self.st.get("pid")):
+        pid_chk = self.st.get("pid")
+        pstat = _identity_status(_proc_identity(pid_chk)) if pid_chk else STATUS_EXITED
+        if pstat == STATUS_UNKNOWN:
+            return {"ok": False, "error": "TUN引擎进程状态无法确认，先重新启用或处理该进程再切换出口"}
+        if pstat == STATUS_EXITED:
             return {"ok": False, "error": "TUN引擎进程已不存在，先重新启用再切换出口"}
         tag = cb.selector_tag(kind)
         cur = (self.st.get("outlet") or {}).get("type")
@@ -716,28 +947,38 @@ class TunManager:
     def status(self, ctx=None):
         """面板用状态：把「状态文件」「进程事实」「网卡事实」三者摆在一起。"""
         pid = self.st.get("pid")
-        alive = _proc_alive(pid) if pid else False
+        info = _proc_identity(pid) if pid else {"status": STATUS_EXITED}
+        pstat = _identity_status(info)
+        alive = pstat == STATUS_RUNNING
         iface = self.st.get("interface") or ""
-        adapter = self.probe.adapter_exists(iface) if iface else False
+        ainfo = self._adapter_snapshot(iface) if iface else {"status": "absent", "detail": ""}
+        astate = ainfo["status"]
+        adapter = astate != "absent"
         routes_now = self.probe.default_v4_routes()
         st = self.st.get("state")
-        if st in ("running", "stopping") and not alive:
-            # 引擎进程已经不在，接管事实上结束了。这里不要把它显示成「上次未完整退出」
-            # （那会让人以为要手动收拾），而是如实报 off，并在后台把残留收拾掉。
-            # 注意不包括 starting：启动中 pid 还没写/刚写，由 start() 自己处理失败，
-            # 在这里触发后台复位会跟启动并发写乱状态。
+        warnings = list(self.st.get("warnings") or [])
+        if st in ("running", "stopping") and pstat == STATUS_EXITED:
+            # 引擎进程已经不在，接管事实上结束了：如实报 off 并在后台收拾残留。
             self._schedule_reset("引擎进程已退出")
             st = "off"
-        warnings = list(self.st.get("warnings") or [])
+        elif st in ("starting", "running", "stopping") and pstat == STATUS_UNKNOWN:
+            warnings.append("引擎进程状态无法确认：" + (info.get("error") or "查询失败"))
         if st == "degraded":
             warnings.append("上次未正常退出：" + (self.st.get("last_error") or "引擎进程已不存在"))
-        if adapter and st in ("off", "error"):
-            warnings.append(f"网卡 {iface} 仍存在（残留），需要确认后再启用")
+        if astate == "enabled" and st in ("off", "error"):
+            warnings.append(f"网卡 {iface} 仍处于启用状态（残留），需要确认后再启用")
+        elif astate == "unknown" and st in ("off", "error"):
+            warnings.append(f"无法确认网卡 {iface} 状态：{ainfo.get('detail') or '查询失败'}")
         return {
             "state": st, "running": bool(alive and st == "running"),
-            "pid": pid if alive else None, "interface": iface,
+            "pid": pid if (alive or pstat == STATUS_UNKNOWN) else None,
+            "process_status": pstat,
+            "process_error": info.get("error") or "",
+            "interface": iface,
             "address": self.st.get("address") or "",
             "adapter_present": adapter,
+            "adapter_state": astate,
+            "adapter_detail": ainfo.get("detail") or "",
             "api": self.st.get("api") or "",
             "engine_exe": self.st.get("engine_exe") or "",
             "engine_version": self.st.get("engine_version") or "",
@@ -758,6 +999,7 @@ class TunManager:
             "dns_before": self.st.get("dns_before") or [],
             "active_adapter": self.st.get("active_adapter") or "",
             "history": (self.st.get("history") or [])[-6:],
+            "attempts": (self.st.get("attempts") or [])[-4:],
         }
 
     def _schedule_reset(self, reason):
@@ -773,7 +1015,9 @@ class TunManager:
                 with self._lifecycle_lock:
                     cur = self.st.get("state")
                     pid = self.st.get("pid")
-                    if cur == "starting" or (pid and _proc_alive(pid)):
+                    if cur == "starting":
+                        return
+                    if pid and _identity_status(_proc_identity(pid)) != STATUS_EXITED:
                         return
                     self.reset_state(reason)
             except Exception as e:  # noqa: BLE001
@@ -784,30 +1028,16 @@ class TunManager:
 
         threading.Thread(target=run, name="tun-reset", daemon=True).start()
 
-    def _disable_stale_adapter(self, iface):
-        """尝试把残留网卡禁掉；返回 (是否已消失, 说明)。"""
-        if not self.probe.adapter_exists(iface):
-            return True, "网卡不存在"
-        fn = getattr(self.probe, "disable_adapter", None)
-        if not fn:
-            return False, "当前环境不支持禁用网卡"
-        ok, detail = fn(iface)
-        gone, _secs, _last = self.probe.wait_adapter(iface, False, timeout=8)
-        if gone:
-            return True, f"已禁用残留网卡 {iface}（{detail}）"
-        return False, (f"禁用残留网卡失败（{detail}）；请手动执行 "
-                       f"netsh interface set interface name={iface} admin=disable")
-
     def reset_state(self, reason="复位"):
         """把「上次没退干净」的现场收拾成可再次启用的 off。
 
         与 stop() 共用同一套安全标准：
-        1) 先按「映像+创建时间」核对并终止引擎；身份无法确认或终止失败时，
+        1) 先按「映像+创建时间」核对并终止引擎；身份/状态未知或终止失败时，
            绝不去禁用它正在用的网卡；
-        2) 进程确认终止后才尝试禁用残留网卡；
-        3) 检查网卡残留路由 + 完整比对启用前后 IPv4/IPv6 默认路由（网关/接口/metric）；
+        2) 进程确认终止后才尝试清理残留网卡（必要时先核对归属再禁用）；
+        3) 检查网卡状态/残留路由 + 完整比对启用前后 IPv4/IPv6 默认路由；
         4) 探针读不到视为未知；只有全部确认通过才写 state=off / clean_exit=True，
-           否则保留 PID、现场数据与错误信息，进入 degraded。
+           否则保留 PID/现场数据与错误信息，进入 degraded。
         """
         with self._lifecycle_lock:
             iface = self.st.get("interface") or cb.DEFAULT_IFACE
@@ -815,25 +1045,39 @@ class TunManager:
             killed = self._stop_proc()
             kill_ok = bool(killed.get("ok"))
             self._step("reset_kill", kill_ok, json.dumps(killed, ensure_ascii=False))
+            adapter_state = "unknown"
+            routes = None
+            adapter_detail = ""
             if not kill_ok:
                 problems.append(
                     f"引擎进程未能终止（pid={killed.get('pid') or self.st.get('pid')}）："
                     f"{killed.get('detail') or '原因未知'}")
-            detail = ""
             if kill_ok:
-                gone, detail = self._disable_stale_adapter(iface)
-                self._step("reset_adapter", gone, detail)
-                if not gone:
-                    problems.append(detail)
+                problems2, adapter_state, routes = self._cleanup_adapter_and_verify(
+                    iface, self.st.get("routes_before"), self.st.get("routes_before_v6"),
+                    bool(self.st.get("ipv6_managed", True)), wait_secs=8)
+                problems += problems2
+                adapter_detail = adapter_state
+                self._step("reset_adapter", adapter_state in ("absent", "disabled"),
+                           f"state={adapter_state}")
             else:
-                # 进程未确认终止：禁止禁用网卡（那会断掉一个可能仍在工作的引擎的网卡）
-                gone = not self.probe.adapter_exists(iface)
-                detail = "网卡不存在" if gone else "进程未确认终止，跳过禁用网卡"
-                self._step("reset_adapter", gone, detail)
-            before4 = self.st.get("routes_before")
-            before6 = self.st.get("routes_before_v6")
-            probs2, routes, _now6 = self._verify_routes_restored(iface, gone, before4, before6)
-            problems += probs2
+                # 进程未确认终止：禁止禁用网卡；只读查询状态并核对路由以如实报告
+                info = self._adapter_snapshot(iface)
+                adapter_state = info["status"]
+                if adapter_state == "absent":
+                    adapter_detail = "网卡不存在"
+                elif adapter_state in ("enabled", "disabled"):
+                    adapter_detail = "进程未确认终止，跳过禁用网卡"
+                    if adapter_state == "enabled":
+                        problems.append(f"网卡 {iface} 仍处于启用状态（进程未确认终止，禁止禁用）")
+                else:
+                    adapter_detail = "无法确认网卡状态：" + (info.get("detail") or "查询失败")
+                    problems.append(f"无法确认网卡 {iface} 状态：{info.get('detail') or '查询失败'}")
+                self._step("reset_adapter", False, adapter_detail)
+                probs2, routes, _now6 = self._verify_routes_restored(
+                    iface, adapter_state, self.st.get("routes_before"),
+                    self.st.get("routes_before_v6"), bool(self.st.get("ipv6_managed", True)))
+                problems += probs2
             ok = not problems
             self.st.update({
                 "state": "off" if ok else "degraded",
@@ -843,31 +1087,39 @@ class TunManager:
                 "routes_after": routes if routes is not None else [],
                 "last_error": "" if ok else "；".join(problems),
             })
+            if ok:
+                self.st["adapter_identity"] = None
             self._save()
             self.log(f"复位（{reason}）：{'已回到 off' if ok else '仍不干净：' + self.st['last_error']}")
             return {"ok": ok, "state": self.st["state"], "problems": problems,
-                    "adapter": detail, "routes_now": routes, "killed": killed}
+                    "adapter": adapter_detail, "adapter_state": adapter_state,
+                    "routes_now": routes, "killed": killed}
 
     def recover(self):
         """面板启动时调用：判断上次是不是「引擎还在但面板没了」/「引擎死了但网卡还在」。
 
-        引擎还活着就接管其状态（不动它）；已经不在才走 reset_state 自动收拾：
-        核对进程身份 → 必要时禁掉残留网卡 → 核对残留路由与默认路由。
+        引擎还活着就接管其状态（不动它）；状态未知时保留现场不自动清理；
+        确认已退出才走 reset_state 收拾（核对归属后才禁网卡、核对路由与默认路由）。
         """
         with self._lifecycle_lock:
             st = self.st.get("state")
             pid = self.st.get("pid")
-            alive = _proc_alive(pid) if pid else False
-            iface = self.st.get("interface") or cb.DEFAULT_IFACE
-            if st in ("starting", "running", "stopping") and alive:
+            info = _proc_identity(pid) if pid else {"status": STATUS_EXITED}
+            pstat = _identity_status(info)
+            if pstat == STATUS_UNKNOWN:
+                msg = (f"上次TUN引擎进程 pid={pid} 状态无法确认：{info.get('error') or '查询失败'}；"
+                       f"保留现场，不自动清理，请人工确认该进程")
+                self.log(msg)
+                return {"state": st, "adopted": False, "problems": [msg], "detail": msg}
+            if st in ("starting", "running", "stopping") and pstat == STATUS_RUNNING:
                 self.log(f"上次会话留下仍在运行的TUN引擎pid={pid}，面板接管其状态")
                 return {"state": st, "adopted": True, "pid": pid}
-            if st in ("starting", "running", "stopping") and not alive:
+            if st in ("starting", "running", "stopping") and pstat == STATUS_EXITED:
                 r = self.reset_state("上次未完整退出")
                 return {"state": r["state"], "adopted": False, "problems": r["problems"],
                         "detail": "；".join(r["problems"]) if r["problems"] else "已自动复位为 off",
                         "reset": r}
-            if st in ("degraded", "error") and not alive:
+            if st in ("degraded", "error") and pstat == STATUS_EXITED:
                 r = self.reset_state("上次失败或残留")
                 return {"state": r["state"], "adopted": False, "problems": r["problems"],
                         "detail": "；".join(r["problems"]) if r["problems"] else "已自动复位为 off",

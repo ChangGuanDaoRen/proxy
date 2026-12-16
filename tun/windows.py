@@ -145,18 +145,78 @@ def wintun_service_state():
 
 
 def tun_adapters():
-    """列出名字像TUN的网卡（用于残留检查，只读）。"""
+    """列出名字像TUN的网卡（用于残留检查，只读）。含管理状态与设备身份辅助归属判断。"""
     rc, out = powershell(
-        "Get-NetAdapter | Where-Object {$_.InterfaceDescription -match 'Wintun|sing-box|TUN'} "
-        "| ForEach-Object {$_.Name + '|' + $_.Status + '|' + $_.InterfaceDescription}")
+        "Get-NetAdapter -IncludeHidden | Where-Object {$_.InterfaceDescription -match 'Wintun|sing-box|TUN'} "
+        "| ForEach-Object {$_.Name + '|' + $_.Status + '|' + $_.InterfaceDescription + '|' + "
+        "$_.AdminStatus + '|' + [string]$_.PnpDeviceID}")
     items = []
     if rc != 0:
         return items
     for line in out.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) == 3 and parts[0]:
-            items.append({"name": parts[0], "status": parts[1], "desc": parts[2]})
+        parts = [x.strip() for x in line.strip().split("|")]
+        if len(parts) >= 3 and parts[0]:
+            items.append({"name": parts[0], "status": parts[1], "desc": parts[2],
+                          "admin_status": parts[3] if len(parts) > 3 else "",
+                          "pnp": parts[4] if len(parts) > 4 else ""})
     return items
+
+
+def adapter_details(name):
+    """查询网卡真实状态：absent / enabled / disabled / unknown。
+
+    用 Get-NetAdapter 的结构化字段（Status / AdminStatus / InterfaceDescription /
+    PnpDeviceID），不解析本地化的 netsh 文本。查询失败或无法归类返回 unknown，
+    调用方不得把 unknown 当作 absent 或 disabled。
+    """
+    q = _ps_single_quote(name)
+    if q is None:
+        return {"status": "unknown", "name": str(name or ""), "desc": "", "pnp": "",
+                "admin_status": "", "link_status": "",
+                "detail": "网卡名不安全或为空，拒绝查询"}
+    script = (
+        "try { $a = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop "
+        "| Where-Object { $_.Name -eq " + q + " }); "
+        "if ($a.Count -eq 0) { 'ABSENT' } else { $x = $a[0]; "
+        "'OK|' + $x.Name + '|' + $x.Status + '|' + $x.AdminStatus + '|' + "
+        "$x.InterfaceDescription + '|' + [string]$x.PnpDeviceID } } "
+        "catch { 'ERROR|' + $_.Exception.Message }"
+    )
+    rc, out = powershell(script, timeout=20)
+    if rc != 0:
+        return {"status": "unknown", "name": name, "desc": "", "pnp": "",
+                "admin_status": "", "link_status": "",
+                "detail": "Get-NetAdapter 查询失败：" + ((out.strip() or f"powershell rc={rc}")[:200])}
+    line = ""
+    for ln in out.splitlines():
+        t = ln.strip()
+        if t == "ABSENT" or t.startswith("OK|") or t.startswith("ERROR|"):
+            line = t
+            break
+    if line == "ABSENT":
+        return {"status": "absent", "name": name, "desc": "", "pnp": "",
+                "admin_status": "", "link_status": "",
+                "detail": "Get-NetAdapter 未找到该网卡"}
+    if line.startswith("OK|"):
+        parts = line.split("|")
+        if len(parts) >= 6:
+            _ok, nm, link_s, admin_s, desc, pnp = parts[:6]
+            low_s = link_s.strip().lower()
+            low_a = admin_s.strip().lower()
+            if low_a == "down" or "disabled" in low_s:
+                state = "disabled"
+            elif low_a == "up":
+                state = "enabled"
+            else:
+                state = "unknown"
+            return {"status": state, "name": nm.strip(), "desc": desc.strip(),
+                    "pnp": pnp.strip(), "admin_status": admin_s.strip(),
+                    "link_status": link_s.strip(),
+                    "detail": f"Status={link_s.strip()} AdminStatus={admin_s.strip()}"}
+    detail = (line or out.strip() or "无输出")[:200]
+    return {"status": "unknown", "name": name, "desc": "", "pnp": "",
+            "admin_status": "", "link_status": "",
+            "detail": "Get-NetAdapter 查询失败：" + detail}
 
 
 _ROUTE_LINE = re.compile(r"^\s*(0\.0\.0\.0)\s+(0\.0\.0\.0)\s+(\S+)\s+(\S+)\s+(\d+)\s*$")

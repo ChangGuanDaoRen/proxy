@@ -33,6 +33,9 @@ class Probe:
         self.wintun = "/fake/wintun.dll" if wintun else ""
         self.listening = set(listening)
         self.adapter = adapter
+        self.adapter_disabled = False
+        self.adapter_desc = "sing-tun Tunnel"
+        self.adapter_pnp = r"SWD\Wintun\{FAKE-ADAPTER}"
         self.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 45}]
         self.routes_v6 = [{"gateway": "fe80::1", "interface": "WLAN", "metric": 256}]
         self.tun_routes = [{"prefix": "0.0.0.0/1", "next_hop": "172.19.0.2"}]
@@ -54,10 +57,23 @@ class Probe:
     def adapter_has_address(self, name, address):
         return self.adapter
 
+    def adapter_details(self, name):
+        if not self.adapter:
+            return {"status": "absent", "name": name, "desc": "", "pnp": "",
+                    "admin_status": "", "link_status": "", "detail": "fake absent"}
+        dis = bool(getattr(self, "adapter_disabled", False))
+        return {"status": "disabled" if dis else "enabled", "name": name,
+                "desc": getattr(self, "adapter_desc", "sing-tun Tunnel"),
+                "pnp": getattr(self, "adapter_pnp", r"SWD\Wintun\{FAKE-ADAPTER}"),
+                "admin_status": "Down" if dis else "Up",
+                "link_status": "Disabled" if dis else "Up",
+                "detail": "fake disabled" if dis else "fake enabled"}
+
     def wait_adapter(self, name, want_up=True, address="", timeout=12.0):
         if want_up:
-            return self.adapter, 0.1, ("up" if self.adapter else "")
-        return not self.adapter, 0.1, ("" if not self.adapter else "exists")
+            up = self.adapter and not self.adapter_disabled
+            return up, 0.1, ("up" if up else ("disabled" if self.adapter else ""))
+        return not self.adapter, 0.1, ("exists" if self.adapter else "")
 
     def default_v4_routes(self):
         return list(self.routes)
@@ -81,7 +97,12 @@ class Probe:
         self.disabled.append(name)
         if self.disable_fails:
             return False, "拒绝访问"
-        self.adapter = False
+        if getattr(self, "disable_keeps_device", False):
+            self.adapter_disabled = True
+            self.adapter = True
+        else:
+            self.adapter = False
+            self.adapter_disabled = False
         return True, "ok"
 
 
@@ -420,7 +441,12 @@ class TestPreflightWhileRunning(CoreHarness):
         m.st = {"state": "running", "pid": 4242, "interface_name": "proxy-tun"}
         self.probe.listening = {9091}
         self.probe.adapter = True
-        with mock.patch.object(manager_mod, "_proc_alive", lambda pid: int(pid) == 4242):
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               side_effect=lambda pid: {"status": "running" if int(pid) == 4242 else "exited",
+                                                        "alive": int(pid) == 4242,
+                                                        "exe": "sing-box.exe",
+                                                        "created": 123 if int(pid) == 4242 else None,
+                                                        "winerror": 0, "error": ""}):
             r = m.preflight_static({
                 "tun": {"api_port": 9091, "interface_name": "proxy-tun", "address": "172.19.0.1/30"},
                 "engine": {"exe": "", "work_dir": ""},
@@ -667,8 +693,13 @@ class TestCoreStopTransactions(CoreHarness):
 
     KEXE = r"C:\fake\sing-box.exe"
 
+    @staticmethod
+    def _ident(exe="", status="exited", created=None, error=""):
+        return {"status": status, "alive": status == "running", "exe": exe,
+                "created": created, "winerror": 0, "error": error}
+
     def _prep(self, c, browsers=None):
-        c.st.update({"kernel_pid": 4321, "kernel_exe": self.KEXE,
+        c.st.update({"kernel_pid": 4321, "kernel_exe": self.KEXE, "kernel_created": 111,
                      "kernel_preset": "singbox", "protocol": "mixed",
                      "run_copy": str(core.RUN / "run-keep.json"),
                      "browser_pids": browsers or [], "clean_exit": False,
@@ -685,7 +716,8 @@ class TestCoreStopTransactions(CoreHarness):
         c._save_state()
         c._write_proxy_fields_exact = lambda f: (_ for _ in ()).throw(OSError("拒绝访问"))
         calls = []
-        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 111)), \
                 mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
             r = self._real_stop(c)
         self.assertFalse(r["ok"])
@@ -700,22 +732,23 @@ class TestCoreStopTransactions(CoreHarness):
 
     def test_browser_kill_failure_aborts_before_kernel_kill(self):
         c = self.make()
-        b = {"pid": 5555, "obj_id": "A", "name": "浏览器A", "exe": r"C:\fake\chrome.exe"}
+        b = {"pid": 5555, "obj_id": "A", "name": "浏览器A", "exe": r"C:\fake\chrome.exe",
+             "created": 222}
         self._prep(c, [b])
         calls = []
 
-        def proc_info(pid):
+        def proc_identity(pid):
             if int(pid) == 5555:
-                return (r"C:\fake\chrome.exe", True)
+                return self._ident(r"C:\fake\chrome.exe", "running", 222)
             if int(pid) == 4321:
-                return (self.KEXE, True)
-            return (None, False)
+                return self._ident(self.KEXE, "running", 111)
+            return self._ident()
 
         def fake_run(cmd, **kw):
             calls.append(list(cmd))
             return mock.Mock(returncode=1, stdout=b"", stderr=b"denied")
 
-        with mock.patch.object(core, "proc_info", side_effect=proc_info), \
+        with mock.patch.object(core, "proc_identity", side_effect=proc_identity), \
                 mock.patch.object(core.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(core.time, "sleep", return_value=None):
             r = self._real_stop(c)
@@ -732,7 +765,8 @@ class TestCoreStopTransactions(CoreHarness):
     def test_kernel_still_alive_after_taskkill_keeps_record_and_copy(self):
         c = self.make()
         self._prep(c)
-        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 111)), \
                 mock.patch.object(core.subprocess, "run",
                                   return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")), \
                 mock.patch.object(core.time, "sleep", return_value=None):
@@ -749,7 +783,8 @@ class TestCoreStopTransactions(CoreHarness):
     def test_kernel_taskkill_nonzero_reported(self):
         c = self.make()
         self._prep(c)
-        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 111)), \
                 mock.patch.object(core.subprocess, "run",
                                   return_value=mock.Mock(returncode=5, stdout=b"", stderr=b"denied")), \
                 mock.patch.object(core.time, "sleep", return_value=None):
@@ -764,8 +799,9 @@ class TestCoreStopTransactions(CoreHarness):
         c = self.make()
         self._prep(c)
         calls = []
-        with mock.patch.object(core, "proc_info",
-                               return_value=(r"C:\Windows\System32\notepad.exe", True)), \
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(r"C:\Windows\System32\notepad.exe",
+                                                        "running", 999)), \
                 mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
             r = self._real_stop(c)
         self.assertFalse(r["ok"])
@@ -776,7 +812,8 @@ class TestCoreStopTransactions(CoreHarness):
     def test_kernel_taskkill_exception_reported(self):
         c = self.make()
         self._prep(c)
-        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 111)), \
                 mock.patch.object(core.subprocess, "run", side_effect=OSError("boom")), \
                 mock.patch.object(core.time, "sleep", return_value=None):
             r = self._real_stop(c)
@@ -791,17 +828,17 @@ class TestCoreStopTransactions(CoreHarness):
         alive = {"kernel": True}
         calls = []
 
-        def proc_info(pid):
+        def proc_identity(pid):
             if int(pid) == 4321:
-                return (self.KEXE, alive["kernel"])
-            return (None, False)
+                return self._ident(self.KEXE, "running" if alive["kernel"] else "exited", 111)
+            return self._ident()
 
         def fake_run(cmd, **kw):
             calls.append(list(cmd))
             alive["kernel"] = False
             return mock.Mock(returncode=0, stdout=b"", stderr=b"")
 
-        with mock.patch.object(core, "proc_info", side_effect=proc_info), \
+        with mock.patch.object(core, "proc_identity", side_effect=proc_identity), \
                 mock.patch.object(core.subprocess, "run", side_effect=fake_run):
             r = self._real_stop(c)
         self.assertTrue(r["ok"], r.get("error"))
@@ -809,22 +846,24 @@ class TestCoreStopTransactions(CoreHarness):
         self.assertTrue(c.st.get("clean_exit"))
         self.assertIsNone(c.st.get("kernel_pid"))
         self.assertEqual(c.st.get("kernel_exe"), "")
+        self.assertIsNone(c.st.get("kernel_created"))
         self.assertEqual(c.st.get("run_copy"), "")
         self.assertFalse((core.RUN / "run-keep.json").exists())
 
     def test_browser_pid_reused_is_protected_and_dropped(self):
         c = self.make()
-        b = {"pid": 5555, "obj_id": "A", "name": "浏览器A", "exe": r"C:\fake\chrome.exe"}
+        b = {"pid": 5555, "obj_id": "A", "name": "浏览器A", "exe": r"C:\fake\chrome.exe",
+             "created": 222}
         self._prep(c, [b])
         alive = {"kernel": True}
         calls = []
 
-        def proc_info(pid):
+        def proc_identity(pid):
             if int(pid) == 5555:
-                return (r"C:\Windows\System32\notepad.exe", True)
+                return self._ident(r"C:\Windows\System32\notepad.exe", "running", 999)
             if int(pid) == 4321:
-                return (self.KEXE, alive["kernel"])
-            return (None, False)
+                return self._ident(self.KEXE, "running" if alive["kernel"] else "exited", 111)
+            return self._ident()
 
         def fake_run(cmd, **kw):
             calls.append(list(cmd))
@@ -833,7 +872,7 @@ class TestCoreStopTransactions(CoreHarness):
             alive["kernel"] = False
             return mock.Mock(returncode=0, stdout=b"", stderr=b"")
 
-        with mock.patch.object(core, "proc_info", side_effect=proc_info), \
+        with mock.patch.object(core, "proc_identity", side_effect=proc_identity), \
                 mock.patch.object(core.subprocess, "run", side_effect=fake_run):
             r = self._real_stop(c)
         self.assertTrue(r["ok"], r.get("error"))
@@ -841,10 +880,59 @@ class TestCoreStopTransactions(CoreHarness):
         self.assertEqual(c.st.get("browser_pids"), [])
         self.assertIsNone(c.st.get("kernel_pid"))
 
+    def test_same_exe_new_created_pid_reuse_never_taskkills(self):
+        c = self.make()
+        self._prep(c)
+        calls = []
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 222)), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(calls, [], "同一 EXE 的另一进程（创建时间不符）绝不能杀")
+        self.assertEqual(r["kill"]["status"], "identity_mismatch")
+        self.assertIn("创建时间", r["kill"]["detail"])
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertFalse(c.st.get("clean_exit"))
+
+    def test_kernel_unknown_status_no_kill_keeps_record(self):
+        c = self.make()
+        self._prep(c)
+        calls = []
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident("", "unknown", None,
+                                                        "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED）")), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["stage"], "kernel")
+        self.assertEqual(calls, [], "进程状态未知时不得 taskkill")
+        self.assertEqual(r["kill"]["status"], "unknown")
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertFalse(c.st.get("clean_exit"))
+
+    def test_legacy_missing_kernel_created_refuses_to_kill(self):
+        c = self.make()
+        self._prep(c)
+        c.st["kernel_created"] = None
+        c._save_state()
+        calls = []
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 111)), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(calls, [], "旧状态缺创建时间不能仅凭 EXE 路径就杀")
+        self.assertEqual(r["kill"]["status"], "unverified")
+        self.assertIn("创建时间", r["kill"]["detail"])
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertFalse(c.st.get("clean_exit"))
+
     def test_kill_owned_without_exe_record_refuses_to_kill(self):
         c = self.make()
-        c.st.update({"kernel_pid": 4321, "kernel_exe": ""})
-        with mock.patch.object(core, "proc_info", return_value=(self.KEXE, True)), \
+        c.st.update({"kernel_pid": 4321, "kernel_exe": "", "kernel_created": 111})
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 111)), \
                 mock.patch.object(core.subprocess, "run") as run_mock:
             res = c._kill_owned("kernel_pid", "kernel_exe", "内核")
         self.assertFalse(res["ok"])

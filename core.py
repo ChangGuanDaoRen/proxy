@@ -145,6 +145,8 @@ TUN_DEFAULTS = {
 }
 
 # 端口改写的纯函数在lib/ports.py（可单测），这里只做导入别名。
+from lib.procid import query_process, STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN  # noqa: E402
+
 from lib.ports import (  # noqa: E402
     YAML_PORT_RE,
     JSON_TOP_PORT_KEYS,
@@ -210,22 +212,23 @@ def _write_json_atomic(path: Path, obj):
         ) from last
 
 
+def proc_identity(pid):
+    """结构化进程身份查询（与 tun/manager.py 共用 lib.procid 的同一语义）。
+
+    返回 {status: running/exited/unknown, alive, exe, created, winerror, error}。
+    OpenProcess 拒绝访问、GetExitCodeProcess 失败等一律 unknown，不得当作已退出。
+    """
+    return query_process(pid)
+
+
 def proc_info(pid):
-    """返回 (exe路径, 是否存活)。借鉴agent-control的QueryFullProcessImageNameW写法。"""
-    k32 = ctypes.windll.kernel32
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-    if not h:
-        return None, False
-    try:
-        buf = ctypes.create_unicode_buffer(32768)
-        size = wintypes.DWORD(32768)
-        ok = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
-        exe = buf.value if ok else None
-        code = wintypes.DWORD(0)
-        alive = bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == STILL_ACTIVE
-        return exe, alive
-    finally:
-        k32.CloseHandle(h)
+    """兼容旧接口 (exe路径, 是否存活)。
+
+    alive 只在确认 running 时为 True；unknown 返回 False 但调用方不得据此
+    做终止/清理决策，关键路径请用 proc_identity() 区分 exited 与 unknown。
+    """
+    info = proc_identity(pid)
+    return info.get("exe"), info.get("status") == STATUS_RUNNING
 
 
 def should_revive(st, kalive):
@@ -467,8 +470,14 @@ class Core:
         # 还原系统代理 + 代理对象切回「关闭」，并把失败原因写进日志。
         # 内核作为孤儿仍存活时不碰，那种情况 _migrate_proxy_objects() 刚按active_objects重建过作用域。
         kpid = self.st.get("kernel_pid")
-        kalive = bool(kpid) and proc_info(kpid)[1]
-        if should_revive(self.st, kalive):
+        kinfo = proc_identity(kpid) if kpid else {"status": STATUS_EXITED}
+        kstat = kinfo.get("status") or STATUS_UNKNOWN
+        kalive = bool(kpid) and kstat == STATUS_RUNNING
+        if kpid and kstat == STATUS_UNKNOWN:
+            # 未知不等于已退出：保留 state 现场，不自动起回也不清理
+            self.log(f"上次内核进程 pid={kpid} 状态无法确认"
+                     f"（{kinfo.get('error') or '查询失败'}）：保留现场，不自动起回内核")
+        elif should_revive(self.st, kalive):
             why = ""
             preset = str(self.st.get("kernel_preset") or "").strip()
             if not preset:
@@ -655,7 +664,8 @@ class Core:
 
     def _load_state(self):
         base = {
-            "kernel_pid": None, "kernel_exe": "", "kernel_cmd": [], "kernel_preset": "",
+            "kernel_pid": None, "kernel_exe": "", "kernel_created": None,
+            "kernel_cmd": [], "kernel_preset": "",
             "browser_pid": None, "browser_exe": "",
             "run_copy": "", "started_at": "", "config_source": "", "config_sha256": "",
             "port_changes": [], "port_warning": "",
@@ -689,6 +699,25 @@ class Core:
             st = {}
         if not isinstance(st.get("kernel_pid"), (int, type(None))):
             st["kernel_pid"] = None
+        kc = st.get("kernel_created")
+        if kc is not None:
+            try:
+                st["kernel_created"] = int(kc)
+            except (TypeError, ValueError):
+                st["kernel_created"] = None
+        else:
+            st["kernel_created"] = None
+        if isinstance(st.get("browser_pids"), list):
+            for b in st["browser_pids"]:
+                if isinstance(b, dict):
+                    bc = b.get("created")
+                    if bc is not None:
+                        try:
+                            b["created"] = int(bc)
+                        except (TypeError, ValueError):
+                            b["created"] = None
+                    else:
+                        b["created"] = None
         for key in ("run_copy", "started_at", "config_source", "config_sha256", "port_warning"):
             if not isinstance(st.get(key), str):
                 st[key] = ""
@@ -1400,29 +1429,58 @@ class Core:
 
     # ---------------------------------------------------------------- 启停
 
-    def _terminate_owned_process(self, pid, expect_exe, label):
+    def _terminate_owned_process(self, pid, expect_exe, label, expect_created=None):
         """只终止确实是本面板拉起的进程，返回结构化结果。
 
         status ∈ terminated / already_exited / identity_mismatch / unverified /
-                 still_running / failed。
-        规则：先查 PID 并核对映像；映像不匹配或无法确认身份时绝不 taskkill；
-        taskkill 后检查返回码并重新查询，只有确认原进程退出才算成功。
+                 unknown / still_running / failed。
+        规则：先查 PID 状态；unknown 不当作已退出也不终止；running 时必须同时核对
+        映像路径与创建时间（旧状态缺创建时间视为无法确认，不凭 EXE 路径就杀）；
+        映像不符或创建时间不符（PID 被同 EXE 或其他进程复用）绝不 taskkill；
+        taskkill 后重新查询，只有确认原进程退出才算成功。
         """
         if not pid:
             return {"ok": True, "status": "already_exited", "pid": None, "exe": "",
                     "rc": None, "detail": "无进程记录"}
-        exe, alive = proc_info(pid)
-        if not alive:
+        info = proc_identity(pid)
+        stat = info.get("status") or STATUS_UNKNOWN
+        exe = info.get("exe")
+        if stat == STATUS_EXITED:
             return {"ok": True, "status": "already_exited", "pid": pid, "exe": exe or "",
                     "rc": None, "detail": "进程已退出"}
+        if stat == STATUS_UNKNOWN:
+            detail = "无法确认进程状态：" + (info.get("error") or "查询失败")
+            self.log(f"无法确认 {label} pid={pid} 状态，不终止：{info.get('error') or '查询失败'}")
+            return {"ok": False, "status": "unknown", "pid": pid, "exe": exe or "",
+                    "rc": None, "detail": detail}
         if not expect_exe:
             self.log(f"拒绝回收 {label}：pid={pid} 没有记录启动映像，无法确认身份，不杀")
             return {"ok": False, "status": "unverified", "pid": pid, "exe": exe or "",
                     "rc": None, "detail": "没有记录进程映像，无法确认身份"}
+        if not exe:
+            detail = "读不到进程映像" + (f"：{info.get('exe_error')}" if info.get("exe_error") else "")
+            self.log(f"拒绝回收 {label}：pid={pid} {detail}，不能仅凭记录路径杀进程")
+            return {"ok": False, "status": "unverified", "pid": pid, "exe": "",
+                    "rc": None, "detail": detail}
         if not same_path(exe, expect_exe):
-            self.log(f"拒绝回收 {label}：PID {pid} 的exe与启动记录不一致（实际 {exe or '未知'}），不杀")
-            return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe or "",
-                    "rc": None, "detail": f"PID {pid} 已属于其他程序（实际 {exe or '未知'}）"}
+            self.log(f"拒绝回收 {label}：PID {pid} 的exe与启动记录不一致（实际 {exe}），不杀")
+            return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe,
+                    "rc": None, "detail": f"PID {pid} 已属于其他程序（实际 {exe}）"}
+        cur_created = info.get("created")
+        if expect_created is None:
+            detail = "启动记录缺少进程创建时间（旧状态或字段缺失），无法验证身份，保留记录请人工处理"
+            self.log(f"拒绝回收 {label}：pid={pid} {detail}")
+            return {"ok": False, "status": "unverified", "pid": pid, "exe": exe,
+                    "rc": None, "detail": detail}
+        if cur_created is None:
+            detail = "读不到进程创建时间" + (f"：{info.get('created_error')}" if info.get("created_error") else "")
+            self.log(f"拒绝回收 {label}：pid={pid} {detail}，无法确认身份")
+            return {"ok": False, "status": "unverified", "pid": pid, "exe": exe,
+                    "rc": None, "detail": detail}
+        if int(cur_created) != int(expect_created):
+            self.log(f"拒绝回收 {label}：PID {pid} 创建时间与启动记录不符（可能被同 EXE 另一进程复用），不杀")
+            return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe,
+                    "rc": None, "detail": f"PID {pid} 的创建时间与启动记录不符（PID 已被复用）"}
         rc, err = None, ""
         try:
             r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
@@ -1432,14 +1490,24 @@ class Core:
         except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
         for _ in range(12):
-            exe2, alive2 = proc_info(pid)
-            if not alive2:
+            info2 = proc_identity(pid)
+            st2 = info2.get("status") or STATUS_UNKNOWN
+            if st2 == STATUS_EXITED:
                 self.log(f"已停止 {label} pid={pid}")
                 return {"ok": True, "status": "terminated", "pid": pid,
                         "exe": expect_exe, "rc": rc, "detail": ""}
+            if st2 == STATUS_UNKNOWN:
+                detail = "taskkill 后无法确认进程状态：" + (info2.get("error") or "查询失败")
+                self.log(f"停止 {label} 后无法确认结果：pid={pid} {info2.get('error') or '查询失败'}")
+                return {"ok": False, "status": "unknown", "pid": pid, "exe": expect_exe,
+                        "rc": rc, "detail": detail}
+            exe2, created2 = info2.get("exe"), info2.get("created")
             if exe2 and not same_path(exe2, expect_exe):
-                # PID 已被系统分配给另一个程序：原进程已退出
-                self.log(f"已停止 {label} pid={pid}（PID 已被复用）")
+                self.log(f"已停止 {label} pid={pid}（PID 已被其他映像复用）")
+                return {"ok": True, "status": "terminated", "pid": pid,
+                        "exe": expect_exe, "rc": rc, "detail": "PID 已被复用"}
+            if created2 is not None and int(created2) != int(expect_created):
+                self.log(f"已停止 {label} pid={pid}（PID 已被新的进程复用）")
                 return {"ok": True, "status": "terminated", "pid": pid,
                         "exe": expect_exe, "rc": rc, "detail": "PID 已被复用"}
             time.sleep(0.2)
@@ -1454,20 +1522,25 @@ class Core:
                 "status": "failed" if rc != 0 else "still_running",
                 "pid": pid, "exe": expect_exe, "rc": rc, "detail": detail}
 
-    def _kill_owned(self, pid_key, exe_key, label):
-        """终止 state 中记录的自有进程；成功才清掉 PID/EXE，失败保留记录并如实返回。"""
+    def _kill_owned(self, pid_key, exe_key, label, created_key=None):
+        """终止 state 中记录的自有进程；成功才清掉 PID/EXE/创建时间，失败保留记录并如实返回。"""
         pid = self.st.get(pid_key)
-        res = self._terminate_owned_process(pid, self.st.get(exe_key), label)
+        if created_key is None:
+            created_key = "kernel_created" if pid_key == "kernel_pid" else pid_key.replace("_pid", "_created")
+        res = self._terminate_owned_process(pid, self.st.get(exe_key), label,
+                                            self.st.get(created_key))
         if res.get("status") in ("terminated", "already_exited"):
             self.st[pid_key] = None
             self.st[exe_key] = ""
+            if created_key in self.st or pid_key == "kernel_pid":
+                self.st[created_key] = None
             self._save_state()
             return res
         return res
 
-    def _kill_owned_pid(self, pid, label, expect_exe=None):
-        """只杀确实是本面板拉起的进程：先比映像路径，杀完回读，返回结构化结果。"""
-        return self._terminate_owned_process(pid, expect_exe, label)
+    def _kill_owned_pid(self, pid, label, expect_exe=None, expect_created=None):
+        """只杀确实是本面板拉起的进程：核对映像+创建时间，杀完回读，返回结构化结果。"""
+        return self._terminate_owned_process(pid, expect_exe, label, expect_created)
 
     def _tun_running(self):
         return (self.tun is not None
@@ -1482,11 +1555,16 @@ class Core:
         """
         keep = []
         for b in (self.st.get("browser_pids") or []):
-            if b.get("obj_id") in active and proc_info(b.get("pid"))[1]:
+            bstat = (proc_identity(b.get("pid")) or {}).get("status") or STATUS_UNKNOWN
+            if b.get("obj_id") in active and bstat == STATUS_RUNNING:
                 keep.append(b)
+            elif bstat == STATUS_UNKNOWN:
+                keep.append(b)
+                warnings.append(f"浏览器对象「{b.get('name') or b.get('obj_id')}」进程状态无法确认，保留记录不终止")
             else:
-                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
-                if not res.get("ok") and res.get("status") in ("still_running", "failed", "unverified"):
+                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"),
+                                           expect_created=b.get("created"))
+                if not res.get("ok") and res.get("status") in ("still_running", "failed", "unverified", "unknown"):
                     keep.append(b)
                     warnings.append(f"浏览器对象「{b.get('name') or b.get('obj_id')}」未能终止："
                                     f"{res.get('detail') or res.get('status')}")
@@ -1542,11 +1620,16 @@ class Core:
         existing = self.st.get("browser_pids") or []
         keep = []
         for b in existing:
-            if b.get("obj_id") in active and proc_info(b.get("pid"))[1]:
+            bstat = (proc_identity(b.get("pid")) or {}).get("status") or STATUS_UNKNOWN
+            if b.get("obj_id") in active and bstat == STATUS_RUNNING:
                 keep.append(b)
+            elif bstat == STATUS_UNKNOWN:
+                keep.append(b)
+                warnings.append(f"浏览器对象「{b.get('name') or b.get('obj_id')}」进程状态无法确认，保留记录不终止")
             else:
-                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
-                if not res.get("ok") and res.get("status") in ("still_running", "failed", "unverified"):
+                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"),
+                                           expect_created=b.get("created"))
+                if not res.get("ok") and res.get("status") in ("still_running", "failed", "unverified", "unknown"):
                     keep.append(b)
                     warnings.append(f"浏览器对象「{b.get('name') or b.get('obj_id')}」未能终止："
                                     f"{res.get('detail') or res.get('status')}")
@@ -1597,8 +1680,11 @@ class Core:
             bargs.append(str(o.get("home_url") or "about:blank").strip() or "about:blank")
             try:
                 proc = subprocess.Popen(bargs, creationflags=CREATE_NEW_PROCESS_GROUP)
+                binfo = proc_identity(proc.pid)
+                bcreated = (binfo.get("created")
+                            if (binfo.get("status") or "") == STATUS_RUNNING else None)
                 keep.append({"pid": proc.pid, "obj_id": oid, "name": o.get("name", oid),
-                             "exe": bp, "profile": profile,
+                             "exe": bp, "profile": profile, "created": bcreated,
                              "proxy": obj_ps or self._default_proxy_server(port, protocol)})
                 self.log(f"已为对象「{o.get('name', oid)}」拉起浏览器pid={proc.pid} profile={profile}")
             except Exception as e:
@@ -1624,8 +1710,11 @@ class Core:
             pid = int(m.group(2))
             if pid in owned:
                 continue
-            p, alive = proc_info(pid)
-            if alive and same_path(p, exe):
+            info = proc_identity(pid)
+            st = info.get("status") or STATUS_UNKNOWN
+            if st == STATUS_RUNNING and same_path(info.get("exe"), exe):
+                return True
+            if st == STATUS_UNKNOWN and m.group(1).lower() == name.lower():
                 return True
         return False
 
@@ -1649,8 +1738,17 @@ class Core:
             if internal and not allow_internal:
                 return {"ok": False, "error": "该内核没有外部配置文件，监听端口由程序内部决定，无法纳入统一端口；"
                                               "若要拿它当TUN出口，请在TUN卡片上启用（会尝试自动识别其本地入站）"}
-            if self.st.get("kernel_pid") and proc_info(self.st["kernel_pid"])[1]:
-                return {"ok": False, "error": "已有内核在运行，请先停止或切换"}
+            kpid_old = self.st.get("kernel_pid")
+            if kpid_old:
+                oinfo = proc_identity(kpid_old)
+                ostat = oinfo.get("status") or STATUS_UNKNOWN
+                if ostat == STATUS_RUNNING:
+                    return {"ok": False, "error": "已有内核在运行，请先停止或切换"}
+                if ostat == STATUS_UNKNOWN:
+                    return {"ok": False,
+                            "error": f"已有内核记录 pid={kpid_old} 状态无法确认"
+                                     f"（{oinfo.get('error') or '查询失败'}），不能确认已退出，"
+                                     f"拒绝启动新内核；请人工确认该进程"}
             if not internal and self.port_open(port):
                 owner = self.port_owner(port)
                 return {"ok": False, "error": f"端口 {port} 已被占用（pid={owner['pid']}, exe={owner['exe']}）；按约定拒绝启动、不自动杀进程"}
@@ -1677,6 +1775,7 @@ class Core:
                 if done.returncode != 0:
                     return {"ok": False, "error": f"预置命令返回码 {done.returncode}，内核未启动"}
                 self.log(f"预置命令已执行preset={preset_id}")
+            kcreated = None
             try:
                 if getattr(self, "_log_handle", None):
                     try:
@@ -1691,6 +1790,9 @@ class Core:
                     creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
                 )
                 _job_assign(proc, "内核", self)
+                kinfo = proc_identity(proc.pid)
+                if (kinfo.get("status") or "") == STATUS_RUNNING:
+                    kcreated = kinfo.get("created")
             except Exception as e:
                 return {"ok": False, "error": f"启动内核失败：{e}"}
             # 启停不应抹掉「这份配置是从哪个源站/槽位拉来的」。按预设记录优先，
@@ -1706,7 +1808,8 @@ class Core:
                 src = "local://active/" + apath.name
             self.st.update({
                 "kernel_port": port if not internal else None,
-                "kernel_pid": proc.pid, "kernel_exe": exe, "kernel_cmd": [exe] + args,
+                "kernel_pid": proc.pid, "kernel_exe": exe, "kernel_created": kcreated,
+                "kernel_cmd": [exe] + args,
                 "kernel_preset": preset_id, "run_copy": str(run_copy), "started_at": _now(),
                 "protocol": protocol,
                 "config_source": src,
@@ -1762,7 +1865,8 @@ class Core:
             # 3) 浏览器对象：逐个终止，失败的保留记录并中止后续内核关闭
             keep_browsers, browser_fail = [], []
             for b in list(self.st.get("browser_pids") or []):
-                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"))
+                res = self._kill_owned_pid(b.get("pid"), b.get("name") or "浏览器", b.get("exe"),
+                                           expect_created=b.get("created"))
                 if res.get("ok"):
                     continue
                 if res.get("status") == "identity_mismatch":
@@ -1847,9 +1951,16 @@ class Core:
                 pass
             want = expect_pid if expect_pid is not None else rec.get("pid")
             cur = self.st.get("kernel_pid")
-            if not cur or not proc_info(cur)[1]:
-                self.st.update({"kernel_pid": None, "kernel_exe": "", "run_copy": "",
-                                "started_at": "", "port_changes": [], "port_warning": ""})
+            curst = (proc_identity(cur) or {}).get("status") if cur else STATUS_EXITED
+            if cur and curst == STATUS_UNKNOWN:
+                cinfo = proc_identity(cur)
+                return {"ok": False, "state": "unknown",
+                        "error": f"内核进程 pid={cur} 状态无法确认"
+                                 f"（{cinfo.get('error') or '查询失败'}），保留记录请人工处理"}
+            if not cur or curst == STATUS_EXITED:
+                self.st.update({"kernel_pid": None, "kernel_exe": "", "kernel_created": None,
+                                "run_copy": "", "started_at": "", "port_changes": [],
+                                "port_warning": ""})
                 self._save_state()
                 try:
                     marker.unlink(missing_ok=True)
@@ -2663,8 +2774,19 @@ class Core:
         """
         with self.lock:
             pid = self.st.get("kernel_pid")
-            if not pid or proc_info(pid)[1]:
+            if not pid:
                 return {"changed": False}
+            kinfo = proc_identity(pid)
+            kstat = kinfo.get("status") or STATUS_UNKNOWN
+            if kstat == STATUS_RUNNING:
+                return {"changed": False}
+            if kstat == STATUS_UNKNOWN:
+                msg = (f"内核进程 pid={pid} 状态无法确认"
+                       f"（{kinfo.get('error') or '查询失败'}）：保留现场，不做清理")
+                if getattr(self, "_last_unknown_kernel_log", None) != pid:
+                    self._last_unknown_kernel_log = pid
+                    self.log(msg)
+                return {"changed": False, "unknown": True, "error": msg}
             tun_was = self._tun_running()
             tun_res = None
             if tun_was and self.tun is not None:
@@ -2673,6 +2795,7 @@ class Core:
                 # TUN 还挂着、出口却没了：这时清掉选择等于抹掉现场，必须保留并报出来
                 self.st["kernel_pid"] = None
                 self.st["kernel_exe"] = ""
+                self.st["kernel_created"] = None
                 self._save_state()
                 self.log("出口内核已退出且 TUN 未确认关闭：保留代理对象选择，请手动关闭 TUN")
                 return {"changed": True, "tun_stop_failed": True}
@@ -2681,6 +2804,7 @@ class Core:
             self._clear_active_objects("内核进程已退出")
             self.st["kernel_pid"] = None
             self.st["kernel_exe"] = ""
+            self.st["kernel_created"] = None
             self._save_state()
             self.log(f"内核进程pid={pid} 已不存在，系统代理已还原、代理对象切回「关闭」")
             return {"changed": True}
@@ -2689,9 +2813,11 @@ class Core:
         # 读取状态严格只读：不启停进程、不改 HKCU、不写 state.json。
         # （内核意外退出的清理已移到 reconcile_dead_kernel()，由 server 看门狗触发。）
         pid = self.st.get("kernel_pid")
-        alive = bool(pid) and proc_info(pid)[1]
+        pinfo = proc_identity(pid) if pid else {"status": STATUS_EXITED}
+        pstat = pinfo.get("status") or STATUS_UNKNOWN
+        alive = bool(pid) and pstat == STATUS_RUNNING
         bpid = self.st.get("browser_pid")
-        balive = bool(bpid) and proc_info(bpid)[1]
+        balive = bool(bpid) and ((proc_identity(bpid) or {}).get("status") == STATUS_RUNNING)
         px = self.config.get("proxy") or {}
         cur_browser = px.get("browser") or {}
         bpath = str(cur_browser.get("path") or "")
@@ -2701,7 +2827,9 @@ class Core:
             "service": "online",
             "kernels_running": 1 if alive else 0,
             "pid": pid if alive else None,
-            "kernel_dead": bool(pid and not alive),
+            "kernel_dead": bool(pid and pstat == STATUS_EXITED),
+            "kernel_process_status": pstat,
+            "kernel_process_error": pinfo.get("error") or "",
             "port": (self._preset(self.st.get("kernel_preset")) or {}).get("port")
                     or self.config["proxy"]["unified_port"],
             "unified_port": self.config["proxy"]["unified_port"],
@@ -2726,7 +2854,7 @@ class Core:
             "sources": self.source_summary(),
             "template_count": len(self.config.get("templates", [])),
             "browser_pids": self.st.get("browser_pids") or [],
-            "browser_running": any(proc_info(b.get("pid"))[1]
+            "browser_running": any((proc_identity(b.get("pid")) or {}).get("status") == STATUS_RUNNING
                                   for b in (self.st.get("browser_pids") or [])),
             "probe": self.probe_result,
             # 一条能直接读懂的完整运行链路（哪个内核 / 哪个端口 / 代理给谁 / 出口通不通）
@@ -3803,7 +3931,13 @@ class Core:
         # ---- 阶段 2：准备出口
         if ensure_kernel:
             kpid = self.st.get("kernel_pid")
-            kalive = bool(kpid) and proc_info(kpid)[1]
+            kinfo = proc_identity(kpid) if kpid else {"status": STATUS_EXITED}
+            kstat = kinfo.get("status") or STATUS_UNKNOWN
+            if kpid and kstat == STATUS_UNKNOWN:
+                return fail("outlet", f"出口内核进程 pid={kpid} 状态无法确认"
+                                      f"（{kinfo.get('error') or '查询失败'}）：不能确认已退出，"
+                                      f"拒绝启动/接管 TUN")
+            kalive = bool(kpid) and kstat == STATUS_RUNNING
             cur = self.st.get("kernel_preset") or ""
             if not (kalive and cur == adapter.id) and not internal and self.port_open(port):
                 # 端口上已经有东西在听：如果它正是本预设的内核（上一次面板退出后留下的孤儿），
@@ -3811,7 +3945,11 @@ class Core:
                 owner = self.port_owner(port)
                 preset_exe = resolve_path(adapter.preset.get("exe"))
                 if owner.get("exe") and preset_exe and same_path(owner["exe"], preset_exe):
+                    oinfo = proc_identity(owner["pid"])
                     self.st.update({"kernel_pid": owner["pid"], "kernel_exe": owner["exe"],
+                                    "kernel_created": (oinfo.get("created")
+                                                       if (oinfo.get("status") or "") == STATUS_RUNNING
+                                                       else None),
                                     "kernel_preset": adapter.id,
                                     "protocol": adapter.preset.get("protocol") or "mixed"})
                     self._save_state()

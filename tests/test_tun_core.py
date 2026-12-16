@@ -51,6 +51,7 @@ class Probe:
         self.wintun = "/fake/wintun.dll" if wintun else ""
         self.listening = set(listening)
         self.adapter = adapter
+        self.adapter_disabled = False
         self.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 45}]
         self.disabled = []
 
@@ -62,6 +63,16 @@ class Probe:
 
     def port_listening(self, port, host="127.0.0.1", timeout=0.4):
         return int(port) in self.listening
+
+    def adapter_details(self, name):
+        if not self.adapter:
+            return {"status": "absent", "name": name, "desc": "", "pnp": "",
+                    "admin_status": "", "link_status": "", "detail": "fake absent"}
+        dis = bool(getattr(self, "adapter_disabled", False))
+        return {"status": "disabled" if dis else "enabled", "name": name,
+                "desc": "sing-tun Tunnel", "pnp": r"SWD\Wintun\{FAKE-ADAPTER}",
+                "admin_status": "Down" if dis else "Up",
+                "link_status": "Disabled" if dis else "Up", "detail": "fake"}
 
     def adapter_exists(self, name):
         return self.adapter

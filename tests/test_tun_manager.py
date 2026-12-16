@@ -31,6 +31,9 @@ class FakeProbe:
         self.wintun = "/fake/wintun.dll" if wintun else ""
         self.listening = set(listening)
         self.adapter = adapter
+        self.adapter_disabled = False
+        self.adapter_desc = "sing-tun Tunnel"
+        self.adapter_pnp = r"SWD\Wintun\{FAKE-ADAPTER}"
         self.result_adapter = result_adapter
         self.routes = routes if routes is not None else [
             {"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 45}]
@@ -50,18 +53,36 @@ class FakeProbe:
     def adapter_has_address(self, name, address):
         return self.adapter
 
+    def adapter_details(self, name):
+        if not self.adapter:
+            return {"status": "absent", "name": name, "desc": "", "pnp": "",
+                    "admin_status": "", "link_status": "", "detail": "fake absent"}
+        dis = bool(getattr(self, "adapter_disabled", False))
+        return {"status": "disabled" if dis else "enabled", "name": name,
+                "desc": getattr(self, "adapter_desc", "sing-tun Tunnel"),
+                "pnp": getattr(self, "adapter_pnp", r"SWD\Wintun\{FAKE-ADAPTER}"),
+                "admin_status": "Down" if dis else "Up",
+                "link_status": "Disabled" if dis else "Up",
+                "detail": "fake disabled" if dis else "fake enabled"}
+
     def wait_adapter(self, name, want_up=True, address="", timeout=12.0):
-        if not want_up and not getattr(self, "sticky", False):
-            self.adapter = False   # wintun驱动随进程卸载，网卡就没了
-        ok = self.adapter if want_up else not self.adapter
-        return ok, 0.1, ("up" if self.adapter else "")
+        dis = bool(getattr(self, "adapter_disabled", False))
+        up_ok = self.adapter and not dis
+        ok = up_ok if want_up else not self.adapter
+        last = "up" if up_ok else ("disabled" if (self.adapter and dis) else ("exists" if self.adapter else ""))
+        return ok, 0.1, last
 
     def disable_adapter(self, name):
         self.disabled = getattr(self, "disabled", []) + [name]
-        if not getattr(self, "disable_fails", False):
+        if getattr(self, "disable_fails", False):
+            return False, "拒绝访问"
+        if getattr(self, "disable_keeps_device", False):
+            self.adapter_disabled = True
+            self.adapter = True
+        else:
             self.adapter = False
-            return True, "ok"
-        return False, "拒绝访问"
+            self.adapter_disabled = False
+        return True, "ok"
 
     def default_routes(self, version=4):
         if version == 4:
@@ -118,6 +139,7 @@ class TunCase(unittest.TestCase):
 
         def spawn(cmd, cwd):
             self.probe.adapter = self.probe.result_adapter   # 引擎一拉起，网卡就按预期出现/不出现
+            self.probe.adapter_disabled = False
             p = FakeProc(pid=4000 + len(self.spawned))
             self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
             return p
@@ -690,6 +712,323 @@ class TestStatus(TunCase):
         _t.sleep(0.2)
         log_path = self.tmp / "tun" / "manager.log"
         self.assertFalse(log_path.exists() and "复位" in log_path.read_text(encoding="utf-8"))
+
+
+
+class TestStartRollback(TunCase):
+    """启动失败后的回滚：进程未确认终止/现场未清理时绝不重试、绝不假装 off。"""
+
+    def test_first_attempt_taskkill_fails_no_second_spawn(self):
+        self.probe.result_adapter = False
+        with mock.patch.object(manager_mod.subprocess, "run",
+                               return_value=mock.Mock(returncode=1, stdout=b"", stderr=b"denied")):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(self.spawned), 1, "第一轮进程未能终止时不得进行第二次 spawn")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertEqual(self.m.st["pid"], self.spawned[0]["pid"])
+        self.assertTrue(self.m.st.get("engine_exe"))
+        self.assertEqual(self.m.st.get("config"), str(self.m.conf_path))
+        self.assertIn("未能确认终止", r["error"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [])
+
+    def test_first_attempt_taskkill_success_but_alive_no_second_spawn(self):
+        self.probe.result_adapter = False
+        with mock.patch.object(manager_mod.subprocess, "run",
+                               return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")), \
+                mock.patch.object(manager_mod.time, "sleep", return_value=None):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(self.spawned), 1, "taskkill 返回成功但进程仍存活时不得重试")
+        self.assertEqual(r["kill"]["status"], "still_running")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertEqual(self.m.st["pid"], self.spawned[0]["pid"])
+        self.assertEqual(len(self.m.st.get("attempts") or []), 1)
+
+    def test_identity_unknown_does_not_disable_adapter(self):
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               return_value={"status": "unknown", "alive": False, "exe": None,
+                                             "created": None, "winerror": 5,
+                                             "error": "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED），无法确认进程状态"}):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(getattr(self.probe, "disabled", []), [], "身份未知时不得禁用网卡")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertIsNotNone(self.m.st["pid"])
+        self.assertIn("未能确认终止", r["error"])
+
+    def test_first_attempt_cleanup_fails_no_retry(self):
+        self.probe.result_adapter = True
+        orig_wait = self.probe.wait_adapter
+
+        def wait(name, want_up=True, address="", timeout=12.0):
+            if want_up:
+                self.probe.adapter = True
+                self.probe.adapter_disabled = False
+                return False, 25.0, "exists"
+            return orig_wait(name, want_up, address, timeout)
+
+        self.probe.wait_adapter = wait
+        self.probe.disable_fails = True
+        with mock.patch.object(manager_mod.time, "sleep", return_value=None):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(self.spawned), 1, "网卡清理失败时不得进行第二次启动")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertIsNone(self.m.st["pid"])
+        self.assertIn("未能清理", r["error"])
+        self.assertIn("禁用", r["error"])
+
+    def test_second_attempt_cleanup_fails_stays_degraded(self):
+        probe = FakeProbe(admin=True, wintun=True, result_adapter=False)
+        probe.disable_fails = True
+        orig_wait = probe.wait_adapter
+
+        def wait(name, want_up=True, address="", timeout=12.0):
+            if want_up and len(self.spawned) >= 2:
+                probe.adapter = True
+                probe.adapter_disabled = False
+                return False, 25.0, "exists"
+            return orig_wait(name, want_up, address, timeout)
+
+        probe.wait_adapter = wait
+
+        def spawn(cmd, cwd):
+            p = FakeProc(pid=4500 + len(self.spawned))
+            self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
+            probe.adapter = False
+            probe.adapter_disabled = False
+            return p
+
+        m = manager_mod.TunManager(self.tmp, probe=probe, spawn=spawn)
+        with mock.patch.object(manager_mod.time, "sleep", return_value=None):
+            r = m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(self.spawned), 2)
+        self.assertEqual(m.st["state"], "degraded")
+        self.assertFalse(m.st["clean_exit"])
+        self.assertIn("未能清理", r["error"])
+        self.assertEqual(len(m.st.get("attempts") or []), 2)
+
+    def test_two_clean_attempts_without_adapter_only_then_off(self):
+        self.probe.result_adapter = False
+        with mock.patch.object(manager_mod.time, "sleep", return_value=None):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(self.spawned), 2)
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+        self.assertIsNone(self.m.st["pid"])
+        attempts = self.m.st.get("attempts") or []
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(attempts[0].get("log_copy"))
+        self.assertTrue(Path(attempts[0]["log_copy"]).is_file())
+        self.assertEqual(attempts[0]["cleanup_problems"], [])
+
+    def test_no_clean_exit_true_while_process_alive(self):
+        self.probe.result_adapter = False
+        with mock.patch.object(manager_mod.subprocess, "run",
+                               return_value=mock.Mock(returncode=1, stdout=b"", stderr=b"denied")):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertTrue(any((a.get("attempts") or []) for a in [self.m.st]))
+        self.assertNotEqual(self.m.st["state"], "off")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertNotEqual(self.m.st["pid"], None)
+
+
+class TestProcessIdentityMore(TunCase):
+    def test_unknown_status_no_kill_keeps_pid(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               return_value={"status": "unknown", "alive": False, "exe": None,
+                                             "created": None, "winerror": 5,
+                                             "error": "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED）"}):
+            r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.taskkills, [])
+        self.assertEqual(r["killed"]["status"], "unknown")
+        self.assertIn("ACCESS_DENIED", r["killed"]["detail"])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["pid"], pid)
+        self.assertFalse(self.m.st["clean_exit"])
+
+    def test_legacy_state_without_pid_created_refuses_to_kill(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        self.m.st.pop("pid_created", None)
+        self.m._save()
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["killed"]["status"], "unverified")
+        self.assertEqual(self.taskkills, [])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["pid"], pid)
+        self.assertFalse(self.m.st["clean_exit"])
+
+
+class TestAdapterStates(TunCase):
+    """残留网卡禁用后的真实状态判断（存在但已禁用 != 设备消失）。"""
+
+    def _dirty(self, **probe_kw):
+        self.m.st.update({"state": "degraded", "pid": 999999, "interface": "proxy-tun",
+                          "routes_before": [{"gateway": "10.23.0.1", "interface": "10.23.2.143",
+                                             "metric": 45}],
+                          "routes_before_v6": [{"gateway": "fe80::1", "interface": "WLAN",
+                                                 "metric": 256}],
+                          "ipv6_managed": True})
+        self.m._save()
+        self.probe.adapter = True
+        self.probe.routes_v6 = [{"gateway": "fe80::1", "interface": "WLAN", "metric": 256}]
+        for k, v in probe_kw.items():
+            setattr(self.probe, k, v)
+
+    def test_disable_succeeds_but_device_still_present_disabled_is_safe(self):
+        self.probe.disable_keeps_device = True
+        self.assertTrue(self.m.start(ctx())["ok"])
+        r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(r["adapter_state"], "disabled")
+        self.assertTrue(self.probe.adapter, "设备仍在（不清除）")
+        self.assertTrue(self.probe.adapter_disabled)
+        self.assertIn("proxy-tun", getattr(self.probe, "disabled", []))
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+
+    def test_already_disabled_with_no_routes_is_safe_without_disable_command(self):
+        self._dirty(adapter_disabled=True)
+        r = self.m.reset_state("单测")
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(r["adapter_state"], "disabled")
+        self.assertEqual(getattr(self.probe, "disabled", []), [])
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+
+    def test_disable_command_succeeds_but_adapter_still_enabled_is_failure(self):
+        self._dirty()
+        self.probe.disable_adapter = lambda name: (True, "ok")
+        with mock.patch.object(manager_mod.time, "sleep", return_value=None):
+            r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertIn("仍处于启用状态", self.m.st["last_error"])
+
+    def test_adapter_identity_mismatch_refuses_disable(self):
+        self._dirty(adapter_desc="Realtek PCIe FE Family Controller",
+                    adapter_pnp=r"PCI\VEN_10EC&DEV_8136")
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [], "身份不匹配不得禁用网卡")
+        self.assertTrue(self.probe.adapter)
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+
+    def test_adapter_identity_unknown_refuses_disable(self):
+        self._dirty(adapter_desc="", adapter_pnp="")
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [], "身份无法确认不得禁用网卡")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+
+    def test_recorded_identity_mismatch_refuses_disable(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        self.probe.adapter_pnp = r"SWD\Wintun\{ANOTHER-DEVICE}"
+        self.probe.disable_keeps_device = True
+        r = self.m.stop()
+        self.assertFalse(r["ok"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertIn("设备身份与启动记录不一致", self.m.st["last_error"])
+
+    def test_adapter_query_unknown_refuses_disable(self):
+        self._dirty()
+        self.probe.adapter_details = lambda name: {"status": "unknown", "name": name,
+                                                   "detail": "Get-NetAdapter 查询失败"}
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertEqual(getattr(self.probe, "disabled", []), [])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertIn("无法确认网卡", self.m.st["last_error"])
+
+    def test_disabled_adapter_with_residual_routes_fails(self):
+        self._dirty(adapter_disabled=True,
+                    tun_routes=[{"prefix": "0.0.0.0/1", "next_hop": "172.19.0.2"}])
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertIn("TUN 路由仍残留", self.m.st["last_error"])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+
+    def test_disabled_adapter_with_ipv4_default_route_not_restored_fails(self):
+        self._dirty(adapter_disabled=True)
+        self.probe.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 55}]
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertIn("IPv4 默认路由", self.m.st["last_error"])
+        self.assertEqual(self.m.st["state"], "degraded")
+
+    def test_disabled_adapter_with_ipv6_default_route_not_restored_fails(self):
+        self._dirty(adapter_disabled=True)
+        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "WLAN", "metric": 256}]
+        r = self.m.reset_state("单测")
+        self.assertFalse(r["ok"])
+        self.assertIn("IPv6 默认路由", self.m.st["last_error"])
+        self.assertEqual(self.m.st["state"], "degraded")
+
+
+class TestRouteSnapshotPreflight(TunCase):
+    """启动前必须有完整路由快照；缺失时拒绝启动且不得 spawn。"""
+
+    def test_missing_v4_snapshot_refuses_before_spawn(self):
+        with mock.patch.object(self.probe, "default_v4_routes", return_value=None):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(r.get("phase"), "snapshot")
+        self.assertEqual(r.get("route_snapshot"), "v4")
+        self.assertIn("IPv4", r["error"])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertFalse(self.m.conf_path.exists(), "拒绝启动时不应生成引擎配置")
+
+    def test_empty_v4_snapshot_refuses_before_spawn(self):
+        with mock.patch.object(self.probe, "default_v4_routes", return_value=[]):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(r.get("route_snapshot"), "v4")
+        self.assertEqual(self.spawned, [])
+        self.assertFalse(self.m.conf_path.exists())
+
+    def test_missing_v6_snapshot_required_when_ipv6_true(self):
+        with mock.patch.object(self.probe, "default_routes", return_value=None):
+            r = self.m.start(ctx(tun={"ipv6": True}))
+        self.assertFalse(r["ok"])
+        self.assertEqual(r.get("route_snapshot"), "v6")
+        self.assertIn("IPv6", r["error"])
+        self.assertEqual(self.spawned, [])
+        self.assertFalse(self.m.conf_path.exists())
+
+    def test_ipv6_false_does_not_require_v6_snapshot(self):
+        def routes(version=4):
+            return [] if version == 4 else None
+
+        with mock.patch.object(self.probe, "default_routes", side_effect=routes):
+            r = self.m.start(ctx(tun={"ipv6": False}))
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(len(self.spawned), 1)
+        self.assertFalse(self.m.st.get("ipv6_managed"))
+        with mock.patch.object(self.probe, "default_routes", side_effect=routes):
+            r2 = self.m.stop()
+        self.assertTrue(r2["ok"], r2.get("problems"))
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
 
 
 if __name__ == "__main__":
