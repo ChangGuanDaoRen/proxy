@@ -292,7 +292,7 @@ python -m unittest discover -s tests -v     :: 全部单测（无 sing-box/无 k
 python smoke.py                             :: 冒烟，含「TUN 配置过官方校验」与「网卡残留」检查
 ```
 
-2026-12-16 复核：本机全量 unittest 495 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
+2026-12-16 复核：本机全量 unittest 496 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
 `smoke.py` 37 项通过；在剥离 `kernels/`、`runtime/` 的干净工作树上 unittest 亦通过（8 项明确 skip）。
 
 **仍需真机管理员会话逐条验收**：真机建网卡与路由回落、进程身份创建时间真实查询、clash_api 热切换、引擎崩溃检测的完整步骤见第7节。

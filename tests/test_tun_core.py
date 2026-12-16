@@ -468,7 +468,7 @@ class TestCardSwap(CoreTunCase):
         c = self.make()
         called = []
         with mock.patch.object(core.Core, "tun_start",
-                               side_effect=lambda *a, **k: (called.append(a) or {"ok": True})) as ts, \
+                               side_effect=lambda *a, **k: (called.append(a) or {"ok": True})), \
                 mock.patch.object(core.Core, "_tun_flag", return_value={"ok": True}):
             r = c._tun_retry_later(0.01, "singbox")
             self.assertTrue(r.get("scheduled"))
@@ -482,6 +482,24 @@ class TestCardSwap(CoreTunCase):
             c._tun_retry_cancel()
             _t.sleep(0.1)
             self.assertEqual(called, [])
+
+    def test_commit_stop_failure_keeps_active_config_and_token(self):
+        c = self.make()
+        preset = c._preset("singbox")
+        ap = c._active_path(preset)
+        ap.write_text("old", encoding="utf-8")
+        staging = core.STAGING / "pending-new.json"
+        staging.write_text("new", encoding="utf-8")
+        c.pending["tok"] = {"preset_id": "singbox", "staging": str(staging),
+                            "label": "src/tpl/slot1", "created": 0}
+        c.st.update({"kernel_pid": 4242, "kernel_exe": "x", "kernel_created": 777})
+        with mock.patch.object(core, "proc_info", return_value=("x", True)), \
+                mock.patch.object(core.Core, "stop", return_value={"ok": False, "error": "TUN 未确认关闭"}):
+            r = c.commit("tok")
+        self.assertFalse(r.get("ok"))
+        self.assertIn("未落盘", r.get("error", ""))
+        self.assertEqual(ap.read_text(encoding="utf-8"), "old")
+        self.assertIn("tok", c.pending, "停止失败后应保留一次性令牌供重试")
 
 
 class TestOutletPortWait(CoreTunCase):
