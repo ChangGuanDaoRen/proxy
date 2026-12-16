@@ -86,7 +86,7 @@ POST /api/action  {"action":"tun.preflight"}
 | **清理残留** | 停残留引擎（先核对进程身份）、确认后才禁残留网卡、核对残留路由与 IPv4/IPv6 默认路由，把状态复位成 `off`（等价于 `tun.recover`） |
 
 关闭同理：停引擎（核对映像+创建时间后 taskkill，检查返回码并回查进程）→ 等网卡消失 →
-查网卡残留路由与完整比对 IPv4/IPv6 默认路由（网关+接口+metric，报错文本带上 metric 值）→
+查网卡残留路由并比对 IPv4/IPv6 默认路由（网关+接口；metric 仅展示，Windows 自动调整跃点数不算残留）→
 只有全部确认才写`off`，否则状态写`degraded`并保留 PID/现场与问题列表（探针读不到一律当未知，不当成功）。
 启用时会先还原系统代理（HKCU回到你原本的值，并回读核对；失败则中止启动），
 再启动出口内核（如果不满足）与接管引擎，最后校验网卡与默认路由。
@@ -253,7 +253,7 @@ UDP 能不能过则完全看它是否支持 SOCKS5 UDP ASSOCIATE，与「它是�
 
 | 场景 | 现在的行为 |
 |---|---|
-| 正常关闭 | 核对映像+创建时间后停引擎 → 等网卡消失（最多12s）→ 检查残留路由并比对 IPv4/IPv6 默认路由（网关/接口/metric）→ 全部一致才写 `off` |
+| 正常关闭 | 核对映像+创建时间后停引擎 → 等网卡消失（最多12s）→ 检查残留路由并比对 IPv4/IPv6 默认路由（网关/接口；metric 仅展示）→ 全部一致才写 `off` |
 | 引擎异常退出 | 面板轮询时发现进程不在（`running/stopping` 才触发；`starting` 不会被误判）→ 状态 `off/degraded` + 原因；**不会**显示「运行中」 |
 | 进程身份不符 / 读不到身份 | 绝不 `taskkill`，也不禁用它正在使用的网卡；保留 PID/EXE 记录与错误，状态 `degraded` |
 | 网卡残留 | 仅在进程确认终止后才处理：先等 Wintun 自行销毁；仍存在时用 `Get-NetAdapter` 区分 `enabled`/`disabled` 并核对归属（启动记录或 `SWD\Wintun` 设备身份），确认属于本项目才尝试 `netsh interface set interface admin=disable`；设备仍在但已确认禁用且无残留路由按安全回落处理；身份不匹配/未知/禁用后仍启用或有路由残留 → `degraded` |
@@ -268,7 +268,7 @@ UDP 能不能过则完全看它是否支持 SOCKS5 UDP ASSOCIATE，与「它是�
 | 系统代理还原失败 | `Core.stop()` 在关闭内核前必须中止后续动作，保留 `system_proxy_modified` 与记录，不谎报已关闭 |
 
 人工排障顺序（只读）：`tun.status`（看 `state`/`last_error`/`routes_before`/`routes_now`）→
-`runtime\tun\manager.log`、`engine.log` → `route print -4` 与 `Get-NetRoute -DestinationPrefix '::/0'`（比 gateway/interface/metric）。
+`runtime\tun\manager.log`、`engine.log` → `route print -4` 与 `Get-NetRoute -DestinationPrefix '::/0'`（比 gateway/interface，metric 仅用于展示）。
 引擎进程终止失败时确认任务管理器里是否仍有其 PID，清理前先点「清理残留」；
 **不要在进程还活着时手动禁用 `proxy-tun`**，那会直接断掉引擎流量。
 
@@ -292,7 +292,7 @@ python -m unittest discover -s tests -v     :: 全部单测（无 sing-box/无 k
 python smoke.py                             :: 冒烟，含「TUN 配置过官方校验」与「网卡残留」检查
 ```
 
-2026-12-16 复核：本机全量 unittest 486 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
-`smoke.py` 33 项通过；在剥离 `kernels/`、`runtime/` 的干净工作树上 unittest 亦通过（8 项明确 skip）。
+2026-12-16 复核：本机全量 unittest 495 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
+`smoke.py` 37 项通过；在剥离 `kernels/`、`runtime/` 的干净工作树上 unittest 亦通过（8 项明确 skip）。
 
 **仍需真机管理员会话逐条验收**：真机建网卡与路由回落、进程身份创建时间真实查询、clash_api 热切换、引擎崩溃检测的完整步骤见第7节。

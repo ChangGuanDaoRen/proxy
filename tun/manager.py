@@ -88,8 +88,10 @@ def _identity_status(info):
 
 
 def _route_key(r):
-    return (str(r.get("gateway") or ""), str(r.get("interface") or ""),
-            int(r.get("metric") or 0))
+    # metric 不参与「是否恢复」判定：Windows 会按链路速率/连接状态自动调整
+    # 接口跃点数（如 45 -> 55），同一网关/接口只是 metric 变化并不代表 TUN
+    # 路由残留；只比较网关与接口，metric 仅用于展示。
+    return (str(r.get("gateway") or ""), str(r.get("interface") or ""))
 
 
 def _fmt_routes(routes):
@@ -656,7 +658,8 @@ class TunManager:
 
     def _close_proc(self, proc=None):
         try:
-            fp = getattr(proc, "_log_fp", None) if proc is not None else None
+            target = proc if proc is not None else self._proc
+            fp = getattr(target, "_log_fp", None)
             if fp:
                 fp.close()
         except Exception:
@@ -859,9 +862,9 @@ class TunManager:
         """
         problems = []
         try:
-            gone, secs, last = self.probe.wait_adapter(iface, False, timeout=wait_secs)
-        except Exception as e:  # noqa: BLE001
-            gone, secs, last = False, 0.0, f"probe-error: {type(e).__name__}: {e}"
+            self.probe.wait_adapter(iface, False, timeout=wait_secs)
+        except Exception:  # noqa: BLE001
+            pass
         info = self._adapter_snapshot(iface)
         adapter_state = info["status"]
         if adapter_state == "absent":
@@ -881,7 +884,7 @@ class TunManager:
         return problems, adapter_state, routes_now
 
     def _verify_routes_restored(self, iface, adapter_state, before4, before6, require_v6=True):
-        """核对网卡残留路由与 IPv4/IPv6 默认路由（网关+接口+metric）。
+        """核对网卡残留路由与 IPv4/IPv6 默认路由（网关+接口；metric 仅展示）。
 
         adapter_state: absent / enabled / disabled / unknown。
         网卡已禁用但设备仍在时仍要检查残留路由；探针读不到一律当作未知。

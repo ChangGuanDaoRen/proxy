@@ -53,6 +53,8 @@ class TestNormalize(unittest.TestCase):
             cb._tun_defaults({"stack": "magic"})
         with self.assertRaises(cb.ConfigError):
             cb.validate({"udp": "maybe"})
+        with self.assertRaises(cb.ConfigError):
+            cb.validate({"default_policy": "nonsense"})
 
     def test_outlet_must_be_loopback(self):
         with self.assertRaises(cb.ConfigError):

@@ -139,6 +139,8 @@ def validate(tun_cfg):
         raise ConfigError("tun.mtu必须在576-9000")
     if tun["dns_remote_type"] not in ("tls", "udp", "https"):
         raise ConfigError(f"tun.dns_remote_type 只能是 tls、udp、https，实际 {tun['dns_remote_type']}")
+    if tun["default_policy"] not in ("proxy", "direct", "block"):
+        raise ConfigError(f"tun.default_policy 只能是 proxy、direct、block，实际 {tun['default_policy']}")
     if tun["fakeip"]:
         for key in ("fakeip_v4", "fakeip_v6"):
             try:

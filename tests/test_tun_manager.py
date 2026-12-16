@@ -298,6 +298,19 @@ class TestStartStop(TunCase):
         self.assertEqual(self.m.st["state"], "off")
         self.assertTrue(self.m.st["clean_exit"])
 
+    def test_stop_closes_engine_log_handle(self):
+        self.m.start(ctx())
+        class Handle:
+            closed = False
+            def close(self):
+                self.closed = True
+        h = Handle()
+        self.m._proc._log_fp = h
+        self.probe.adapter = False
+        r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertTrue(h.closed, "停止 TUN 后必须关闭引擎日志文件句柄")
+
     def test_stop_reports_degrated_when_adapter_remains(self):
         self.probe.sticky = True     # 模拟 wintun 没卸载：网卡不自己消失
         self.m.start(ctx())
@@ -662,14 +675,16 @@ class TestResetStateStrict(TunCase):
         self.assertIn("读不到 IPv4", self.m.st["last_error"])
         self.assertEqual(self.m.st["state"], "degraded")
 
-    def test_metric_change_is_detected_and_reported(self):
+    def test_metric_change_is_not_residual(self):
+        """Windows 自动调整接口 metric 不代表 TUN 路由残留：同网关/接口应判恢复。"""
         self._dirty()
         self.probe.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 55}]
-        self.probe.routes_v6 = [{"gateway": "fe80::1", "interface": "WLAN", "metric": 256}]
+        self.probe.routes_v6 = [{"gateway": "fe80::1", "interface": "WLAN", "metric": 512}]
         r = self.m.reset_state("单测")
-        self.assertFalse(r["ok"])
-        self.assertIn("metric=55", self.m.st["last_error"])
-        self.assertIn("metric=45", self.m.st["last_error"])
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+        self.assertEqual(self.m.st["last_error"], "")
 
     def test_success_only_when_everything_verified(self):
         self._dirty()
@@ -971,7 +986,7 @@ class TestAdapterStates(TunCase):
 
     def test_disabled_adapter_with_ipv4_default_route_not_restored_fails(self):
         self._dirty(adapter_disabled=True)
-        self.probe.routes = [{"gateway": "10.23.0.1", "interface": "10.23.2.143", "metric": 55}]
+        self.probe.routes = [{"gateway": "10.23.0.99", "interface": "10.23.2.143", "metric": 45}]
         r = self.m.reset_state("单测")
         self.assertFalse(r["ok"])
         self.assertIn("IPv4 默认路由", self.m.st["last_error"])
