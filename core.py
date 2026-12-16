@@ -1776,6 +1776,8 @@ class Core:
                     return {"ok": False, "error": f"预置命令返回码 {done.returncode}，内核未启动"}
                 self.log(f"预置命令已执行preset={preset_id}")
             kcreated = None
+            kactual = None
+            kident_err = ""
             try:
                 if getattr(self, "_log_handle", None):
                     try:
@@ -1790,9 +1792,39 @@ class Core:
                     creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
                 )
                 _job_assign(proc, "内核", self)
-                kinfo = proc_identity(proc.pid)
-                if (kinfo.get("status") or "") == STATUS_RUNNING:
-                    kcreated = kinfo.get("created")
+                try:
+                    kinfo = proc_identity(proc.pid)
+                except Exception as e:  # noqa: BLE001
+                    kinfo = {"status": STATUS_UNKNOWN,
+                             "error": f"proc_identity 异常：{type(e).__name__}: {e}"}
+                kstatus = kinfo.get("status") or STATUS_UNKNOWN
+                kactual = kinfo.get("exe")
+                kc_raw = kinfo.get("created")
+                if kc_raw is not None:
+                    try:
+                        kcreated = int(kc_raw)
+                    except (TypeError, ValueError):
+                        kcreated = None
+                if kstatus == STATUS_EXITED:
+                    if run_copy:
+                        try:
+                            p = Path(str(run_copy))
+                            if p.parent.resolve() == RUN.resolve() and p.is_file():
+                                p.unlink()
+                        except Exception:
+                            pass
+                    self.log(f"内核启动后立即退出：preset={preset_id} pid={proc.pid}")
+                    return {"ok": False, "error": "内核启动后立即退出，未记录为运行状态"}
+                if kstatus == STATUS_UNKNOWN:
+                    kident_err = "无法确认内核进程状态：" + (kinfo.get("error") or "查询失败")
+                elif not kactual:
+                    kident_err = ("读不到内核进程映像路径"
+                                  + (f"：{kinfo.get('exe_error')}" if kinfo.get("exe_error") else ""))
+                elif not same_path(kactual, exe):
+                    kident_err = f"内核进程映像 {kactual} 与目标 {exe} 不一致"
+                elif kcreated is None:
+                    kident_err = ("读不到内核进程创建时间"
+                                  + (f"：{kinfo.get('created_error')}" if kinfo.get("created_error") else ""))
             except Exception as e:
                 return {"ok": False, "error": f"启动内核失败：{e}"}
             # 启停不应抹掉「这份配置是从哪个源站/槽位拉来的」。按预设记录优先，
@@ -1808,7 +1840,9 @@ class Core:
                 src = "local://active/" + apath.name
             self.st.update({
                 "kernel_port": port if not internal else None,
-                "kernel_pid": proc.pid, "kernel_exe": exe, "kernel_created": kcreated,
+                "kernel_pid": proc.pid,
+                "kernel_exe": exe if kident_err else (kactual or exe),
+                "kernel_created": kcreated,
                 "kernel_cmd": [exe] + args,
                 "kernel_preset": preset_id, "run_copy": str(run_copy), "started_at": _now(),
                 "protocol": protocol,
@@ -1818,6 +1852,12 @@ class Core:
                 "clean_exit": False,
             })
             self._save_state()
+            if kident_err:
+                msg = (f"内核启动身份校验失败（pid={proc.pid}）：{kident_err}；"
+                       f"保留 kernel_pid/目标映像/创建时间/配置副本，不终止身份不完整的进程")
+                self.log(msg)
+                return {"ok": False, "error": msg, "pid": proc.pid, "state": "degraded",
+                        "identity_error": kident_err, "run_copy": str(run_copy)}
             self.log(f"启动内核preset={preset_id} pid={proc.pid} port={port} 端口改写={len(changes)} 处")
             if apply_scope:
                 proxy_server, scope_warning = self._apply_scope(port, protocol)

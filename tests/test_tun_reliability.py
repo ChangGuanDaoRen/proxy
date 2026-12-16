@@ -299,6 +299,7 @@ class CoreHarness(unittest.TestCase):
         cfg["tun"] = {"exe": str(self.fake_engine), "work_dir": str(self.tmp)}
         core.CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
         self.probe = Probe()
+        self._real_start = core.Core.start        # 打桩前抓住真实实现
         self._real_stop = core.Core.stop          # 打桩前抓住真实实现
         self.hkcu_writes = []                     # 记录「本会写到注册表」的值，绝不真写
         self.reg = {"enable": 0, "server": "", "autoconfig": "",
@@ -927,6 +928,69 @@ class TestCoreStopTransactions(CoreHarness):
         self.assertIn("创建时间", r["kill"]["detail"])
         self.assertEqual(c.st.get("kernel_pid"), 4321)
         self.assertFalse(c.st.get("clean_exit"))
+
+    def test_core_start_records_complete_identity_or_refuses_incomplete(self):
+        # Core 启动路径身份字段完整性不允许「启动时缺字段、停止时杀不掉」
+        c = self.make()
+        target = str(self.fake_engine)
+        run_copy = core.RUN / "run-core-identity.json"
+        run_copy.write_text("{}", encoding="utf-8")
+        c._make_port_copy = lambda preset, port: (str(run_copy), [], "")
+        popen_calls = []
+
+        class _P:
+            pid = 8801
+
+        def real_start(identity):
+            popen_calls.clear()
+            with mock.patch.object(core.Core, "port_open",
+                                   staticmethod(lambda port, timeout=0.5: False)), \
+                    mock.patch.object(core, "proc_identity", side_effect=identity), \
+                    mock.patch.object(core.subprocess, "Popen",
+                                      side_effect=lambda *a, **k: popen_calls.append(a) or _P()), \
+                    mock.patch.object(core, "_job_assign", return_value=False), \
+                    mock.patch.object(core.subprocess, "run",
+                                      side_effect=AssertionError("启动失败不得 taskkill")):
+                return self._real_start(c, "singbox", apply_scope=False)
+
+        r = real_start(lambda pid: self._ident(target, "running", 777, ""))
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(c.st.get("kernel_pid"), 8801)
+        self.assertEqual(c.st.get("kernel_exe"), target)
+        self.assertEqual(c.st.get("kernel_created"), 777)
+        self.assertFalse(c.st.get("clean_exit"))
+        self.assertEqual(len(popen_calls), 1)
+
+        for desc, ident in (
+            ("image unreadable", lambda pid: self._ident("", "running", 777,
+                                                         "QueryFullProcessImageName 失败")),
+            ("created unreadable", lambda pid: self._ident(target, "running", None,
+                                                           "GetProcessTimes 失败")),
+            ("image mismatch", lambda pid: self._ident(r"C:\other\evil.exe", "running", 777, "")),
+            ("status unknown", lambda pid: self._ident("", "unknown", None,
+                                                       "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED）")),
+        ):
+            core.STATE_PATH.unlink(missing_ok=True)
+            c2 = self.make()
+            run_copy.write_text("{}", encoding="utf-8")
+            c2._make_port_copy = lambda preset, port: (str(run_copy), [], "")
+            popen_calls.clear()
+            with mock.patch.object(core.Core, "port_open",
+                                   staticmethod(lambda port, timeout=0.5: False)), \
+                    mock.patch.object(core, "proc_identity", side_effect=ident), \
+                    mock.patch.object(core.subprocess, "Popen",
+                                      side_effect=lambda *a, **k: popen_calls.append(a) or _P()), \
+                    mock.patch.object(core, "_job_assign", return_value=False), \
+                    mock.patch.object(core.subprocess, "run",
+                                      side_effect=AssertionError("启动失败不得 taskkill")):
+                r2 = self._real_start(c2, "singbox", apply_scope=False)
+            self.assertFalse(r2["ok"], desc)
+            self.assertEqual(c2.st.get("state", "degraded"), "degraded", desc)
+            self.assertEqual(c2.st.get("kernel_pid"), 8801, desc)
+            self.assertEqual(c2.st.get("kernel_exe"), target, desc)
+            self.assertFalse(c2.st.get("clean_exit"), desc)
+            self.assertTrue(run_copy.is_file(), f"{desc}: 进程可能仍存活，必须保留配置副本")
+            self.assertIn("身份校验失败", r2.get("error", ""), desc)
 
     def test_kill_owned_without_exe_record_refuses_to_kill(self):
         c = self.make()

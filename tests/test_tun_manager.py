@@ -1031,5 +1031,114 @@ class TestRouteSnapshotPreflight(TunCase):
         self.assertTrue(self.m.st["clean_exit"])
 
 
+
+class TestEngineIdentityStartup(TunCase):
+    """启动成功必须同时满足：running + 映像可读且等于目标 EXE + 创建时间可读并落盘 + 网卡建立。"""
+
+    CREATED = 133000000000000777
+
+    def _ident(self, status="running", exe=None, created=None, error="", exe_error="",
+               created_error=""):
+        d = {"status": status, "alive": status == "running", "exe": exe,
+             "created": created, "winerror": 0, "error": error}
+        if exe_error:
+            d["exe_error"] = exe_error
+        if created_error:
+            d["created_error"] = created_error
+        return d
+
+    def _force_identity(self, fn):
+        p = mock.patch.object(manager_mod, "_proc_identity", side_effect=fn)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_complete_identity_and_adapter_marks_running(self):
+        target = str(ENGINE_EXE)
+        self._force_identity(lambda pid: self._ident("running", target, self.CREATED))
+        r = self.m.start(ctx())
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(self.m.st["state"], "running")
+        self.assertEqual(self.m.st["engine_exe"], target)
+        self.assertEqual(self.m.st.get("engine_exe_actual"), target)
+        self.assertEqual(self.m.st.get("pid_created"), self.CREATED)
+        self.assertEqual(self.m.st.get("engine_identity_status"), "running")
+        self.assertFalse(self.m.st.get("clean_exit"))
+        self.assertEqual(len(self.spawned), 1)
+
+    def _assert_degraded_scene(self, r, reason_part):
+        self.assertFalse(r["ok"])
+        self.assertEqual(r.get("state"), "degraded")
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(self.m.st["pid"], self.spawned[0]["pid"])
+        self.assertEqual(self.m.st["engine_exe"], str(ENGINE_EXE))
+        self.assertEqual(self.m.st["config"], str(self.m.conf_path))
+        self.assertTrue(self.m.conf_path.is_file())
+        self.assertIn(reason_part, self.m.st["last_error"])
+        self.assertEqual(self.taskkills, [], "身份不完整不得直接 taskkill")
+        self.assertEqual(getattr(self.probe, "disabled", []), [], "进程可能仍存活不得禁用网卡")
+
+    def test_running_but_image_unreadable_fails_closed(self):
+        self._force_identity(lambda pid: self._ident(
+            "running", None, self.CREATED, exe_error="QueryFullProcessImageName 失败"))
+        r = self.m.start(ctx())
+        self._assert_degraded_scene(r, "映像")
+        self.assertEqual(self.m.st.get("pid_created"), self.CREATED, "已读到的创建时间应保留")
+        self.assertEqual(self.m.st.get("engine_exe_actual"), "")
+
+    def test_running_but_created_unreadable_fails_closed(self):
+        self._force_identity(lambda pid: self._ident(
+            "running", str(ENGINE_EXE), None, created_error="GetProcessTimes 失败"))
+        r = self.m.start(ctx())
+        self._assert_degraded_scene(r, "创建时间")
+        self.assertIsNone(self.m.st.get("pid_created"))
+
+    def test_image_mismatch_fails_closed_and_keeps_target_not_actual(self):
+        other = r"C:\other\not-our-engine.exe"
+        self._force_identity(lambda pid: self._ident("running", other, self.CREATED))
+        r = self.m.start(ctx())
+        self._assert_degraded_scene(r, "不一致")
+        self.assertEqual(self.m.st["engine_exe"], str(ENGINE_EXE),
+                         "engine_exe 保留本次目标，停止校验才会因不一致拒绝 taskkill")
+        self.assertEqual(self.m.st.get("engine_exe_actual"), other)
+        self.assertIn(other, self.m.st["last_error"])
+        self.assertEqual(self.m.st.get("pid_created"), self.CREATED)
+
+    def test_created_missing_fails_closed(self):
+        self._force_identity(lambda pid: self._ident("running", str(ENGINE_EXE), None))
+        r = self.m.start(ctx())
+        self._assert_degraded_scene(r, "创建时间")
+        self.assertIsNone(self.m.st.get("pid_created"))
+
+    def test_incomplete_at_launch_but_identity_verified_at_stop_rolls_back_to_off(self):
+        target = str(ENGINE_EXE)
+        calls = {"n": 0}
+
+        def ident(pid):
+            if int(pid) in self.killed:
+                return self._ident("exited")
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return self._ident("running", None, self.CREATED,
+                                   exe_error="QueryFullProcessImageName 失败")
+            return self._ident("running", target, self.CREATED)
+
+        self._force_identity(ident)
+        r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(r.get("state"), "off")
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
+        self.assertIsNone(self.m.st["pid"])
+        self.assertEqual(len(self.spawned), 1, "身份失败不应再冷启动重试")
+        self.assertEqual(len(self.taskkills), 1, "停止时身份已可核对，才允许 taskkill")
+        self.assertIn("身份校验失败", self.m.st["last_error"])
+        att = self.m.st.get("attempts") or []
+        self.assertEqual(len(att), 1)
+        self.assertIn("映像", att[0].get("identity_problem", ""))
+        self.assertTrue(self.probe.disabled, "确认进程终止后才允许禁用网卡")
+
+
 if __name__ == "__main__":
     unittest.main()

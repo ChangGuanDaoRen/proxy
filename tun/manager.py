@@ -377,7 +377,7 @@ class TunManager:
         self.st.update({
             "state": "starting", "steps": list(pre["checks"]),
             "warnings": list(ctx.get("warnings") or []), "last_error": "",
-            "pid": None, "pid_created": None, "engine_exe": exe,
+            "pid": None, "pid_created": None, "engine_exe": exe, "engine_exe_actual": "",
             "engine_identity_status": "", "engine_identity_error": "",
             "interface": iface, "address": addr, "api": api,
             "config": str(self.conf_path), "config_sha256": sha,
@@ -418,21 +418,33 @@ class TunManager:
                 self.log(msg)
                 return {"ok": False, "error": msg}
             self._proc = proc
-            self.st.update({"pid": proc.pid, "engine_exe": exe, "pid_created": None,
+            self.st.update({"pid": proc.pid, "engine_exe": exe, "engine_exe_actual": "",
+                            "pid_created": None,
                             "engine_identity_status": "", "engine_identity_error": "",
                             "clean_exit": False})
-            self._record_engine_identity(proc.pid)
+            info = self._record_engine_identity(proc.pid, exe)
             rec.update({"pid": proc.pid, "engine_exe": self.st.get("engine_exe"),
+                        "engine_exe_actual": self.st.get("engine_exe_actual") or "",
                         "pid_created": self.st.get("pid_created"),
                         "identity_status": self.st.get("engine_identity_status") or "",
                         "identity_error": self.st.get("engine_identity_error") or ""})
             self._save()
             ok, secs, last = self.probe.wait_adapter(iface, True, addr, timeout=25)
             self._step("adapter", ok, f"第{attempt}次 {secs}s status={last or '无'}")
-            pstatus = _identity_status(_proc_identity(proc.pid))
+            # 身份必须在启动成功前完整：状态 running、映像可读且等于目标 EXE、创建时间可读且已落盘
+            info = _proc_identity(proc.pid)
+            self._record_engine_identity(proc.pid, exe, info=info)
+            pstatus = _identity_status(info)
+            ident_problem = self._engine_identity_problem(info, exe)
             rec["adapter_ok"] = bool(ok)
             rec["proc_status"] = pstatus
-            if ok and pstatus == STATUS_RUNNING:
+            rec["identity_problem"] = ident_problem
+            rec["engine_exe"] = self.st.get("engine_exe")
+            rec["engine_exe_actual"] = self.st.get("engine_exe_actual") or ""
+            rec["pid_created"] = self.st.get("pid_created")
+            rec["identity_status"] = self.st.get("engine_identity_status") or ""
+            rec["identity_error"] = self.st.get("engine_identity_error") or ""
+            if ok and pstatus == STATUS_RUNNING and not ident_problem:
                 self._record_adapter_identity(iface)
                 break
             tail = "\n".join(self.tail_engine_log(15))
@@ -444,7 +456,8 @@ class TunManager:
             self._step(f"attempt{attempt}_kill", bool(killed.get("ok")),
                        json.dumps(killed, ensure_ascii=False))
             if not killed.get("ok"):
-                msg = (f"第{attempt}次启动失败，且引擎进程未能确认终止"
+                why = (f"（进程身份校验失败：{ident_problem}）" if ident_problem else "")
+                msg = (f"第{attempt}次启动失败{why}，且引擎进程未能确认终止"
                        f"（pid={killed.get('pid') or proc.pid}）：{killed.get('detail') or '原因未知'}；"
                        f"保留 pid/engine_exe/pid_created/配置路径，禁止启动第二个引擎，也不要手动禁用网卡")
                 self.st.update({"state": "degraded", "clean_exit": False, "last_error": msg})
@@ -462,7 +475,8 @@ class TunManager:
             self.st.update({"routes_after": routes_after or [], "attempts": attempts})
             self._save()
             if problems:
-                msg = f"第{attempt}次启动失败后的现场未能清理：{'；'.join(problems)}"
+                why = (f"（{ident_problem}）" if ident_problem else "")
+                msg = f"第{attempt}次启动失败{why}后的现场未能清理：{'；'.join(problems)}"
                 self.st.update({"state": "degraded", "clean_exit": False, "pid": None,
                                 "adapter_identity": None, "last_error": msg})
                 self._save()
@@ -490,10 +504,15 @@ class TunManager:
                     pass
                 continue
             # 最终失败：进程已退出且清理验证通过，才允许回到 off
-            msg = ("引擎启动后没建出网卡（或立刻退出）："
-                   + (tail[-600:] or "无日志")
-                   + "。Wintun 驱动刚卸载时首次建卡可能要 20~30 秒，"
-                     "等 10 秒再点一次通常就成功")
+            if ident_problem:
+                msg = ("引擎启动身份校验失败：" + ident_problem
+                       + "；已确认进程退出且现场清理完成。日志："
+                       + (tail[-600:] or "无日志"))
+            else:
+                msg = ("引擎启动后没建出网卡（或立刻退出）："
+                       + (tail[-600:] or "无日志")
+                       + "。Wintun 驱动刚卸载时首次建卡可能要 20~30 秒，"
+                         "等 10 秒再点一次通常就成功")
             self.st.update({"state": "off", "clean_exit": True, "pid": None,
                             "pid_created": None, "adapter_identity": None,
                             "last_error": msg, "routes_after": routes_after or [],
@@ -528,16 +547,54 @@ class TunManager:
                 "warnings": self.st["warnings"],
                 "routes_before": routes_before, "routes_after": routes_after}
 
-    def _record_engine_identity(self, pid):
-        """记录本次引擎进程的映像与创建时间，供之后终止前核对身份（防 PID 复用误杀）。"""
-        info = _proc_identity(pid)
+    def _record_engine_identity(self, pid, target_exe=None, info=None):
+        """记录本次引擎进程的映像与创建时间，供之后终止前核对身份（防 PID 复用误杀）。
+
+        映像与目标 EXE 不一致时不把 engine_exe 覆盖成实际映像（避免停止时误把
+        不是目标的进程当自己的）；实际观测到的映像另存 engine_exe_actual。
+        """
+        if info is None:
+            info = _proc_identity(pid)
         st = _identity_status(info)
         self.st["engine_identity_status"] = st
-        self.st["engine_identity_error"] = info.get("error") or ""
-        if info.get("exe"):
-            self.st["engine_exe"] = info["exe"]
+        errs = []
+        if info.get("error"):
+            errs.append(str(info["error"]))
+        if info.get("exe_error"):
+            errs.append(str(info["exe_error"]))
+        if info.get("created_error"):
+            errs.append(str(info["created_error"]))
+        self.st["engine_identity_error"] = "；".join(errs)
+        actual_exe = str(info.get("exe") or "")
+        self.st["engine_exe_actual"] = actual_exe
+        if actual_exe and (target_exe is None or self._same_exe(target_exe, actual_exe)):
+            self.st["engine_exe"] = actual_exe
         if info.get("created") is not None:
             self.st["pid_created"] = int(info["created"])
+        return info
+
+    def _engine_identity_problem(self, info, target_exe):
+        """检查本次启动的 TUN 引擎身份是否完整；返回空串表示完整可用。"""
+        status = _identity_status(info)
+        if status == STATUS_EXITED:
+            return "引擎进程已退出"
+        if status == STATUS_UNKNOWN:
+            return "无法确认引擎进程状态：" + (info.get("error") or "查询失败")
+        cur_exe = info.get("exe")
+        cur_created = info.get("created")
+        if not cur_exe:
+            return ("读不到引擎进程映像路径"
+                    + (f"（{info.get('exe_error')}）" if info.get("exe_error") else ""))
+        if not self._same_exe(target_exe, cur_exe):
+            return f"引擎进程映像 {cur_exe} 与本次启动目标 {target_exe} 不一致"
+        if cur_created is None:
+            return ("读不到引擎进程创建时间"
+                    + (f"（{info.get('created_error')}）" if info.get("created_error") else ""))
+        if self.st.get("pid_created") is None:
+            return "引擎进程创建时间未写入状态记录"
+        if int(self.st["pid_created"]) != int(cur_created):
+            return "状态记录的进程创建时间与当前进程不一致"
+        return ""
 
     @staticmethod
     def _same_exe(a, b):
