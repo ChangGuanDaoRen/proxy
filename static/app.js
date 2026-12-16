@@ -1809,5 +1809,8 @@ window.addEventListener("popstate", function () {
   await refreshState();
   await loadMatrix();
   onViewChange((location.hash || "").replace(/^#/, "") || "objects");
-  setInterval(refreshState, 3000);
+  setInterval(function () {
+    if (document.hidden) return;      // 窗口在后台就不请求
+    refreshState();
+  }, 3000);
 })();

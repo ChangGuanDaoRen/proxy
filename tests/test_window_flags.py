@@ -180,6 +180,14 @@ class TestRecoverHiddenFlags(unittest.TestCase):
         self.assertTrue(flags & 0x00000200)  # CREATE_NEW_PROCESS_GROUP
 
 
+class TestFrontendRefreshTimer(unittest.TestCase):
+    def test_refresh_state_timer_skips_when_document_hidden(self):
+        js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        idx = js.rindex("setInterval(function () {")
+        block = js[idx:idx + 220]
+        self.assertIn("if (document.hidden) return;", block)
+        self.assertIn("refreshState();", block)
+
 
 if __name__ == "__main__":
     unittest.main()
