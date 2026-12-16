@@ -4424,25 +4424,43 @@ class Core:
             self.log("TUN模式已接管系统流量")
         return r
 
-    def _tun_flag(self, on):
+    def _tun_flag(self, on, clear_migrated=None):
         """把 tun.enabled 与 tun_enabled 镜像写成 on（运行态与用户意图保持一致）。
 
         TUN 确实关掉时，active_objects 里的 "tun" 也要摘掉：否则界面会一直显示
         「生效中：TUN全局接管」，而实际早已回到 off。
+        clear_migrated=True 只在用户明确启用 TUN 且保存成功时清除旧配置迁移标记。
+        返回保存结果 dict（ok/error/had_marker/marker_cleared），不吞写入失败。
         """
+        if clear_migrated is None:
+            clear_migrated = bool(on)
         with self.lock:
             cfg = json.loads(json.dumps(self.config))
-            cfg.setdefault("tun", {})["enabled"] = bool(on)
+            tun_cfg = cfg.setdefault("tun", {})
+            had_marker = isinstance(tun_cfg, dict) and "_migrated_from" in tun_cfg
+            if not isinstance(tun_cfg, dict):
+                tun_cfg = {}
+                cfg["tun"] = tun_cfg
+            tun_cfg["enabled"] = bool(on)
             cfg["tun_enabled"] = bool(on)
+            if clear_migrated:
+                tun_cfg.pop("_migrated_from", None)
             px = cfg.setdefault("proxy", {})
             if not on:
                 act = [x for x in (px.get("active_objects") or []) if x != "tun"]
                 px["active_objects"] = act
                 px["scope"] = "tun" if "tun" in act else (("browser" if act else "none"))
             try:
-                self.save_config(cfg)
+                saved = self.save_config(cfg)
             except Exception as e:  # noqa: BLE001
-                self.log(f"写回 tun.enabled 失败：{e}")
+                saved = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            saved_ok = isinstance(saved, dict) and saved.get("ok") is True
+            err = ""
+            if not saved_ok:
+                err = str(saved.get("error") if isinstance(saved, dict) else "保存返回值不是对象")
+                self.log(f"写回 tun.enabled 失败：{err}")
+            return {"ok": saved_ok, "error": err, "had_marker": had_marker,
+                    "marker_cleared": bool(clear_migrated and had_marker and saved_ok)}
 
     @_locked
     def tun_stop(self, reason="用户关闭TUN"):
@@ -4483,11 +4501,17 @@ class Core:
             pid = self.tun.st.get("pid")
             if pid and proc_info(pid)[1]:
                 with self.lock:
-                    cfg = json.loads(json.dumps(self.config))
-                    cfg.setdefault("tun", {})["enabled"] = True
-                    cfg["tun_enabled"] = True
-                    self.save_config(cfg)
-                return {"ok": True, "state": "running", "pid": pid, "already": True}
+                    saved = self._tun_flag(True, clear_migrated=True)
+                out = {"ok": True, "state": "running", "pid": pid, "already": True,
+                       "saved": bool(saved.get("ok"))}
+                if saved.get("had_marker"):
+                    out["migration_marker_cleared"] = bool(saved.get("marker_cleared"))
+                if not saved.get("ok"):
+                    warn = "TUN已在运行，但写config.json失败：" + str(saved.get("error") or "未知原因")
+                    if saved.get("had_marker"):
+                        warn += "；旧迁移标记未确认清除"
+                    out["warnings"] = [warn]
+                return out
         r = self.tun_start(preset_id) if on else self.tun_stop("关闭TUN模式")
         if not r.get("ok"):
             if on and r.get("retryable"):
@@ -4496,13 +4520,15 @@ class Core:
                 self.log("首次建卡失败（可重试），已安排10秒后自动重试一次")
             return r
         with self.lock:
-            cfg = json.loads(json.dumps(self.config))
-            cfg.setdefault("tun", {})["enabled"] = on
-            cfg["tun_enabled"] = on
-            saved = self.save_config(cfg)
+            saved = self._tun_flag(on, clear_migrated=bool(on))
         r["saved"] = bool(saved.get("ok"))
+        if on and saved.get("had_marker"):
+            r["migration_marker_cleared"] = bool(saved.get("marker_cleared"))
         if not saved.get("ok"):
-            r["warnings"] = (r.get("warnings") or []) + ["运行态已切换，但写config.json失败：" + str(saved.get("error"))]
+            warn = "运行态已切换，但写config.json失败：" + str(saved.get("error") or "未知原因")
+            if on and saved.get("had_marker"):
+                warn += "；旧迁移标记未确认清除"
+            r["warnings"] = (r.get("warnings") or []) + [warn]
         return r
 
     @_locked

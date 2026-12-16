@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import core  # noqa: E402
+import recover  # noqa: E402
 from tun import manager as manager_mod  # noqa: E402
 
 # 在 setUp 打桩之前抓住真实实现：个别用例要验证「等端口」的真实循环
@@ -826,6 +827,127 @@ class TestExistingKernelIdentity(CoreTunCase):
         after = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
                                           "kernel_preset")}
         self.assertEqual(after, before)
+
+
+class TestLegacyMigrationLifecycle(CoreTunCase):
+    """旧 tun_enabled=true 的迁移标记只在用户明确启用成功且落盘后清除。"""
+
+    def _legacy_make(self, tun_enabled=True):
+        cfg = json.loads(json.dumps(MINIMAL))
+        fake_exe = self.tmp / "sing-box.exe"
+        for k in cfg["kernels"]:
+            k["exe"] = str(fake_exe)
+            k["work_dir"] = str(self.tmp)
+        if tun_enabled is not None:
+            cfg["tun_enabled"] = tun_enabled
+        self.write_config(cfg)
+        return self.make()
+
+    def _disk_cfg(self):
+        return json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+
+    def _recover_wants_tun(self):
+        with mock.patch.object(recover, "ROOT", self.tmp):
+            return recover._read_tun_enabled()
+
+    def test_legacy_migration_keeps_marker_and_recover_does_not_auto_enable(self):
+        c = self._legacy_make(True)
+        self.assertTrue(c.config["tun"]["enabled"])
+        self.assertEqual(c.config["tun"].get("_migrated_from"), "tun_enabled")
+        disk = self._disk_cfg()
+        self.assertEqual(disk["tun"].get("_migrated_from"), "tun_enabled")
+        want, stage, err = self._recover_wants_tun()
+        self.assertIs(want, False)
+        self.assertEqual(err, "")
+
+    def test_explicit_enable_success_clears_marker_and_recover_sees_true(self):
+        c = self._legacy_make(True)
+        c.tun_start = mock.Mock(return_value={"ok": True, "state": "running", "pid": 123})
+        r = c.tun_set_enabled(True)
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertTrue(r.get("saved"))
+        self.assertTrue(r.get("migration_marker_cleared"))
+        disk = self._disk_cfg()
+        self.assertTrue(disk["tun"]["enabled"])
+        self.assertNotIn("_migrated_from", disk["tun"])
+        self.assertNotIn("_migrated_from", c.config["tun"])
+        want, stage, err = self._recover_wants_tun()
+        self.assertIs(want, True)
+        self.assertEqual(err, "")
+
+    def test_enable_failure_keeps_marker_and_config_unchanged(self):
+        c = self._legacy_make(True)
+        before = core.CONFIG_PATH.read_bytes()
+        c.tun_start = mock.Mock(return_value={"ok": False, "error": "预检未通过"})
+        r = c.tun_set_enabled(True)
+        self.assertFalse(r["ok"])
+        self.assertEqual(core.CONFIG_PATH.read_bytes(), before)
+        self.assertEqual(self._disk_cfg()["tun"].get("_migrated_from"), "tun_enabled")
+        self.assertEqual(c.config["tun"].get("_migrated_from"), "tun_enabled")
+        self.assertIs(self._recover_wants_tun()[0], False)
+
+    def test_enable_success_but_save_failure_keeps_marker_and_warns(self):
+        c = self._legacy_make(True)
+        c.tun_start = mock.Mock(return_value={"ok": True, "state": "running", "pid": 123})
+        c.save_config = mock.Mock(return_value={"ok": False, "error": "磁盘只读"})
+        r = c.tun_set_enabled(True)
+        self.assertTrue(r["ok"])
+        self.assertIs(r.get("saved"), False)
+        self.assertIs(r.get("migration_marker_cleared"), False)
+        self.assertTrue(any("迁移标记" in w and "磁盘只读" in w
+                            for w in (r.get("warnings") or [])))
+        self.assertEqual(self._disk_cfg()["tun"].get("_migrated_from"), "tun_enabled")
+        self.assertEqual(c.config["tun"].get("_migrated_from"), "tun_enabled")
+        self.assertIs(self._recover_wants_tun()[0], False)
+
+    def test_idempotent_enable_when_running_clears_marker(self):
+        c = self._legacy_make(True)
+        c.tun.st.update({"state": "running", "pid": 123})
+        with mock.patch.object(core, "proc_info", return_value=(str(self.tmp / "sing-box.exe"), True)):
+            r = c.tun_set_enabled(True)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r.get("already"))
+        self.assertTrue(r.get("saved"))
+        self.assertTrue(r.get("migration_marker_cleared"))
+        disk = self._disk_cfg()
+        self.assertTrue(disk["tun"]["enabled"])
+        self.assertNotIn("_migrated_from", disk["tun"])
+        self.assertNotIn("_migrated_from", c.config["tun"])
+        self.assertIs(self._recover_wants_tun()[0], True)
+
+    def test_idempotent_enable_save_failure_reports_warning_and_keeps_marker(self):
+        c = self._legacy_make(True)
+        c.tun.st.update({"state": "running", "pid": 123})
+        c.save_config = mock.Mock(side_effect=OSError("拒绝写入"))
+        with mock.patch.object(core, "proc_info", return_value=(str(self.tmp / "sing-box.exe"), True)):
+            r = c.tun_set_enabled(True)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r.get("already"))
+        self.assertIs(r.get("saved"), False)
+        self.assertIs(r.get("migration_marker_cleared"), False)
+        self.assertTrue(any("拒绝写入" in w and "迁移标记" in w
+                            for w in (r.get("warnings") or [])))
+        self.assertEqual(self._disk_cfg()["tun"].get("_migrated_from"), "tun_enabled")
+        self.assertEqual(c.config["tun"].get("_migrated_from"), "tun_enabled")
+        self.assertIs(self._recover_wants_tun()[0], False)
+
+    def test_new_complete_config_behavior_unchanged(self):
+        cfg = json.loads(json.dumps(MINIMAL))
+        fake_exe = self.tmp / "sing-box.exe"
+        for k in cfg["kernels"]:
+            k["exe"] = str(fake_exe)
+            k["work_dir"] = str(self.tmp)
+        cfg["tun"] = {"enabled": True, "exe": str(fake_exe), "work_dir": str(self.tmp)}
+        self.write_config(cfg)
+        c = self.make()
+        self.assertNotIn("_migrated_from", c.config["tun"])
+        want, stage, err = self._recover_wants_tun()
+        self.assertIs(want, True)
+        self.assertEqual(err, "")
+        # 关闭成功仍写 enabled=false，且不会因为关闭而错误修改其它配置
+        with mock.patch.object(core.Core, "tun_stop", return_value={"ok": True}):
+            c.tun_set_enabled(False)
+        self.assertFalse(c.config["tun"]["enabled"])
 
 
 if __name__ == "__main__":
