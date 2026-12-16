@@ -14,11 +14,13 @@
   - 幂等：重复运行不产生副作用；不动用户已开的浏览器窗口。
 """
 import json
+import os
 import socket
 import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -74,13 +76,74 @@ def spawn_detached(args, cwd):
     return p.pid
 
 
+def _read_service_cfg():
+    """读 config.json 的 service 段；失败返回 (None, 可读错误)。"""
+    try:
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        svc = cfg.get("service") or {}
+        if not isinstance(svc, dict):
+            return None, "config.json 的 service 不是对象"
+        return svc, ""
+    except Exception as e:  # noqa: BLE001
+        return None, f"读取 config.json 失败：{type(e).__name__}: {e}"
+
+
+def _auth_headers(service):
+    """根据 service 配置生成请求头；开启认证但没令牌时返回 (None, 错误)。"""
+    if service.get("auth_enabled") or service.get("allow_lan"):
+        tok = str(service.get("auth_token") or "").strip()
+        if not tok:
+            return None, "面板已开启认证（或 allow_lan=true）但 config.json 没有 auth_token"
+        return {"Authorization": "Bearer " + tok}, ""
+    return {}, ""
+
+
 def action(name, params=None, timeout=180):
+    svc, err = _read_service_cfg()
+    if svc is None:
+        raise RuntimeError(err)
+    auth, aerr = _auth_headers(svc)
+    if auth is None:
+        raise RuntimeError(aerr)
     body = json.dumps({"action": name, "params": params or {}}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    headers.update(auth)
     req = urllib.request.Request(f"http://127.0.0.1:{PANEL_PORT}/api/action", data=body,
-                                 headers={"Content-Type": "application/json"})
+                                 headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RuntimeError("面板认证失败（HTTP 401）：请检查 config.json 的 service.auth_token") from e
+        raise RuntimeError(f"面板请求失败（HTTP {e.code}）") from e
+
+
+def panel_health(timeout=5):
+    """真实健康检查：GET /api/state 且返回 ok=true + state。返回 (ok, detail)。"""
+    svc, err = _read_service_cfg()
+    if svc is None:
+        return False, err
+    auth, aerr = _auth_headers(svc)
+    if auth is None:
+        return False, aerr
+    req = urllib.request.Request(f"http://127.0.0.1:{PANEL_PORT}/api/state", headers=auth)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False, f"HTTP {resp.status}"
+            data = json.loads(resp.read().decode("utf-8"))
+        if not (isinstance(data, dict) and data.get("ok") is True and isinstance(data.get("state"), dict)):
+            return False, "响应不是预期的 /api/state 结构"
+        return True, "ok"
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return False, "面板认证失败（HTTP 401）"
+        return False, f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
 
 
 def probe(host, path="/generate_204", port=443, timeout=20):
@@ -130,21 +193,67 @@ def _proc_start_epoch(pid):
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
-             f"(Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()"],
+             f"(Get-Process -Id {int(pid)} -ErrorAction Stop).StartTime.ToFileTimeUtc()"],
             capture_output=True, text=True, timeout=30).stdout.strip()
         return int(out.splitlines()[0]) / 1e7 - 11644473600
     except Exception:
         return None
 
 
+def _pid_alive(pid):
+    """进程是否存活；查不到时保守当作还活着（避免误以为已退出）。"""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
+                             capture_output=True, timeout=10).stdout.decode("gbk", "replace")
+        return str(int(pid)) in out
+    except Exception:
+        return True
+
+
+def _proc_cmdline(pid):
+    """读进程命令行（只读）。拿不到返回空串。"""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' "
+             f"-ErrorAction SilentlyContinue).CommandLine"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        return out
+    except Exception:
+        return ""
+
+
+def _is_our_panel(pid):
+    """确认监听 8801 的进程确实属于本项目（命令行指向本目录的 server.py）。"""
+    cmd = _proc_cmdline(pid)
+    if not cmd:
+        return False, "读不到进程命令行，无法确认身份"
+    norm = cmd.replace("/", "\\").lower()
+    want = str((ROOT / "server.py").resolve()).lower()
+    if want in norm or ("server.py" in norm and str(ROOT).lower() in norm):
+        return True, "server.py"
+    return False, "命令行不是本项目面板：" + cmd[:160]
+
+
+_EXCLUDE_DIRS = {"runtime", "temp", "tests", "__pycache__", ".git", ".local", "kernels",
+                 "node_modules", ".venv", "venv", "env", "dist", "build", "site-packages",
+                 ".idea", ".vscode"}
+
+
+def _iter_runtime_sources():
+    """项目真正参与运行的 Python 源码 + config.json（排除 runtime/缓存/测试/第三方目录）。"""
+    yield ROOT / "config.json"
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in _EXCLUDE_DIRS and not d.startswith(".")]
+        for fn in filenames:
+            if fn.endswith(".py"):
+                yield Path(dirpath) / fn
+
+
 def _newest_source_mtime():
     """源码与配置里最新的修改时刻：比面板启动还新，说明面板内存里是过期的东西。"""
-    files = list(ROOT.glob("*.py")) + [ROOT / "config.json"]
-    tun_dir = ROOT / "tun"
-    if tun_dir.is_dir():
-        files += list(tun_dir.glob("*.py"))
     mt = 0.0
-    for f in files:
+    for f in _iter_runtime_sources():
         try:
             mt = max(mt, f.stat().st_mtime)
         except OSError:
@@ -152,13 +261,41 @@ def _newest_source_mtime():
     return mt
 
 
+def _wait_new_panel(spawned_pid, timeout=40):
+    """等新面板就绪：监听者 pid 必须是刚拉起的那个，且 /api/state 健康检查通过。"""
+    end = time.time() + timeout
+    last = "未监听"
+    while time.time() < end:
+        if not _pid_alive(spawned_pid):
+            return False, f"新面板进程 pid={spawned_pid} 已退出"
+        if port_open(PANEL_PORT):
+            lp = _panel_pid(PANEL_PORT)
+            if lp != spawned_pid:
+                last = f"端口 {PANEL_PORT} 监听者 pid={lp}，不是新拉起的 pid={spawned_pid}"
+            else:
+                ok, detail = panel_health()
+                if ok:
+                    return True, f"pid={spawned_pid} 健康检查通过"
+                last = f"pid={lp} 已监听但健康检查失败：{detail}"
+        time.sleep(0.5)
+    return False, last
+
+
 def main():
     log("=== recover 开始 ===")
     # 1) 面板（2026-12-14 PAC 下线：不再有 8767 服务要拉）
     #    面板在听但源码/配置比它新 → 它内存里是过期规则，先优雅停 TUN 再重启面板。
-    #    2026-12-15 就是这么翻的车：旧面板内存里的配置把新加的 35 条规则覆盖掉了。
-    pid = _panel_pid(PANEL_PORT) if port_open(PANEL_PORT) else None
+    #    重启前先核对监听进程身份，taskkill 后必须确认旧 PID 消失且端口释放。
+    listening = port_open(PANEL_PORT)
+    pid = _panel_pid(PANEL_PORT) if listening else None
+    if listening and not pid:
+        log(f"端口 {PANEL_PORT} 在监听但查不到监听进程 PID；中止恢复，不启动第二个实例")
+        return 6
     if pid:
+        ours, why = _is_our_panel(pid)
+        if not ours:
+            log(f"端口 {PANEL_PORT} 被非本项目进程占用（pid={pid}：{why}）；中止恢复，不杀不明进程")
+            return 6
         started = _proc_start_epoch(pid)
         newest = _newest_source_mtime()
         if started and newest > started + 1:
@@ -170,24 +307,36 @@ def main():
                 log(f"停 TUN 失败（继续重启）：{type(e).__name__}: {e}")
             time.sleep(2)
             try:
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                               capture_output=True, timeout=20)
+                r = subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                                   capture_output=True, timeout=20)
+                if r.returncode != 0:
+                    log(f"taskkill 返回码 {r.returncode}（旧面板 pid={pid}）")
             except Exception as e:  # noqa: BLE001
                 log(f"taskkill 失败：{type(e).__name__}: {e}")
-            for _ in range(20):
-                if not port_open(PANEL_PORT):
+            gone = False
+            for _ in range(30):
+                if not _pid_alive(pid) and not port_open(PANEL_PORT):
+                    gone = True
                     break
                 time.sleep(0.5)
-            log(f"旧面板已停止，端口 {PANEL_PORT} 空闲={not port_open(PANEL_PORT)}")
+            if not gone:
+                log(f"旧面板未能完全退出（pid存活={_pid_alive(pid)}，端口占用={port_open(PANEL_PORT)}）；"
+                    f"中止恢复，不启动第二个实例")
+                return 7
+            log(f"旧面板已停止（pid={pid}），端口 {PANEL_PORT} 已释放")
             pid = None
     if pid:
-        log(f"面板已在 {PANEL_PORT} 监听（pid={pid}，配置不旧），跳过")
-    else:
-        pid = spawn_detached([str(PYTHONW), str(ROOT / "server.py")], ROOT)
-        ok = wait_port(PANEL_PORT, 40)
-        log(f"面板拉起 pid={pid} 监听={ok}")
+        ok, detail = panel_health()
         if not ok:
-            log("面板没起来，放弃（不改 HKCU）")
+            log(f"现有面板 pid={pid} 健康检查失败：{detail}；中止恢复")
+            return 8
+        log(f"面板已在 {PANEL_PORT} 监听（pid={pid}，配置不旧，健康检查通过），跳过")
+    else:
+        new_pid = spawn_detached([str(PYTHONW), str(ROOT / "server.py")], ROOT)
+        ok, detail = _wait_new_panel(new_pid, 40)
+        log(f"面板拉起 pid={new_pid} 就绪={ok}（{detail}）")
+        if not ok:
+            log("面板没起来或健康检查未通过，放弃（不改 HKCU）")
             return 2
     # 2) 让「系统全局」生效：面板按选中内核起内核并写固定端口代理
     try:
@@ -226,9 +375,19 @@ def main():
         if " 200" not in res and " 204" not in res and " 302" not in res:
             bad += 1
     # 5) 节点池自动维护（后台独立进程；用临时 sing-box 测速，不切在线内核、不碰 TUN）
+    #    nodes.py auto 自带单实例锁；这里先看一眼锁是否被占，被占就跳过，不重复拉起测速。
     try:
-        pid_auto = spawn_detached([str(PYTHONW), str(ROOT / "nodes.py"), "auto"], ROOT)
-        log(f"节点池自动维护已在后台启动 pid={pid_auto}（日志 runtime\\nodes-auto.log）")
+        import nodes as nodes_mod
+        try:
+            with nodes_mod.file_lock(nodes_mod.AUTO_LOCK_FILE, timeout=0.0, label="节点自动维护"):
+                busy = False
+        except nodes_mod.LockError:
+            busy = True
+        if busy:
+            log("节点池自动维护已在运行，跳过重复启动")
+        else:
+            pid_auto = spawn_detached([str(PYTHONW), str(ROOT / "nodes.py"), "auto"], ROOT)
+            log(f"节点池自动维护已在后台启动 pid={pid_auto}（日志 runtime\\nodes-auto.log）")
     except Exception as e:  # noqa: BLE001
         log(f"节点池自动维护启动失败：{type(e).__name__}: {e}")
     log(f"=== recover 结束 失败项={bad} ===")
