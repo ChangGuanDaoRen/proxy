@@ -15,9 +15,12 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
 - **系统代理可还原**：改之前记住原值，停止时逐字段还原；有幂等标志，不会漏还原。
 - **开机自恢复**：`recover.py`依次拉起面板、内核，再做出网自检（可选，需自己建快捷方式/计划任务）；
   当 `allow_lan=true` 时会带 Bearer 令牌调用面板 API，重启旧面板前核对命令行身份/旧 PID 退出/端口释放，
-  新面板要监听 PID 匹配且 `/api/state` 健康检查通过才算就绪；`targets.set_active` 返回 `ok=false` 直接判失败，
-  `tun.enabled=true` 时除检查 `tun.enable` 返回值外还要用 `tun.status` 确认最终 `state=running`，否则恢复脚本返回非零；
-  `tun.enabled=false` 不要求 TUN running；后台以单实例方式拉起 `nodes.py auto`（节点池自动维护，独立日志，不影响代理恢复结论）。
+  新面板要监听 PID 匹配且 `/api/state` 健康检查通过才算就绪；`targets.set_active` 返回 `ok=false` 直接判失败。
+  与 `tun.recover` 的分工：Core 的 `tun.recover` 只接管仍在运行的旧引擎或清理已退出残留（回到 `off`），不等于重新启用 TUN；
+  `recover.py` 按新版 `tun.enabled` 决定是否恢复 TUN：`tun.enabled=true` 时检查 `tun.enable` 返回值并用 `tun.status`
+  确认最终 `state=running`，否则返回非零；`tun.enabled=false` 不要求 TUN running。旧 `tun_enabled=true` 首次迁移只保留标记，
+  `recover.py` 不自动启用；用户通过面板明确启用 TUN 且配置保存成功后清除迁移标记，之后重启按新版 `tun.enabled=true` 正常恢复。
+  后台以单实例方式拉起 `nodes.py auto`（节点池自动维护，独立日志，不影响代理恢复结论）。
 - **TUN全局接管（可选）**：独立sing-box实例把系统流量抓进虚拟网卡，按统一规则分DIRECT、PROXY、BLOCK；
   IPv4与IPv6一起接管；换出口内核不重建网卡。**只要内核能开一个socks5或http本地入站就能当TUN出口**，
   端口由程序内部决定的内核（psiphon）会在启动后自动识别其端口。需要管理员权限与`wintun.dll`，
@@ -100,7 +103,7 @@ python server.py
 | `tun/` | TUN接管层：只读预检、配置生成、Windows只读探针、引擎进程身份与状态机、故障回落 |
 | `docs/` | `AUDIT-TUN.md`（架构审计与实测依据）、`TUN.md`（启用步骤与排错） |
 | `nodes.py` | 订阅/分享链接 → sing-box配置（节点池，可选）；自动维护保留用户设置 + 跨进程锁 + 暂存提交 |
-| `recover.py` | 开机/崩溃后的自恢复（读认证令牌、核对面板身份、健康检查、源码过期扫描） |
+| `recover.py` | 开机/崩溃后的自恢复（读认证令牌、核对面板身份、健康检查、源码过期扫描；按新版 `tun.enabled=true` 恢复 TUN，旧迁移标记不自动启用） |
 | `panel.html` + `static/` | 前端 |
 | `tests/` | 纯函数单测 |
 | `smoke.py` | 冒烟检查（对外行为） |

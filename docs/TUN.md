@@ -259,9 +259,9 @@ UDP 能不能过则完全看它是否支持 SOCKS5 UDP ASSOCIATE，与「它是�
 | 网卡残留 | 仅在进程确认终止后才处理：先等 Wintun 自行销毁；仍存在时用 `Get-NetAdapter` 区分 `enabled`/`disabled` 并核对归属（启动记录或 `SWD\Wintun` 设备身份），确认属于本项目才尝试 `netsh interface set interface admin=disable`；设备仍在但已确认禁用且无残留路由按安全回落处理；身份不匹配/未知/禁用后仍启用或有路由残留 → `degraded` |
 | 启动前无路由快照 | IPv4（`tun.ipv6=true` 时含 IPv6）默认路由读不到或在可比较基线建立前拒绝启动，不 spawn 引擎、不改网络 |
 | 启动失败回滚 | 每次尝试失败先看 `_stop_proc` 结果：进程未确认终止（身份未知/taskkill 失败/仍存活）立即进 `degraded`、保留 pid/映像/创建时间/配置、不重试、不禁网卡；确认退出且现场清理通过才允许冷启动重试一次，两次都清理通过但未建出网卡才回 `off`；第一次日志另存 `engine.log.attempt1` |
-| 面板崩溃或被强杀 | 下次启动 `tun.recover()`：进程还在就接管状态；进程没了才**自动收拾**（核对身份停残留引擎、禁残留网卡、核对残留路由与默认路由）回到 `off`，收拾不干净才写 `degraded` |
+| 面板崩溃或被强杀 | 下次启动 `tun.recover()`：进程还在就接管状态；进程没了才**自动收拾**（核对身份停残留引擎、禁残留网卡、核对残留路由与默认路由）回到 `off`，收拾不干净才写 `degraded`。**`tun.recover` 只做接管/清理，不等于重新启用 TUN** |
 | 上次失败后想重来 | 直接点 TUN 卡片：`start()` 会先清理现场再启动（清理结果不干净则拒绝启动）；也可点「清理残留」或调 `tun.recover` |
-| 系统重启 | 面板起来后同上判定。**不会自动启用TUN**（避免在没管理员令牌的会话里反复失败） |
+| 系统重启（开机自恢复脚本） | 与 Core 的 `tun.recover` 分工不同：`recover.py` 拉起面板和出口内核后，按**新版完整配置**的 `tun.enabled` 判断——`true` 时调用 `tun.enable` 并用 `tun.status` 确认最终 `state=running`（失败返回非零），`false` 时不要求 TUN running；旧 `tun_enabled=true` 首次迁移带 `_migrated_from=tun_enabled` 标记，**首次不会自动启用 TUN**；用户通过面板明确启用成功并落盘后清除该标记，之后重启按新版 `tun.enabled=true` 正常恢复 |
 | 配置生成/校验失败 | 直接返回错误，不拉起进程，不改任何网络状态 |
 | 出口内核起不来 | 在 `tun_ctx` 阶段返回错误，TUN 不会启动（避免「接管了却无处转发」）；回滚失败会在结果里列出 |
 | 出口热切换失败 | 先尝试 clash_api；失败且 `restart=True` 时受控重启（先 `stop` 再 `start`），会短暂断流；旧内核终止失败则取消切换 |
@@ -282,7 +282,8 @@ UDP 能不能过则完全看它是否支持 SOCKS5 UDP ASSOCIATE，与「它是�
 - 内核启停、切换、更新、节点池：行为不变；TUN运行中换内核走`stop_kernel_only`，
   不再走`stop()`（否则会把TUN一起掀了）；
 - 旧配置：没有`tun`段的`config.json`会在加载时自动补全并备份快照；
-  旧`tun_enabled=true`迁移成`tun.enabled=true`，但**不会**因此自动接管系统流量。
+  旧`tun_enabled=true`迁移成`tun.enabled=true`并带`_migrated_from=tun_enabled`标记，**首次不会**因此自动接管系统流量；
+  只有用户在面板明确启用 TUN 且配置保存成功后才会清除该迁移标记，此后重启按新版 `tun.enabled=true` 语义恢复。
 
 ## 11. 测试
 
@@ -291,7 +292,7 @@ python -m unittest discover -s tests -v     :: 全部单测（无 sing-box/无 k
 python smoke.py                             :: 冒烟，含「TUN 配置过官方校验」与「网卡残留」检查
 ```
 
-2026-12-16 复核：本机全量 unittest 389 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
+2026-12-16 复核：本机全量 unittest 486 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
 `smoke.py` 33 项通过；在剥离 `kernels/`、`runtime/` 的干净工作树上 unittest 亦通过（8 项明确 skip）。
 
 **仍需真机管理员会话逐条验收**：真机建网卡与路由回落、进程身份创建时间真实查询、clash_api 热切换、引擎崩溃检测的完整步骤见第7节。
