@@ -55,6 +55,8 @@ AUTO_PORT = 17999
 AUTO_API = "127.0.0.1:9099"
 SINGBOX_EXE = os.path.join(HERE, "kernels", "singbox", "sing-box.exe")
 AUTO_LOG = os.path.join(HERE, "runtime", "nodes-auto.log")
+# 失败订阅源的历史节点标记为 stale 后的保留时效（天）；过期后下次刷新不再保留
+STALE_TTL_DAYS = 7
 SUB_SOURCES = [
     ("pawdroid", "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub"),
     ("v2rayfree", "https://raw.githubusercontent.com/free-nodes/v2rayfree/main/sub"),
@@ -93,24 +95,51 @@ def _b64_text(raw):
     return out if "://" in out else txt
 
 
-def iter_subs(sources, timeout=8):
-    """按源产出 (source, uri)：先直连、失败再经 17890；单源失败只告警，不中断其余源。"""
+def fetch_subs_status(sources, timeout=8):
+    """按源抓取并返回 (entries, statuses)。
+
+    entries: [(source, uri)]；
+    statuses: [{source, fetch_status, fetched_at, error_type, raw_count, via}]。
+    fetch_status: ok（拿到节点）/ empty（请求成功但没有节点）/ failed（请求失败）。
+    失败信息只记异常类型名，不包含 URL、节点凭据或原始分享链接。
+    """
+    entries, statuses = [], []
     for item in sources:
         name, url = (item[0], item[1]) if isinstance(item, (tuple, list)) else \
             ("sub-" + hashlib.sha1(str(item).encode()).hexdigest()[:8], item)
-        raw, via = None, "direct"
+        raw, via, last_err = None, "direct", ""
         for proxy, via in ((None, "direct"), (PROXY, "proxy")):
             try:
                 raw = _raw(url, timeout, proxy)
                 break
             except Exception as exc:
-                print("[warn] 源 %s %s 抓取失败: %s" % (name, via, type(exc).__name__), file=sys.stderr)
+                last_err = type(exc).__name__
+                print("[warn] 源 %s %s 抓取失败: %s" % (name, via, last_err), file=sys.stderr)
+        rec = {"source": name, "fetch_status": "failed", "fetched_at": _stamp(),
+               "error_type": "", "raw_count": 0, "via": ""}
         if raw is None:
+            rec["error_type"] = last_err or "UnknownError"
+            statuses.append(rec)
             continue
         lines = [ln.strip() for ln in _b64_text(raw).splitlines() if ln.strip()]
+        uris = [ln for ln in lines if "://" in ln and not ln.startswith("#")]
         print("[fetch] %-10s %-6s bytes=%-6d lines=%d" % (name, via, len(raw), len(lines)))
-        for ln in lines:
-            if "://" in ln and not ln.startswith("#"): yield name, ln
+        rec["raw_count"] = len(uris)
+        rec["via"] = via
+        if uris:
+            rec["fetch_status"] = "ok"
+            entries.extend((name, uri) for uri in uris)
+        else:
+            rec["fetch_status"] = "empty"
+        statuses.append(rec)
+    return entries, statuses
+
+
+def iter_subs(sources, timeout=8):
+    """按源产出 (source, uri)：先直连、失败再经 17890；单源失败只告警，不中断其余源。"""
+    entries, _statuses = fetch_subs_status(sources, timeout)
+    for entry in entries:
+        yield entry
 
 
 def fetch_subs(sources, timeout=8):
@@ -768,8 +797,11 @@ def collect_nodes(sources=None, use_probe=True, probe_timeout=2, keep_dead=False
     db_path = db_path or V2RAYN_DB
     stats = dict(raw=0, parsed=0, drop_scheme=0, drop_xhttp=0, drop_invalid=0, dup=0,
                  tcp_ok=0, tcp_bad=0)
+    src_list = SUB_SOURCES if sources is None else sources
+    entries, statuses = fetch_subs_status(src_list)
+    stats["source_status"] = statuses
     seen, nodes = set(), []
-    for source, uri in iter_subs(SUB_SOURCES if sources is None else sources):
+    for source, uri in entries:
         stats["raw"] += 1
         if uri.split("://", 1)[0].lower() in DROP_SCHEMES:
             stats["drop_scheme"] += 1
@@ -809,13 +841,37 @@ def collect_nodes(sources=None, use_probe=True, probe_timeout=2, keep_dead=False
     return nodes, stats
 
 
-def merge_prev(nodes, prev_nodes):
+def _parse_stamp(value):
+    try:
+        return time.mktime(time.strptime(str(value), "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return None
+
+
+def _stale_expired(node, now_epoch=None, ttl_days=None):
+    since = node.get("stale_since")
+    if not since:
+        return False
+    ts = _parse_stamp(since)
+    if ts is None:
+        return False
+    ttl = STALE_TTL_DAYS if ttl_days is None else ttl_days
+    now = time.time() if now_epoch is None else now_epoch
+    return (now - ts) > float(ttl) * 86400.0
+
+
+def merge_prev(nodes, prev_nodes, failed_sources=None, now_str=None, stale_ttl_days=None):
     """按稳定身份（raw_uri/id）合并新旧数据：客观节点信息用新的，用户管理字段保留旧的。
 
     保留：tag / enabled / remark（旧值非空时）/ note / last_test / last_ok / delay_ms；
-    source=manual 的手动节点即使不在订阅里也原样保留。
+    source=manual 的手动节点即使不在订阅里也原样保留；
+    订阅源本轮抓取失败（failed_sources）时，该源的历史节点保留并标记 stale
+    （stale_since / stale_reason），超过 STALE_TTL_DAYS 后不再保留。
     """
     prev_nodes = prev_nodes or []
+    failed_sources = set(failed_sources or [])
+    now_str = now_str or _stamp()
+    now_epoch = _parse_stamp(now_str) or time.time()
     prev_by_uri = {n.get("raw_uri"): n for n in prev_nodes if n.get("raw_uri")}
     prev_by_id = {n.get("id"): n for n in prev_nodes if n.get("id")}
     out, seen = [], set()
@@ -834,13 +890,32 @@ def merge_prev(nodes, prev_nodes):
                     n[k] = p[k]
             if p.get("preserve"):
                 n["preserve"] = True
+            # 源成功返回了该节点：清除之前的 stale 标记
+            n.pop("stale", None)
+            n.pop("stale_since", None)
+            n.pop("stale_reason", None)
         out.append(n)
         if _identity(n):
             seen.add(_identity(n))
     for p in prev_nodes:
-        if p.get("source") == "manual" and _identity(p) not in seen:
+        ident = _identity(p)
+        if not ident or ident in seen:
+            continue
+        if p.get("source") == "manual":
             out.append(dict(p))
-            seen.add(_identity(p))
+            seen.add(ident)
+            continue
+        if p.get("source") in failed_sources:
+            since = p.get("stale_since") or now_str
+            c = dict(p)
+            c["stale"] = True
+            c["stale_since"] = since
+            c["stale_reason"] = "source_failed"
+            if _stale_expired(c, now_epoch, stale_ttl_days):
+                continue
+            out.append(c)
+            seen.add(ident)
+        # 源成功（ok/empty）但节点已不在本轮结果里：按正常更新丢弃
     return out
 
 
@@ -894,11 +969,19 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
     fresh, stats = collect_nodes(sources=sources, use_probe=use_probe,
                                  probe_timeout=probe_timeout, keep_dead=keep_dead,
                                  db_path=db_path, include_v2rayn=include_v2rayn)
+    statuses = stats.get("source_status") or []
+    failed_sources = {x.get("source") for x in statuses if x.get("fetch_status") == "failed"}
+    if statuses and all(x.get("fetch_status") == "failed" for x in statuses):
+        raise RuntimeError("所有订阅源抓取失败（" + ", ".join(str(x.get("source")) for x in statuses)
+                           + "），保留正式节点库不变")
+    now_str = _stamp()
     with nodes_lock(timeout=30.0, lock_path=lock_path):
         prev = load_nodes(nodes_path)
-        nodes = merge_prev(fresh, prev)
+        nodes = merge_prev(fresh, prev, failed_sources=failed_sources, now_str=now_str)
         _assign_tags(nodes, prev)
         meta = load_meta(nodes_path)
+        meta["sources"] = statuses
+        meta["stale_count"] = sum(1 for n in nodes if n.get("stale"))
         pool, _meta = commit_library(nodes, meta, nodes_path=nodes_path, pool_path=pool_path,
                                      active_path=active_path, validate=is_default,
                                      write_active=is_default or os.path.isdir(os.path.dirname(active_path)))
@@ -1016,14 +1099,16 @@ def _stop_temp_proc(proc):
     return True, ""
 
 
-def _merge_auto_final(staged, latest_nodes):
+def _merge_auto_final(staged, latest_nodes, now_str=None, stale_ttl_days=None):
     """把本次自动维护的结果与提交时刻的最新正式库合并，不覆盖期间的用户修改。
 
     - 最新库里的手动节点（source=manual）全部保留；期间被删掉的手动节点不会被重新加回；
     - 期间新增的节点、用户禁用状态、备注/备注/标签一律以最新库为准；
-    - 若最新库对同一节点有更新的测速时间，以最新的测速结果为准。
+    - 若最新库对同一节点有更新的测速时间，以最新的测速结果为准；
+    - 最新库里的 stale 节点保留（超过保留时效的丢弃），disabled 状态保留。
     """
     latest_nodes = latest_nodes or []
+    now_epoch = _parse_stamp(now_str) if now_str else time.time()
     latest_by_id = {_identity(n): n for n in latest_nodes if _identity(n)}
     out, seen = [], set()
     for n in staged:
@@ -1049,8 +1134,10 @@ def _merge_auto_final(staged, latest_nodes):
         ident = _identity(cur)
         if ident and ident in seen:
             continue
-        # 保留：手动节点（含期间新增的）+ 用户已禁用的节点（保持禁用状态，不进 pool）
-        if cur.get("source") == "manual" or cur.get("enabled") is False:
+        # 保留：手动节点（含期间新增的）+ 用户已禁用的节点 + stale 节点
+        if cur.get("source") == "manual" or cur.get("enabled") is False or cur.get("stale"):
+            if cur.get("stale") and _stale_expired(cur, now_epoch, stale_ttl_days):
+                continue
             out.append(dict(cur))
             if ident:
                 seen.add(ident)
@@ -1104,9 +1191,21 @@ def _auto_refresh_inner(workers, timeout, keep_dead, t0):
     keep_tmp = False
     try:
         fresh, stats = collect_nodes(keep_dead=keep_dead)
+        statuses = stats.get("source_status") or []
+        failed_sources = {x.get("source") for x in statuses if x.get("fetch_status") == "failed"}
+        if statuses:
+            _auto_log("抓源状态 " + " ".join(
+                f"{x.get('source')}={x.get('fetch_status')}({x.get('raw_count')})"
+                + (f"[{x.get('error_type')}]" if x.get("error_type") else "")
+                for x in statuses))
+        if statuses and all(x.get("fetch_status") == "failed" for x in statuses):
+            raise RuntimeError("所有订阅源抓取失败（"
+                               + ", ".join(str(x.get("source")) for x in statuses)
+                               + "），保留正式节点库不变")
+        now_str = _stamp()
         with nodes_lock(timeout=10.0):
             prev_snapshot = load_nodes(NODES_JSON)
-        nodes = merge_prev(fresh, prev_snapshot)
+        nodes = merge_prev(fresh, prev_snapshot, failed_sources=failed_sources, now_str=now_str)
         _assign_tags(nodes, prev_snapshot)
         targets = [n for n in nodes
                    if n.get("enabled") and n.get("tag") and n.get("source") != "manual"]
@@ -1163,7 +1262,7 @@ def _auto_refresh_inner(workers, timeout, keep_dead, t0):
         with nodes_lock(timeout=10.0):
             latest_nodes = load_nodes(NODES_JSON)
             latest_meta = dict(load_meta(NODES_JSON) or {})
-            final = _merge_auto_final(kept, latest_nodes)
+            final = _merge_auto_final(kept, latest_nodes, now_str=stamp)
             meta = latest_meta
             meta.update({
                 "tested_at": stamp, "total_nodes": len(nodes),
@@ -1171,8 +1270,10 @@ def _auto_refresh_inner(workers, timeout, keep_dead, t0):
                 "fail": len(targets) - ok, "clash_api": AUTO_API, "delay_url": DELAY_URL,
                 "timeout_ms": int(timeout), "workers": int(workers),
                 "elapsed_s": round(time.time() - t0, 1),
+                "sources": statuses,
+                "stale_count": sum(1 for n in final if n.get("stale")),
                 "note": "auto_refresh：临时 sing-box 测速；只留 last_ok 且有 delay 的节点，按延迟升序排；"
-                        "手动节点与用户禁用状态保留",
+                        "手动节点/用户禁用状态/失败源历史节点(stale)保留",
             })
             _apply_manual_tag_rule(meta, final, stamp)
             _pool, meta = commit_library(final, meta, validate=True)

@@ -78,6 +78,7 @@ class TestQualitySort(unittest.TestCase):
         self.assertEqual(N.AUTO_PORT, 17999)   # 临时测速内核不得占在线端口
 
 
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -187,7 +188,10 @@ class TestBuildPreservesUserData(PoolCase):
                 note="保留", delay_ms=50, last_test="t", last_ok="t"),
         ]
         self.write_formal(prev, meta={"manual_tag": "man-001", "custom": "keep"})
-        with mock.patch.object(N, "iter_subs", return_value=[("pawdroid", _uri(1)), ("pawdroid", _uri(2))]):
+        _st = [{"source": "pawdroid", "fetch_status": "ok", "fetched_at": "t",
+                "error_type": "", "raw_count": 2, "via": "direct"}]
+        with mock.patch.object(N, "fetch_subs_status",
+                               return_value=([("pawdroid", _uri(1)), ("pawdroid", _uri(2))], _st)):
             nodes, pool, stats = N.build(sources=[("pawdroid", "http://example.invalid")],
                                          use_probe=False, include_v2rayn=False)
         by_uri = {n["raw_uri"]: n for n in nodes}
@@ -216,7 +220,10 @@ class TestBuildPreservesUserData(PoolCase):
     def test_build_keeps_manual_node_even_if_subscription_does_not_include_it(self):
         prev = [_mk(7, source="manual", tag="man-001", enabled=True)]
         self.write_formal(prev)
-        with mock.patch.object(N, "iter_subs", return_value=[("pawdroid", _uri(2))]):
+        _st = [{"source": "pawdroid", "fetch_status": "ok", "fetched_at": "t",
+                "error_type": "", "raw_count": 1, "via": "direct"}]
+        with mock.patch.object(N, "fetch_subs_status",
+                               return_value=([("pawdroid", _uri(2))], _st)):
             nodes, _pool, _stats = N.build(sources=[("pawdroid", "http://example.invalid")],
                                            use_probe=False, include_v2rayn=False)
         self.assertIn("man-001", {n["tag"] for n in nodes})
@@ -293,14 +300,23 @@ class TestAutoRefresh(PoolCase):
             self.assertEqual(self.pool_json.read_bytes(), before_pool)
 
     def test_auto_refresh_keeps_node_added_by_panel_during_run(self):
+        import threading
         prev = [_mk(1, tag="pd-001", enabled=True, delay_ms=80, last_test="t", last_ok="t")]
         self.write_formal(prev, meta={})
+        added = {"done": False}
+        guard = threading.Lock()
 
         def delay(tag, timeout=0, api=None):
-            # 模拟测速期间面板新增了一条手动节点（写正式 nodes.json）
-            cur = N.load_nodes(str(self.nodes_json))
-            cur.append(_mk(88, source="manual", tag="man-002", enabled=True, remark="期间新增"))
-            N.save_nodes(cur, str(self.nodes_json), meta=N.load_meta(str(self.nodes_json)))
+            # 模拟测速期间面板新增了一条手动节点（写正式 nodes.json，走节点库锁，只加一次）
+            with guard:
+                if not added["done"]:
+                    with N.nodes_lock(timeout=5.0):
+                        cur = N.load_nodes(str(self.nodes_json))
+                        cur.append(_mk(88, source="manual", tag="man-002", enabled=True,
+                                       remark="期间新增"))
+                        N.save_nodes(cur, str(self.nodes_json),
+                                     meta=N.load_meta(str(self.nodes_json)))
+                    added["done"] = True
             return 120
 
         r = self._run_auto([_mk(1, tag=""), _mk(2, tag="")], delay)
@@ -382,3 +398,163 @@ class TestNodesLockAndCommit(PoolCase):
         self.assertEqual(list(self.pools.glob("*.tmp")), [])
         data = json.loads(self.nodes_json.read_text(encoding="utf-8"))
         self.assertEqual(data["nodes"][0]["tag"], "pd-001")
+
+
+class TestSourceStatusAndStale(PoolCase):
+    def _run_auto_fetch(self, entries, statuses, delay_fn=None, prev=None, meta=None):
+        self.write_formal(prev or [], meta=meta or {})
+        if delay_fn is None:
+            delay_fn = lambda tag, timeout=0, api=None: 120
+        patches = self.auto_ok_env(delay_fn)
+        patches.append(mock.patch.object(N, "fetch_subs_status",
+                                         return_value=(entries, statuses)))
+        patches.append(mock.patch.object(N, "probe_tcp", return_value=True))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return N.auto_refresh()
+
+    def _status(self, source, st, raw_count=0, err=""):
+        return {"source": source, "fetch_status": st, "fetched_at": "2026-12-16 09:00:00",
+                "error_type": err, "raw_count": raw_count, "via": "direct"}
+
+    def test_six_sources_one_failed_keeps_failed_source_history(self):
+        prev = [_mk(50, source="free18", tag="f18-001", enabled=True,
+                    delay_ms=50, last_test="2026-12-15 10:00:00", last_ok="2026-12-15 10:00:00")]
+        names = ["pawdroid", "v2rayfree", "snakem982", "free18", "nodesradar", "learnLi"]
+        entries, statuses = [], []
+        for i, nm in enumerate(names):
+            if nm == "free18":
+                statuses.append(self._status(nm, "failed", err="TimeoutError"))
+                continue
+            entries.append((nm, _uri(i + 1)))
+            statuses.append(self._status(nm, "ok", raw_count=1))
+        self.assertEqual(len(statuses), 6)
+        r = self._run_auto_fetch(entries, statuses, prev=prev)
+        self.assertTrue(r["ok"], r.get("error"))
+        saved = N.load_nodes(str(self.nodes_json))
+        by_src = {n["source"]: n for n in saved}
+        self.assertIn("free18", by_src, "失败源的历史有效节点不能被直接抹掉")
+        stale = by_src["free18"]
+        self.assertTrue(stale.get("stale"))
+        self.assertEqual(stale.get("stale_reason"), "source_failed")
+        self.assertTrue(stale.get("stale_since"))
+        self.assertEqual(stale.get("delay_ms"), 120, "历史节点应进入候选重新测速")
+        meta = N.load_meta(str(self.nodes_json))
+        self.assertEqual(len(meta.get("sources") or []), 6)
+        failed = [x for x in meta["sources"] if x["source"] == "free18"][0]
+        self.assertEqual(failed["fetch_status"], "failed")
+        self.assertEqual(failed["error_type"], "TimeoutError")
+        self.assertEqual(failed["raw_count"], 0)
+        for key in ("source", "fetch_status", "fetched_at", "error_type", "raw_count"):
+            self.assertIn(key, failed)
+        blob = json.dumps(meta["sources"], ensure_ascii=False)
+        self.assertNotIn("vless://", blob)
+        self.assertNotIn("11111111-1111-1111-1111-111111111111", blob)
+        self.assertGreaterEqual(meta.get("stale_count", 0), 1)
+
+    def test_success_empty_source_is_distinct_and_removes_old_nodes(self):
+        prev = [_mk(50, source="free18", tag="f18-001", enabled=True,
+                    delay_ms=50, last_test="t", last_ok="t")]
+        entries = [("pawdroid", _uri(1))]
+        statuses = [self._status("pawdroid", "ok", raw_count=1),
+                    self._status("free18", "empty", raw_count=0)]
+        r = self._run_auto_fetch(entries, statuses, prev=prev)
+        self.assertTrue(r["ok"], r.get("error"))
+        saved = N.load_nodes(str(self.nodes_json))
+        srcs = {n["source"] for n in saved}
+        self.assertNotIn("free18", srcs, "成功返回空数据的源按明确清理策略移除旧节点")
+        meta = N.load_meta(str(self.nodes_json))
+        empty = [x for x in meta["sources"] if x["source"] == "free18"][0]
+        self.assertEqual(empty["fetch_status"], "empty")
+        self.assertEqual(empty["error_type"], "")
+
+    def test_failed_source_keeps_history_as_stale_not_dropped(self):
+        prev = [_mk(51, source="free18", tag="f18-002", enabled=True,
+                    delay_ms=70, last_test="t", last_ok="t")]
+        entries = [("pawdroid", _uri(1))]
+        statuses = [self._status("pawdroid", "ok", raw_count=1),
+                    self._status("free18", "failed", err="ConnectionError")]
+        r = self._run_auto_fetch(entries, statuses, prev=prev)
+        self.assertTrue(r["ok"], r.get("error"))
+        saved = N.load_nodes(str(self.nodes_json))
+        node = next((n for n in saved if n.get("source") == "free18"), None)
+        self.assertIsNotNone(node)
+        self.assertTrue(node.get("stale"))
+
+    def test_expired_stale_history_is_dropped_after_ttl(self):
+        prev = [_mk(52, source="free18", tag="f18-003", enabled=True, stale=True,
+                    stale_since="2020-01-01 00:00:00", stale_reason="source_failed",
+                    delay_ms=70, last_test="t", last_ok="t")]
+        entries = [("pawdroid", _uri(1))]
+        statuses = [self._status("pawdroid", "ok", raw_count=1),
+                    self._status("free18", "failed", err="TimeoutError")]
+        r = self._run_auto_fetch(entries, statuses, prev=prev,
+                                 delay_fn=lambda tag, timeout=0, api=None: 90)
+        self.assertTrue(r["ok"], r.get("error"))
+        saved = N.load_nodes(str(self.nodes_json))
+        self.assertFalse(any(n.get("source") == "free18" for n in saved),
+                         "超过保留时效的 stale 节点不得永久占据节点池")
+
+    def test_all_sources_failed_auto_refuses_to_overwrite_formal_files(self):
+        prev = [_mk(1, tag="pd-001", enabled=True, delay_ms=80, last_test="t", last_ok="t")]
+        self.write_formal(prev, meta={"manual_tag": "pd-001"})
+        before_nodes = self.nodes_json.read_bytes()
+        statuses = [self._status(nm, "failed", err="TimeoutError")
+                    for nm in ("pawdroid", "free18", "learnLi")]
+        patches = self.auto_ok_env(lambda tag, timeout=0, api=None: AssertionError("不应测速"))
+        patches.append(mock.patch.object(N, "fetch_subs_status", return_value=([], statuses)))
+        patches.append(mock.patch.object(N, "probe_tcp", return_value=True))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        r = N.auto_refresh()
+        self.assertFalse(r["ok"])
+        self.assertIn("所有订阅源抓取失败", r.get("error", ""))
+        self.assertEqual(self.nodes_json.read_bytes(), before_nodes)
+        if self.pool_json.exists():
+            self.assertEqual(json.loads(self.pool_json.read_text(encoding="utf-8")).get("outbounds"),
+                             json.loads(self.pool_json.read_text(encoding="utf-8")).get("outbounds"))
+
+    def test_all_sources_failed_build_refuses_to_overwrite(self):
+        prev = [_mk(1, tag="pd-001", enabled=True)]
+        self.write_formal(prev, meta={})
+        before_nodes = self.nodes_json.read_bytes()
+        statuses = [self._status("pawdroid", "failed", err="TimeoutError"),
+                    self._status("free18", "failed", err="TimeoutError")]
+        with mock.patch.object(N, "fetch_subs_status", return_value=([], statuses)):
+            with self.assertRaises(RuntimeError):
+                N.build(sources=[("pawdroid", "u"), ("free18", "u")],
+                        use_probe=False, include_v2rayn=False)
+        self.assertEqual(self.nodes_json.read_bytes(), before_nodes)
+
+    def test_fetch_subs_status_distinguishes_ok_empty_failed_without_leaking(self):
+        def fake_raw(url, timeout=8, proxy=None):
+            if url == "https://good":
+                return _uri(1).encode("utf-8")
+            if url == "https://empty":
+                return b""
+            raise OSError("http://secret-url credential 11111111-1111-1111-1111-111111111111")
+
+        with mock.patch.object(N, "_raw", side_effect=fake_raw):
+            entries, statuses = N.fetch_subs_status(
+                [("good", "https://good"), ("empty", "https://empty"), ("bad", "https://bad")])
+        self.assertEqual(entries, [("good", _uri(1))])
+        by = {s["source"]: s for s in statuses}
+        self.assertEqual(by["good"]["fetch_status"], "ok")
+        self.assertEqual(by["good"]["raw_count"], 1)
+        self.assertEqual(by["empty"]["fetch_status"], "empty")
+        self.assertEqual(by["empty"]["raw_count"], 0)
+        self.assertEqual(by["bad"]["fetch_status"], "failed")
+        self.assertEqual(by["bad"]["error_type"], "OSError")
+        self.assertEqual(by["bad"]["raw_count"], 0)
+        blob = json.dumps(statuses, ensure_ascii=False)
+        self.assertNotIn("vless://", blob)
+        self.assertNotIn("11111111-1111", blob)
+        self.assertNotIn("secret-url", blob)
+        self.assertNotIn("https://", blob)
+
+    def test_fetch_subs_uses_status_layer(self):
+        with mock.patch.object(N, "fetch_subs_status",
+                               return_value=([("good", _uri(1))], [self._status("good", "ok", 1)])):
+            self.assertEqual(N.fetch_subs([("good", "u")]), [_uri(1)])
