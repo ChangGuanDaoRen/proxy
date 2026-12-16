@@ -17,8 +17,10 @@
 
 - [ ] 把 `core.py` 再拆一层（`kernel` / `update` / `browserobj` / `probe`），现在 2500 行仍是单类。
 - [ ] `state.json` 从「校验 + 自愈」升级成显式状态机（idle / running / degraded）。
-- [ ] 给 `Core` 的关键路径补集成测试：起停假内核、换预设、还原系统代理（可用注册表 mock）。
-- [ ] GitHub Actions：`windows-latest` 上跑 `unittest` + `smoke.py --offline`（smoke 需要加 `--offline` 开关，跳过端口/PAC 检查）。
+- [x] 给 `Core` 的关键路径补集成测试：起停假内核、换预设、还原系统代理（可用注册表 mock）；进程身份/停止事务回归已覆盖。
+- [x] **GitHub Actions CI**：已新增 `.github/workflows/ci.yml`（`windows-latest`，Python 3.10/3.13，Node LTS）：
+      unittest（含 Node UI 测试）、两个 `tests/ui_*_test.mjs`、拉起真实面板后跑 `python smoke.py`。
+      无 `kernels/`/`sing-box` 时相关用例显示 `skipped`，smoke 把不存在的 `runtime/state.json` 标为 `SKIP`，不假装通过。
 - [ ] `CHANGELOG.md` 从 `git log` 整理。
 - [ ] 提供 `config.example.json`，把真实 `config.json` 改成 gitignore。
 

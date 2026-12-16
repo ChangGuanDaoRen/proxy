@@ -13,7 +13,9 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
   PAC 已下线，不再有 8767 脚本服务。
 - **两阶段拉配置**：从源站拉模板 → 预览 → 确认落盘（写入前自动备份 + 快照）。
 - **系统代理可还原**：改之前记住原值，停止时逐字段还原；有幂等标志，不会漏还原。
-- **开机自恢复**：`recover.py`依次拉起面板、内核，再做出网自检（可选，需自己建快捷方式/计划任务）。
+- **开机自恢复**：`recover.py`依次拉起面板、内核，再做出网自检（可选，需自己建快捷方式/计划任务）；
+  当 `allow_lan=true` 时会带 Bearer 令牌调用面板 API，重启旧面板前核对命令行身份/旧 PID 退出/端口释放，
+  新面板要监听 PID 匹配且 `/api/state` 健康检查通过才算就绪；后台以单实例方式拉起 `nodes.py auto`（节点池自动维护）。
 - **TUN全局接管（可选）**：独立sing-box实例把系统流量抓进虚拟网卡，按统一规则分DIRECT、PROXY、BLOCK；
   IPv4与IPv6一起接管；换出口内核不重建网卡。**只要内核能开一个socks5或http本地入站就能当TUN出口**，
   端口由程序内部决定的内核（psiphon）会在启动后自动识别其端口。需要管理员权限与`wintun.dll`，
@@ -32,6 +34,21 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
 - **失效本地代理只能人工确认后关**：诊断需连续两次检测到端口无监听且持续 1.5 秒才给出建议；
   确认框把当时展示的 `ProxyEnable` / `ProxyServer` / `AutoConfigURL`（含值是否存在）随确认一起提交，
   后端写入前重新诊断并核对这份快照——期间被别的程序改写、或端口又重新监听，一律取消、注册表零写入。
+- **TUN 预检严格只读**：预检只查权限、`wintun.dll`、引擎/版本、端口、网卡、出口，不会启用/禁用网卡或改路由；
+  发现残留网卡只报告（`adapter_clean` 不通过），要清理请点「清理残留」或调 `tun.recover`（先核对进程身份再动网卡）。
+- **TUN 关闭/复位宁可报 degraded 也不谎报成功**：按「进程映像+创建时间」核对后再 `taskkill`；
+  只有确认进程退出、网卡消失、残留路由与 IPv4/IPv6 默认路由（网关/接口/metric）都回到启用前，才写 `off`。
+  任一步失败（含身份不明、探针读不到）保留 PID/现场与错误信息，进入 `degraded`，不会再去禁用活引擎的网卡。
+- **节点池自动维护不覆盖用户设置**：`nodes.py auto` 与 `build()` 按稳定身份（`raw_uri/id`）合并旧库，
+  保留 `tag`、`enabled`（已禁用不会自动重新启用）、`remark`、`note`、测速结果与 `meta.manual_tag`；
+  `source=manual` 的手动节点即使不在订阅里也会保留，`manual_tag` 仅在对应节点不存在/被禁用/测速不可用时清除并记 `manual_tag_cleared` 原因。
+  自动维护在临时目录测速，通过校验后才在跨进程锁内一次性原子提交 `nodes.json` / `pools/pool.json` / `active/pool.json`；
+  失败不改正式文件（不再用旧备份回写，不会覆盖期间面板的合法修改）。
+- **节点库跨进程锁**：节点操作与自动维护共用 `runtime/pools/.nodes.lock`（Windows `msvcrt.locking`）与单实例 `.auto.lock`；
+  拿不到锁会返回明确的「节点库被占用」/`busy` 状态，不静默并发写；每次原子写入用唯一临时文件名。
+- **LAN 安全边界**：`allow_lan=false` 时只能绑定回环地址，且按真实 socket 对端地址校验请求（不使用客户端可伪造的 `Host` 头）；
+  `allow_lan=true` 时必须同时开启令牌认证并有非空 `auth_token`（保存配置时强校验，空令牌 fail-closed）；
+  修改绑定/端口等监听设置会返回 `restart_required`，需重启面板后生效。
 - **长操作有常驻进度条**（测速、更新订阅、重建配置、切换内核…）：显示阶段与已过秒数，期间冲突按钮
   变灰、重复点击被拒绝，结束后自动恢复。没有真实进度就不显示百分比。
 - **诊断信息默认折叠**：首屏只有「在不在接管、出口是谁、出口通不通」，注册表值、PID、配置 hash、
@@ -72,12 +89,11 @@ python server.py
 | `core.py` | 业务门面（配置、状态、内核、系统代理、更新、浏览器对象） |
 | `lib/ports.py` | 端口改写的纯函数（可单测） |
 | `rules.py` | 唯一规则源：内置国内域名表、强制代理表、国内网段表 |
-| `tun/` | TUN 引擎封装：预检、配置生成、网卡与路由、自愈 |
 | `adapters.py` | 各内核能力表（TCP、SOCKS5、HTTP、SOCKS5 UDP、IPv4、IPv6）+ 兼容性结论 |
-| `tun/` | TUN接管层：配置生成、Windows只读探针、引擎进程与状态机、故障回落 |
+| `tun/` | TUN接管层：只读预检、配置生成、Windows只读探针、引擎进程身份与状态机、故障回落 |
 | `docs/` | `AUDIT-TUN.md`（架构审计与实测依据）、`TUN.md`（启用步骤与排错） |
-| `nodes.py` | 订阅/分享链接 → sing-box配置（节点池，可选） |
-| `recover.py` | 开机/崩溃后的自恢复 |
+| `nodes.py` | 订阅/分享链接 → sing-box配置（节点池，可选）；自动维护保留用户设置 + 跨进程锁 + 暂存提交 |
+| `recover.py` | 开机/崩溃后的自恢复（读认证令牌、核对面板身份、健康检查、源码过期扫描） |
 | `panel.html` + `static/` | 前端 |
 | `tests/` | 纯函数单测 |
 | `smoke.py` | 冒烟检查（对外行为） |
@@ -89,8 +105,13 @@ python -m unittest discover -s tests -v
 python smoke.py
 ```
 
-配置生成会用仓库里的sing-box二进制跑`check -c`做官方校验（离线，无副作用）；
-二进制不存在时那组用例自动跳过，不会假装通过。
+配置生成会用仓库里的 sing-box 二进制跑 `check -c` 做官方校验（离线，无副作用）；
+二进制、`kernels/*/config.*` 不存在时那组用例会明确跳过（报告里显示 `skipped`），不会假装通过。
+smoke.py 在从未启动过内核/面板的干净检出里会把 `runtime/state.json` 标为 `SKIP`，不当作失败。
+
+GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上覆盖 Python 3.10 与 3.13、Node LTS，
+自动跑 unittest（含 Node UI 逻辑测试）、`node tests/ui_objects_test.mjs`、`node tests/ui_coord_test.mjs`，
+再在 8801 拉起真实面板后执行 `python smoke.py`。
 
 ## 安全
 
@@ -98,7 +119,14 @@ python smoke.py
 - 日志只记动作与来源标识，不写URL原文与凭据。
 - 面板只绑定回环。TUN是独立接管层：未启用（`tun.enabled=false`）时不建网卡、不改路由、不碰系统代理；
   启用需要管理员权限与`wintun.dll`，预检不过会明确拒绝而不是降级。
-- 端口被占用时只报错，**不杀任何进程**。
+- `allow_lan=false` 时 `service.bind` 必须为回环地址；`allow_lan=true` 必须同时启用 `auth_enabled` 与非空 `auth_token`，
+  否则保存配置直接拒绝。面板按真实 socket 对端地址判断本机/远端，伪造 `Host: localhost` 无法绕过。
+  `tun.interface_name` 只允许字母数字下划线点短横线，并会对 PowerShell 探针参数做单引号转义，防止配置值注入命令。
+- 端口被占用时只报错，**不杀任何进程**；进程回收先核对映像与创建时间，身份不符绝不 taskkill。
+- 节点池自动维护的临时测速内核固定用 `17999` / `127.0.0.1:9099`：启动前查占用，就绪要求监听 PID 与本次进程一致，
+  不会把其他服务的 Clash API 误认为临时内核；结束时确认临时进程退出，否则保留诊断目录并记日志。
+- 节点池跨进程写互斥锁文件位于 `runtime/pools/.nodes.lock` 与 `.auto.lock`（不提交，运行时生成）；
+  自动维护提交时在锁内合并最新正式库，失败不改正式文件。
 
 ## 许可
 
