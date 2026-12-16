@@ -22,6 +22,7 @@ import sys
 import urllib.request
 from pathlib import Path
 from lib.spawn import hidden_flags  # noqa: E402
+from lib.procid import query_process, STATUS_RUNNING  # noqa: E402
 
 def _configure_stdio():
     """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
@@ -54,8 +55,8 @@ def read_json(p: Path):
 def main() -> int:
     # 1) 编译
     for f in ("core.py", "server.py", "nodes.py", "recover.py", "proxy_bridge.py",
-              "rules.py", "adapters.py", "tun/manager.py", "tun/config_builder.py",
-              "tun/windows.py"):
+              "rules.py", "adapters.py", "lib/procid.py", "lib/ports.py", "lib/spawn.py",
+              "tun/manager.py", "tun/config_builder.py", "tun/windows.py", "tun/detect.py"):
         p = HERE / f
         if not p.is_file():
             ok(False, f"缺少 {f}")
@@ -171,19 +172,10 @@ def main() -> int:
             st = read_json(state_file)
             pid = st.get("kernel_pid")
             if pid:
-                alive = False
-                try:
-                    import ctypes
-
-                    h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-                    if h:
-                        code = ctypes.c_ulong()
-                        ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-                        ctypes.windll.kernel32.CloseHandle(h)
-                        alive = code.value == 259  # STILL_ACTIVE
-                except Exception:  # noqa: BLE001
-                    alive = False
-                ok(alive, f"state.kernel_pid={pid} 对应进程存活")
+                info = query_process(pid)
+                alive = info.get("status") == STATUS_RUNNING
+                ok(alive, f"state.kernel_pid={pid} 对应进程存活",
+                   f"status={info.get('status')} error={info.get('error') or ''}")
             else:
                 ok(True, "state.kernel_pid为空（内核未启动，正常）")
             if "system_proxy_modified" not in st:
