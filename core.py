@@ -217,7 +217,7 @@ def proc_identity(pid):
     """结构化进程身份查询（与 tun/manager.py 共用 lib.procid 的同一语义）。
 
     返回 {status: running/exited/unknown, alive, exe, created, winerror, error}。
-    OpenProcess 拒绝访问、GetExitCodeProcess 失败等一律 unknown，不得当作已退出。
+    OpenProcess 拒绝访问、WaitForSingleObject 失败等一律 unknown，不得当作已退出。
     """
     return query_process(pid)
 
@@ -246,6 +246,63 @@ def same_path(a, b):
     if not a or not b:
         return False
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def proc_cmdline(pid):
+    """只读读取 PID 的命令行（用于证明端口上遗留出口内核的来源；失败返回空串）。"""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' "
+             f"-ErrorAction SilentlyContinue).CommandLine"],
+            capture_output=True, text=True, errors="replace", timeout=10,
+            creationflags=hidden_flags())
+        if r.returncode != 0:
+            return ""
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def cmdline_run_config_path(cmdline):
+    """从命令行中提取位于本项目 runtime/run 内的有效运行配置副本。
+
+    严格规范化并检查目录边界；命令行为空、路径不存在、不在 run 目录内或
+    无法解析时返回 None（调用方不得据此认领进程）。
+    """
+    if not cmdline:
+        return None
+    try:
+        tokens = shlex.split(cmdline, posix=False)
+    except Exception:
+        tokens = cmdline.split()
+    try:
+        run_root = RUN.resolve()
+    except Exception:
+        return None
+    for tok in tokens:
+        t = str(tok).strip().strip('"').strip("'")
+        if not t:
+            continue
+        candidates = [t]
+        if t.startswith("-") and "=" in t:
+            val = t.split("=", 1)[1].strip().strip('"').strip("'")
+            if val:
+                candidates.append(val)
+        for cand in candidates:
+            if not cand or cand.startswith("-"):
+                continue
+            try:
+                p = Path(cand)
+                if not p.is_absolute():
+                    continue
+                rp = p.resolve(strict=True)
+                rp.relative_to(run_root)
+                if rp.is_file():
+                    return rp
+            except Exception:
+                continue
+    return None
 
 
 # ------------------------------------------- 关窗即停内核（Job Object + 控制台事件）
@@ -3989,23 +4046,79 @@ class Core:
                 # 直接接管它当出口；别拒绝启动，也别另起一个（另起必然因端口被占失败）。
                 owner = self.port_owner(port)
                 preset_exe = resolve_path(adapter.preset.get("exe"))
-                if owner.get("exe") and preset_exe and same_path(owner["exe"], preset_exe):
-                    oinfo = proc_identity(owner["pid"])
-                    self.st.update({"kernel_pid": owner["pid"], "kernel_exe": owner["exe"],
-                                    "kernel_created": (oinfo.get("created")
-                                                       if (oinfo.get("status") or "") == STATUS_RUNNING
-                                                       else None),
-                                    "kernel_preset": adapter.id,
-                                    "protocol": adapter.preset.get("protocol") or "mixed"})
-                    self._save_state()
-                    kalive, cur = True, adapter.id
-                    warns.append(f"端口{port}上已有本项目的内核在跑（pid={owner['pid']}），"
-                                 f"已接管它当出口，没有另起进程")
-                    self.log(f"接管了端口{port}上的既有内核 pid={owner['pid']}（preset={adapter.id}）")
-                else:
-                    return fail("outlet", f"端口{port}被别的程序占着（pid={owner.get('pid')}, "
-                                          f"exe={owner.get('exe')}），它不是本预设的内核；"
+                owner_pid = owner.get("pid")
+                owner_exe = str(owner.get("exe") or "")
+                if not owner_pid:
+                    return fail("outlet", f"端口{port}被占用但无法识别占用进程 PID；"
+                                          f"无法证明归属，拒绝认领、不杀它，请先处理掉它再启用TUN")
+                if owner_exe not in ("", "未知") and preset_exe \
+                        and not same_path(owner_exe, preset_exe):
+                    return fail("outlet", f"端口{port}被别的程序占着（pid={owner_pid}, "
+                                          f"exe={owner_exe}），它不是本预设的内核；"
                                           f"按约定不杀它，请先处理掉它再启用TUN")
+
+                def reject_adopt(reason):
+                    msg = (f"端口{port}被进程占用（pid={owner_pid}, exe={owner_exe or '未知'}），"
+                           f"但无法证明它是本项目上次遗留的出口内核：{reason}；"
+                           f"拒绝认领、不杀它，请先处理掉它再启用TUN")
+                    self.log(msg)
+                    return fail("outlet", msg)
+
+                oinfo = proc_identity(owner_pid)
+                ostat = oinfo.get("status") or STATUS_UNKNOWN
+                if ostat == STATUS_UNKNOWN:
+                    return reject_adopt("进程状态无法确认（"
+                                        + (oinfo.get("error") or "查询失败") + "）")
+                if ostat != STATUS_RUNNING:
+                    return reject_adopt("占用进程已不在运行（状态=" + ostat + "）")
+                actual_exe = oinfo.get("exe")
+                if not actual_exe:
+                    return reject_adopt("读不到当前进程 EXE 路径"
+                                        + (f"（{oinfo.get('exe_error')}）"
+                                           if oinfo.get("exe_error") else ""))
+                if not preset_exe or not same_path(actual_exe, preset_exe):
+                    return fail("outlet", f"端口{port}被别的程序占着（pid={owner_pid}, "
+                                          f"exe={actual_exe}），它不是本预设的内核；"
+                                          f"按约定不认领、不杀它，请先处理掉它再启用TUN")
+                if owner_exe not in ("", "未知") and not same_path(owner_exe, actual_exe):
+                    return reject_adopt("端口占用查询的 EXE 与进程身份查询的 EXE 不一致")
+                created = oinfo.get("created")
+                if created is None:
+                    return reject_adopt("读不到进程创建时间"
+                                        + (f"（{oinfo.get('created_error')}）"
+                                           if oinfo.get("created_error") else ""))
+                old_pid = self.st.get("kernel_pid")
+                if old_pid is not None:
+                    try:
+                        pid_matches = int(old_pid) == int(owner_pid)
+                    except (TypeError, ValueError):
+                        pid_matches = False
+                    if not pid_matches:
+                        return reject_adopt(f"旧状态记录的 PID={old_pid} 与占用进程 PID 不一致")
+                old_exe = str(self.st.get("kernel_exe") or "")
+                if old_exe and not same_path(old_exe, actual_exe):
+                    return reject_adopt(f"旧状态记录的 EXE={old_exe} 与占用进程 EXE 不一致")
+                old_created = self.st.get("kernel_created")
+                if old_created is not None:
+                    try:
+                        same_created = int(old_created) == int(created)
+                    except (TypeError, ValueError):
+                        same_created = False
+                    if not same_created:
+                        return reject_adopt("旧状态记录的创建时间与占用进程不一致")
+                cmdline = proc_cmdline(owner_pid)
+                run_path = cmdline_run_config_path(cmdline)
+                if not run_path:
+                    return reject_adopt("命令行未指向本项目 runtime/run 内的有效运行配置副本")
+                self.st.update({"kernel_pid": int(owner_pid), "kernel_exe": actual_exe,
+                                "kernel_created": int(created),
+                                "kernel_preset": adapter.id,
+                                "protocol": adapter.preset.get("protocol") or "mixed"})
+                self._save_state()
+                kalive, cur = True, adapter.id
+                warns.append(f"端口{port}上已有本项目的内核在跑（pid={owner_pid}），"
+                             f"已接管它当出口，没有另起进程")
+                self.log(f"接管了端口{port}上的既有内核 pid={owner_pid}（preset={adapter.id}）")
             if not (kalive and cur == adapter.id):
                 if kalive:
                     # 换一条线：两条线共用统一端口，必须先把旧的停下
@@ -4354,14 +4467,35 @@ class Core:
             return {"ok": False,
                     "error": f"新内核「{adapter.preset.get('label') or adapter.id}」没有可用的本地代理入站，"
                              f"TUN不能转给它（保持原出口，不会静默换成别的内核）"}
-        self.tun.update_outlet_label(adapter.preset.get("label") or adapter.id, adapter.id)
+        label = adapter.preset.get("label") or adapter.id
         if int(cur.get("port") or 0) != ep["port"]:
             # 端口真变了才重写配置 + 受控重启（同一端口换内核不会走到这里）
             ctx = self.tun_ctx(adapter.id, ensure_kernel=False)
             if not ctx.get("ok"):
                 return ctx
-            self.tun.stop("出口端口变化，受控重启")
-            return self.tun.start(ctx)
+            try:
+                stop_res = self.tun.stop("出口端口变化，受控重启")
+            except Exception as e:  # noqa: BLE001
+                msg = (f"TUN受控重启失败：停止旧TUN异常（{type(e).__name__}: {e}）；"
+                       f"拒绝启动新配置")
+                self.log(msg)
+                return {"ok": False, "error": msg, "stage": "stop", "label": adapter.id}
+            if not isinstance(stop_res, dict) or stop_res.get("ok") is not True:
+                if isinstance(stop_res, dict):
+                    detail = (stop_res.get("error")
+                              or "；".join(str(x) for x in (stop_res.get("problems") or []))
+                              or f"ok={stop_res.get('ok')!r}")
+                else:
+                    detail = f"stop 返回值不是对象（{type(stop_res).__name__}）"
+                msg = f"TUN受控重启失败：旧TUN未能确认停止（{detail}）；拒绝启动新配置"
+                self.log(msg)
+                return {"ok": False, "error": msg, "stage": "stop",
+                        "stop": stop_res, "label": adapter.id}
+            r_start = self.tun.start(ctx)
+            if isinstance(r_start, dict) and r_start.get("ok") is True:
+                self.tun.update_outlet_label(label, adapter.id)
+            return r_start
+        self.tun.update_outlet_label(label, adapter.id)
         real = self._probe_endpoint(ep["port"])
         if real and real != ep["type"]:
             ep = dict(ep, type=real)

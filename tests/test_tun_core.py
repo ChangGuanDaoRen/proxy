@@ -454,18 +454,140 @@ class TestEndpointProbe(CoreTunCase):
 class TestOrphanAndDesired(CoreTunCase):
     """2026-12-14 实测踩到的两种「端口上已经有东西」的情形，以及 enabled 与实际不一致。"""
 
+    def _run_copy_file(self, name="run-orphan.json"):
+        p = core.RUN / name
+        p.write_text("{}", encoding="utf-8")
+        return p
+
+    def _running_ident(self, exe, created=777):
+        return {"status": "running", "alive": True, "exe": exe,
+                "created": created, "winerror": 0, "error": ""}
+
     def test_adopts_orphan_kernel_on_the_port(self):
         c = self.make()
         preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        runp = self._run_copy_file()
+        cmdline = f'"{preset_exe}" run -c "{runp}"'
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)), \
                 mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
                 mock.patch.object(core.Core, "port_owner",
-                                  staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})):
+                                  staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})), \
+                mock.patch.object(core, "proc_identity",
+                                  return_value=self._running_ident(preset_exe, 777)), \
+                mock.patch.object(core, "proc_cmdline", return_value=cmdline):
             ctx = c.tun_ctx(ensure_kernel=True)
         self.assertTrue(ctx.get("ok"), ctx.get("error"))
         self.assertEqual(c.st.get("kernel_pid"), 4321)      # 接管，便于之后 stop 能收掉
+        self.assertEqual(c.st.get("kernel_exe"), preset_exe)
+        self.assertEqual(c.st.get("kernel_created"), 777)
         self.assertEqual(c.st.get("kernel_preset"), "singbox")
         self.assertTrue(any("已接管" in w for w in ctx["warnings"]))
+
+    def _reject_adoption(self, c, preset_exe, ident, cmdline, old_state=None):
+        c.st.update({"kernel_pid": None, "kernel_exe": "", "kernel_created": None})
+        if old_state:
+            c.st.update(old_state)
+        c._save_state()
+        before = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
+                                           "kernel_preset")}
+        with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
+                mock.patch.object(core.Core, "port_owner",
+                                  staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})), \
+                mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core, "proc_cmdline", return_value=cmdline), \
+                mock.patch.object(core.Core, "_terminate_owned_process",
+                                  side_effect=AssertionError("拒绝认领不得杀进程")), \
+                mock.patch.object(core.subprocess, "run",
+                                  side_effect=AssertionError("拒绝认领不得执行外部命令")):
+            ctx = c.tun_ctx(ensure_kernel=True)
+        self.assertFalse(ctx.get("ok"))
+        self.assertEqual(ctx.get("phase"), "outlet")
+        self.assertIn("无法证明", ctx.get("error", ""))
+        after = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
+                                          "kernel_preset")}
+        self.assertEqual(after, before, "拒绝认领不得修改旧状态记录")
+        return ctx
+
+    def test_rejects_adoption_same_exe_but_cmdline_outside_project(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        outside = self.tmp / "outside-config.json"
+        outside.write_text("{}", encoding="utf-8")
+        cmdline = f'"{preset_exe}" run -c "{outside}"'
+        ctx = self._reject_adoption(c, preset_exe, self._running_ident(preset_exe), cmdline)
+        self.assertIn("runtime/run", ctx["error"])
+
+    def test_rejects_adoption_same_exe_without_created_time(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        runp = self._run_copy_file()
+        ident = self._running_ident(preset_exe)
+        ident["created"] = None
+        ctx = self._reject_adoption(c, preset_exe, ident,
+                                    f'"{preset_exe}" run -c "{runp}"')
+        self.assertIn("创建时间", ctx["error"])
+
+    def test_rejects_adoption_identity_unknown(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        runp = self._run_copy_file()
+        ident = {"status": "unknown", "alive": False, "exe": None, "created": None,
+                 "winerror": 5, "error": "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED）"}
+        ctx = self._reject_adoption(c, preset_exe, ident,
+                                    f'"{preset_exe}" run -c "{runp}"')
+        self.assertIn("无法确认", ctx["error"])
+
+    def test_rejects_adoption_when_pid_exited_between_queries(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        runp = self._run_copy_file()
+        ident = {"status": "exited", "alive": False, "exe": None, "created": None,
+                 "winerror": 87, "error": ""}
+        ctx = self._reject_adoption(c, preset_exe, ident,
+                                    f'"{preset_exe}" run -c "{runp}"')
+        self.assertIn("已不在运行", ctx["error"])
+
+    def test_rejects_adoption_when_old_state_identity_mismatch(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        runp = self._run_copy_file()
+        ctx = self._reject_adoption(
+            c, preset_exe, self._running_ident(preset_exe),
+            f'"{preset_exe}" run -c "{runp}"',
+            old_state={"kernel_pid": 999, "kernel_exe": preset_exe, "kernel_created": 777})
+        self.assertIn("PID=999", ctx["error"])
+
+    def test_rejects_adoption_when_old_state_exe_or_created_mismatch(self):
+        c = self.make()
+        preset_exe = core.resolve_path(c._preset("singbox")["exe"])
+        runp = self._run_copy_file()
+        cmdline = f'"{preset_exe}" run -c "{runp}"'
+        for label, old_state, expect in (
+            ("exe", {"kernel_exe": r"C:\other\sing-box.exe", "kernel_created": 777}, "EXE"),
+            ("created", {"kernel_exe": preset_exe, "kernel_created": 999}, "创建时间"),
+        ):
+            with self.subTest(case=label):
+                ctx = self._reject_adoption(c, preset_exe, self._running_ident(preset_exe),
+                                            cmdline, old_state=old_state)
+                self.assertIn(expect, ctx["error"])
+
+    def test_cmdline_run_config_path_requires_strict_run_boundary(self):
+        c = self.make()
+        self.assertIsNotNone(c)
+        runp = self._run_copy_file("boundary.json")
+        self.assertEqual(core.cmdline_run_config_path(f'x -c "{runp}"'), runp.resolve())
+        # 目录前缀相似但不在 runtime/run 内、以及 .. 逃逸都必须拒绝
+        sibling = core.RUNTIME / "run_evil"
+        sibling.mkdir(parents=True, exist_ok=True)
+        evil = sibling / "cfg.json"
+        evil.write_text("{}", encoding="utf-8")
+        self.assertIsNone(core.cmdline_run_config_path(f'x -c "{evil}"'))
+        escape = core.RUNTIME / "escape.json"
+        escape.write_text("{}", encoding="utf-8")
+        self.assertIsNone(core.cmdline_run_config_path(
+            f'x -c "{core.RUN}\\..\\escape.json"'))
+        self.assertIsNone(core.cmdline_run_config_path(""))
 
     def test_refuses_foreign_process_on_the_port(self):
         c = self.make()
