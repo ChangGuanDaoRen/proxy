@@ -4041,11 +4041,67 @@ class Core:
                                       f"拒绝启动/接管 TUN")
             kalive = bool(kpid) and kstat == STATUS_RUNNING
             cur = self.st.get("kernel_preset") or ""
-            if not (kalive and cur == adapter.id) and not internal and self.port_open(port):
+            preset_exe = resolve_path(adapter.preset.get("exe"))
+            existing_verified = False
+            if kalive:
+                # 已有 kernel_pid 的快速通道不能只看 PID 存活：必须核对完整身份，
+                # 否则 PID 被复用（其他 EXE 或同 EXE 新实例）会被误当成本项目内核。
+                actual_exe = kinfo.get("exe")
+                actual_created = kinfo.get("created")
+                state_exe = str(self.st.get("kernel_exe") or "")
+                state_created = self.st.get("kernel_created")
+                id_err = ""
+                if not actual_exe:
+                    id_err = ("读不到实际 EXE 路径"
+                              + (f"（{kinfo.get('exe_error')}）" if kinfo.get("exe_error") else ""))
+                elif not state_exe:
+                    id_err = "state.json 缺少 kernel_exe 记录"
+                elif not same_path(actual_exe, state_exe):
+                    id_err = (f"实际 EXE（{actual_exe}）与 state.json kernel_exe（{state_exe}）不一致")
+                elif actual_created is None:
+                    id_err = ("读不到实际进程创建时间"
+                              + (f"（{kinfo.get('created_error')}）"
+                                 if kinfo.get("created_error") else ""))
+                elif state_created is None:
+                    id_err = "state.json 缺少 kernel_created 记录"
+                else:
+                    try:
+                        created_matches = int(actual_created) == int(state_created)
+                    except (TypeError, ValueError):
+                        created_matches = False
+                    if not created_matches:
+                        id_err = (f"实际创建时间（{actual_created}）与 state.json "
+                                  f"kernel_created（{state_created}）不一致（PID 可能被复用）")
+                if not id_err:
+                    if cur == adapter.id:
+                        if not preset_exe or not same_path(actual_exe, preset_exe):
+                            id_err = (f"实际 EXE（{actual_exe}）与当前 preset {adapter.id} "
+                                      f"目标 EXE（{preset_exe or '未知'}）不一致")
+                    else:
+                        # 旧 preset 与当前不同：只有能证明该进程确实是旧 preset 的
+                        # 目标 EXE 且 state 身份完整时，才沿用受控停止旧内核->启动新内核；
+                        # 否则按身份不一致 fail-closed，绝不进入 orphan adoption。
+                        old_preset = self._preset(cur) if cur else None
+                        old_exe = resolve_path(old_preset.get("exe")) if old_preset else ""
+                        if not cur or not old_preset or not old_exe \
+                                or not same_path(actual_exe, old_exe):
+                            id_err = (f"旧 kernel_preset={cur!r} 与当前 preset {adapter.id} 不一致，"
+                                      f"且实际 EXE（{actual_exe}）不能证明属于旧 preset 目标 EXE"
+                                      f"（{old_exe or '未知'}）")
+                        elif preset_exe and same_path(actual_exe, preset_exe):
+                            id_err = (f"旧 kernel_preset={cur!r} 与当前 preset {adapter.id} 不一致，"
+                                      f"且实际 EXE 同时匹配当前 preset 目标 EXE，"
+                                      f"无法确认是旧 preset 内核")
+                if id_err:
+                    msg = (f"已有出口内核 pid={kpid} 身份校验失败：{id_err}；"
+                           f"保留原状态与现场，不 taskkill、不启动新内核、不认领外部进程")
+                    self.log(msg)
+                    return fail("outlet", msg)
+                existing_verified = True
+            if not existing_verified and not internal and self.port_open(port):
                 # 端口上已经有东西在听：如果它正是本预设的内核（上一次面板退出后留下的孤儿），
                 # 直接接管它当出口；别拒绝启动，也别另起一个（另起必然因端口被占失败）。
                 owner = self.port_owner(port)
-                preset_exe = resolve_path(adapter.preset.get("exe"))
                 owner_pid = owner.get("pid")
                 owner_exe = str(owner.get("exe") or "")
                 if not owner_pid:

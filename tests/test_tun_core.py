@@ -490,11 +490,19 @@ class TestOrphanAndDesired(CoreTunCase):
         c._save_state()
         before = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
                                            "kernel_preset")}
+        old_pid = (old_state or {}).get("kernel_pid")
+
+        def ident_for(pid):
+            if old_pid is not None and int(pid) == int(old_pid) and int(pid) != 4321:
+                return {"status": "exited", "alive": False, "exe": None, "created": None,
+                        "winerror": 87, "error": ""}
+            return ident
+
         with mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: True)), \
                 mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
                 mock.patch.object(core.Core, "port_owner",
                                   staticmethod(lambda port: {"pid": 4321, "exe": preset_exe})), \
-                mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core, "proc_identity", side_effect=ident_for), \
                 mock.patch.object(core, "proc_cmdline", return_value=cmdline), \
                 mock.patch.object(core.Core, "_terminate_owned_process",
                                   side_effect=AssertionError("拒绝认领不得杀进程")), \
@@ -632,6 +640,192 @@ class TestTunPreflight(CoreTunCase):
         after = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertEqual(before, after)          # 启动失败不得改配置
         self.assertFalse(c.st.get("system_proxy_modified"))
+
+
+
+class TestExistingKernelIdentity(CoreTunCase):
+    """已有 kernel_pid 的快速通道必须核对完整身份；身份失败不得进入 orphan adoption。"""
+
+    def _seed(self, c, preset="singbox", exe=None, created=777, pid=4321):
+        preset_exe = core.resolve_path(c._preset(preset)["exe"])
+        if exe is None:
+            exe = preset_exe
+        c.st.update({"kernel_pid": pid, "kernel_exe": exe, "kernel_created": created,
+                     "kernel_preset": preset, "protocol": "mixed"})
+        c._save_state()
+        return preset_exe
+
+    def _ident(self, exe=None, created=777, status="running", exe_error="", created_error=""):
+        d = {"status": status, "alive": status == "running", "exe": exe,
+             "created": created, "winerror": 0, "error": ""}
+        if exe_error:
+            d["exe_error"] = exe_error
+        if created_error:
+            d["created_error"] = created_error
+        return d
+
+    def _reject(self, c, ident, expected, preset="singbox"):
+        before = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
+                                           "kernel_preset")}
+        probe_mock = mock.Mock(return_value="http")
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "port_open",
+                                  staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(core.Core, "_probe_endpoint", probe_mock), \
+                mock.patch.object(core.Core, "start",
+                                  return_value={"ok": True, "pid": 999}) as start_mock, \
+                mock.patch.object(core.Core, "stop_kernel_only",
+                                  return_value={"ok": True}) as stop_mock, \
+                mock.patch.object(core.subprocess, "Popen",
+                                  side_effect=AssertionError("不得执行第二次 Popen")), \
+                mock.patch.object(core.Core, "_terminate_owned_process",
+                                  side_effect=AssertionError("不得 taskkill")):
+            ctx = c.tun_ctx(preset, ensure_kernel=True)
+        self.assertFalse(ctx.get("ok"))
+        self.assertEqual(ctx.get("phase"), "outlet")
+        self.assertIn(expected, ctx.get("error", ""))
+        start_mock.assert_not_called()
+        stop_mock.assert_not_called()
+        probe_mock.assert_not_called()
+        after = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
+                                          "kernel_preset")}
+        self.assertEqual(after, before, "身份失败不得覆盖原 kernel_pid/kernel_exe/kernel_created")
+        return ctx
+
+    def test_existing_kernel_identity_complete_reuses_without_starting(self):
+        c = self.make()
+        preset_exe = self._seed(c, created=777)
+        ident = self._ident(exe=preset_exe, created=777)
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "port_open",
+                                  staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
+                mock.patch.object(core.Core, "start") as start_mock, \
+                mock.patch.object(core.Core, "stop_kernel_only") as stop_mock, \
+                mock.patch.object(core.subprocess, "Popen",
+                                  side_effect=AssertionError("不得启动新进程")):
+            ctx = c.tun_ctx("singbox", ensure_kernel=True)
+        self.assertTrue(ctx.get("ok"), ctx.get("error"))
+        start_mock.assert_not_called()
+        stop_mock.assert_not_called()
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertEqual(c.st.get("kernel_exe"), preset_exe)
+        self.assertEqual(c.st.get("kernel_created"), 777)
+        self.assertEqual(c.st.get("kernel_preset"), "singbox")
+
+    def test_existing_kernel_exe_mismatch_rejected(self):
+        c = self.make()
+        preset_exe = self._seed(c)
+        self._reject(c, self._ident(exe=r"C:\other\evil.exe", created=777), "EXE")
+        self.assertEqual(c.st.get("kernel_exe"), preset_exe)
+
+    def test_existing_kernel_created_mismatch_rejected(self):
+        c = self.make()
+        preset_exe = self._seed(c, created=777)
+        self._reject(c, self._ident(exe=preset_exe, created=888), "创建时间")
+
+    def test_existing_kernel_exe_unreadable_rejected(self):
+        c = self.make()
+        self._seed(c, created=777)
+        self._reject(c, self._ident(exe=None, created=777,
+                                    exe_error="QueryFullProcessImageName 失败"), "EXE")
+
+    def test_existing_kernel_created_unreadable_rejected(self):
+        c = self.make()
+        preset_exe = self._seed(c, created=777)
+        self._reject(c, self._ident(exe=preset_exe, created=None,
+                                    created_error="GetProcessTimes 失败"), "创建时间")
+
+    def test_existing_kernel_state_missing_created_rejected(self):
+        c = self.make()
+        preset_exe = self._seed(c, created=None)
+        self._reject(c, self._ident(exe=preset_exe, created=777), "kernel_created")
+        self.assertIsNone(c.st.get("kernel_created"))
+
+    def test_existing_pid_reused_by_other_exe_rejected(self):
+        c = self.make()
+        preset_exe = self._seed(c, created=777)
+        # 同 PID 被其他 EXE 复用：实际 exe 与 state/目标都不一致
+        self._reject(c, self._ident(exe=r"C:\Windows\System32\notepad.exe", created=777),
+                     "EXE")
+        self.assertEqual(c.st.get("kernel_exe"), preset_exe)
+
+    def test_existing_pid_reused_by_same_exe_new_instance_rejected(self):
+        c = self.make()
+        preset_exe = self._seed(c, created=777)
+        self._reject(c, self._ident(exe=preset_exe, created=999), "创建时间")
+
+    def test_existing_kernel_old_preset_inconsistent_rejected(self):
+        c = self.make()
+        # 让旧 preset 的目标 EXE 与当前实际进程不一致，无法证明旧内核来源
+        preset_exe = self._seed(c, preset="psiphon", created=777)
+        other = self.tmp / "xray.exe"
+        other.write_bytes(b"stub")
+        for k in c.config["kernels"]:
+            if k["id"] == "psiphon":
+                k["exe"] = str(other)
+                k["work_dir"] = str(self.tmp)
+        self._reject(c, self._ident(exe=preset_exe, created=777),
+                     "旧 kernel_preset", preset="singbox")
+
+    def test_existing_kernel_preset_mismatch_same_exe_rejected(self):
+        c = self.make()
+        preset_exe = self._seed(c, preset="psiphon", created=777)
+        self._reject(c, self._ident(exe=preset_exe, created=777),
+                     "旧 kernel_preset", preset="singbox")
+
+    def test_preset_change_with_verified_old_kernel_uses_controlled_stop_then_start(self):
+        c = self.make()
+        old_exe_file = self.tmp / "old-preset.exe"
+        old_exe_file.write_bytes(b"stub")
+        for k in c.config["kernels"]:
+            if k["id"] == "psiphon":
+                k["exe"] = str(old_exe_file)
+                k["work_dir"] = str(self.tmp)
+        self._seed(c, preset="psiphon", exe=str(old_exe_file), created=777)
+        ident = self._ident(exe=str(old_exe_file), created=777)
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "port_open",
+                                  staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
+                mock.patch.object(core.Core, "stop_kernel_only",
+                                  return_value={"ok": True}) as stop_mock, \
+                mock.patch.object(core.Core, "start",
+                                  return_value={"ok": True, "pid": 999}) as start_mock:
+            ctx = c.tun_ctx("singbox", ensure_kernel=True)
+        self.assertTrue(ctx.get("ok"), ctx.get("error"))
+        stop_mock.assert_called_once()
+        start_mock.assert_called_once()
+
+    def test_preset_change_stop_failure_blocks_new_start(self):
+        c = self.make()
+        old_exe_file = self.tmp / "old-preset.exe"
+        old_exe_file.write_bytes(b"stub")
+        for k in c.config["kernels"]:
+            if k["id"] == "psiphon":
+                k["exe"] = str(old_exe_file)
+                k["work_dir"] = str(self.tmp)
+        self._seed(c, preset="psiphon", exe=str(old_exe_file), created=777)
+        before = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
+                                           "kernel_preset")}
+        ident = self._ident(exe=str(old_exe_file), created=777)
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "port_open",
+                                  staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "_probe_endpoint", return_value="http"), \
+                mock.patch.object(core.Core, "stop_kernel_only",
+                                  return_value={"ok": False,
+                                                "error": "旧内核未能终止"}) as stop_mock, \
+                mock.patch.object(core.Core, "start",
+                                  return_value={"ok": True, "pid": 999}) as start_mock:
+            ctx = c.tun_ctx("singbox", ensure_kernel=True)
+        self.assertFalse(ctx.get("ok"))
+        self.assertIn("旧内核未能终止", ctx.get("error", ""))
+        stop_mock.assert_called_once()
+        start_mock.assert_not_called()
+        after = {k: c.st.get(k) for k in ("kernel_pid", "kernel_exe", "kernel_created",
+                                          "kernel_preset")}
+        self.assertEqual(after, before)
 
 
 if __name__ == "__main__":
