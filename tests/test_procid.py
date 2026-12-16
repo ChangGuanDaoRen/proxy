@@ -18,26 +18,27 @@ from lib import procid  # noqa: E402
 
 
 class FakeK32:
-    def __init__(self, handle=123, exit_ok=True, exit_code=procid.STILL_ACTIVE,
+    def __init__(self, handle=123, wait_ok=True, wait_result=procid.WAIT_TIMEOUT,
                  exe_ok=True, exe=r"C:\fake\engine.exe", times_ok=True,
                  created=133000000000000001):
         self.handle = handle
-        self.exit_ok = exit_ok
-        self.exit_code = exit_code
+        self.wait_ok = wait_ok
+        self.wait_result = wait_result
         self.exe_ok = exe_ok
         self.exe = exe
         self.times_ok = times_ok
         self.created = created
         self.closed = []
+        self.open_access = []
 
     def OpenProcess(self, access, inherit, pid):
+        self.open_access.append(access)
         return self.handle
 
-    def GetExitCodeProcess(self, h, ref):
-        if not self.exit_ok:
-            return 0
-        ref._obj.value = self.exit_code
-        return 1
+    def WaitForSingleObject(self, h, ms):
+        if not self.wait_ok:
+            return procid.WAIT_FAILED
+        return self.wait_result
 
     def QueryFullProcessImageNameW(self, h, flags, buf, size_ref):
         if not self.exe_ok:
@@ -96,15 +97,35 @@ class TestQueryProcess(unittest.TestCase):
         self.assertEqual(info["winerror"], 6)
 
     def test_get_exit_code_failure_is_unknown_not_exited(self):
-        info = self._query(FakeK32(exit_ok=False), last_error=6)
+        # 保留旧用例名，含义对应新的 Api 失败路径：等待失败必须 unknown，不能当 exited
+        info = self._query(FakeK32(wait_ok=False), last_error=6)
         self.assertEqual(info["status"], "unknown")
         self.assertFalse(info["alive"])
-        self.assertIn("GetExitCodeProcess 失败", info["error"])
+        self.assertIn("WaitForSingleObject 失败", info["error"])
+        self.assertEqual(info["winerror"], 6)
 
     def test_exited_code(self):
-        info = self._query(FakeK32(exit_code=0))
+        info = self._query(FakeK32(wait_result=procid.WAIT_OBJECT_0))
         self.assertEqual(info["status"], "exited")
         self.assertFalse(info["alive"])
+
+    def test_wait_signaled_with_exit_code_259_is_exited(self):
+        # 进程退出码 259 与 STILL_ACTIVE 同值；对象 signaled 时必须是 exited
+        info = self._query(FakeK32(wait_result=procid.WAIT_OBJECT_0))
+        self.assertEqual(info["status"], "exited")
+        self.assertFalse(info["alive"])
+
+    def test_wait_unexpected_result_is_unknown(self):
+        info = self._query(FakeK32(wait_result=0x123))
+        self.assertEqual(info["status"], "unknown")
+        self.assertFalse(info["alive"])
+        self.assertIn("未识别状态", info["error"])
+
+    def test_openprocess_requests_synchronize_right(self):
+        k32 = FakeK32()
+        self._query(k32)
+        self.assertTrue(k32.open_access[0] & procid.SYNCHRONIZE)
+        self.assertTrue(k32.open_access[0] & procid.PROCESS_QUERY_LIMITED_INFORMATION)
 
     def test_image_name_failure_kept_unknown_exe(self):
         info = self._query(FakeK32(exe_ok=False))
@@ -126,9 +147,12 @@ class TestQueryProcess(unittest.TestCase):
         k32 = FakeK32()
         self._query(k32)
         self.assertEqual(k32.closed, [123])
-        k32b = FakeK32(exit_ok=False)
+        k32b = FakeK32(wait_ok=False)
         self._query(k32b)
         self.assertEqual(k32b.closed, [123])
+        k32c = FakeK32(wait_result=procid.WAIT_OBJECT_0)
+        self._query(k32c)
+        self.assertEqual(k32c.closed, [123])
 
 
 
@@ -160,6 +184,9 @@ class TestRealWindowsApi(unittest.TestCase):
                           ctypes.POINTER(wintypes.DWORD)])
         self.assertEqual(k32.GetProcessTimes.argtypes,
                          [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4)
+        self.assertEqual(k32.WaitForSingleObject.argtypes,
+                         [wintypes.HANDLE, wintypes.DWORD])
+        self.assertEqual(k32.WaitForSingleObject.restype, wintypes.DWORD)
 
     def test_real_current_python_process(self):
         info = procid.query_process(os.getpid())
@@ -197,6 +224,23 @@ class TestRealWindowsApi(unittest.TestCase):
             after = procid.query_process(pid)
             self.assertEqual(after["status"], procid.STATUS_EXITED, after)
             self.assertFalse(after["alive"])
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+    def test_real_child_exit_code_259_is_exited(self):
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.exit(259)"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            pid = child.pid
+            rc = child.wait(timeout=10)
+            self.assertEqual(rc, 259)
+            # 保留 Popen 对象（仍持有进程句柄），确保 PID 不会在查询前被复用
+            info = procid.query_process(pid)
+            self.assertEqual(info["status"], procid.STATUS_EXITED, info)
+            self.assertFalse(info["alive"])
         finally:
             if child.poll() is None:
                 child.kill()

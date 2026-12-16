@@ -1,9 +1,10 @@
 """procid.py — 跨模块统一的 Windows 进程身份查询（只读，无副作用）。
 
 core.py 与 tun/manager.py 都通过这里查询进程，保证「存活/已退出/无法确认」
-三种语义一致。关键点：OpenProcess / GetExitCodeProcess 失败不能一律当成
+三种语义一致。关键点：OpenProcess / WaitForSingleObject 失败不能一律当成
 「进程已退出」——权限不足或 API 错误属于 unknown，调用方不得据此终止进程、
-禁用网卡或清掉 PID 记录。
+禁用网卡或清掉 PID 记录。存活判断使用进程对象 signaled 状态，不以退出码 259
+作为 STILL_ACTIVE 的充分依据。
 """
 from __future__ import annotations
 
@@ -11,7 +12,11 @@ import ctypes
 from ctypes import wintypes
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-STILL_ACTIVE = 259
+SYNCHRONIZE = 0x00100000
+STILL_ACTIVE = 259  # 仅保留兼容常量；存活判断改用 WaitForSingleObject signaled 状态
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 0x102
+WAIT_FAILED = 0xFFFFFFFF
 ERROR_ACCESS_DENIED = 5
 ERROR_INVALID_PARAMETER = 87
 
@@ -33,6 +38,8 @@ def _configure_prototypes(k32):
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
     k32.QueryFullProcessImageNameW.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
         ctypes.POINTER(wintypes.DWORD),
@@ -88,7 +95,7 @@ def query_process(pid):
             ctypes.set_last_error(0)
         except Exception:
             pass
-        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_i)
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid_i)
     except Exception as e:  # noqa: BLE001
         out["error"] = f"OpenProcess 异常：{type(e).__name__}: {e}"
         return out
@@ -103,19 +110,28 @@ def query_process(pid):
             out["error"] = f"OpenProcess 失败（WinError {err}），无法确认进程状态"
         return out
     try:
-        code = wintypes.DWORD(0)
+        # 进程退出码 259 与 STILL_ACTIVE 相同，不能靠 GetExitCodeProcess 判断存活；
+        # 用进程对象是否 signaled（零超时等待）作为权威状态判断。
         try:
-            ok_exit = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            try:
+                ctypes.set_last_error(0)
+            except Exception:
+                pass
+            wait_rc = k32.WaitForSingleObject(h, 0)
         except Exception as e:  # noqa: BLE001
-            out["error"] = f"GetExitCodeProcess 异常：{type(e).__name__}: {e}"
+            out["error"] = f"WaitForSingleObject 异常：{type(e).__name__}: {e}"
             return out
-        if not ok_exit:
+        wait_rc = int(wait_rc)
+        if wait_rc == WAIT_FAILED:
             err = _get_last_error()
             out["winerror"] = err
-            out["error"] = f"GetExitCodeProcess 失败（WinError {err}），无法确认进程状态"
+            out["error"] = f"WaitForSingleObject 失败（WinError {err}），无法确认进程状态"
             return out
-        if int(code.value) != STILL_ACTIVE:
+        if wait_rc == WAIT_OBJECT_0:
             out.update(status=STATUS_EXITED, alive=False, error="")
+            return out
+        if wait_rc != WAIT_TIMEOUT:
+            out["error"] = f"WaitForSingleObject 返回未识别状态 {wait_rc}，无法确认进程状态"
             return out
         out.update(status=STATUS_RUNNING, alive=True)
         buf = ctypes.create_unicode_buffer(32768)
