@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 ENGINE_EXE = str(ROOT / "kernels" / "singbox" / "sing-box.exe")
 
+import core  # noqa: E402
 import rules  # noqa: E402
 from tun import config_builder as cb  # noqa: E402
 from tun import manager as manager_mod  # noqa: E402
@@ -1138,6 +1140,361 @@ class TestEngineIdentityStartup(TunCase):
         self.assertEqual(len(att), 1)
         self.assertIn("映像", att[0].get("identity_problem", ""))
         self.assertTrue(self.probe.disabled, "确认进程终止后才允许禁用网卡")
+
+
+
+class TestStartPidStateSafety(TunCase):
+    """启动前只要状态记录有 PID，就与 state 字段无关地按真实三态处理。"""
+
+    def _ident(self, status="running", exe=None, created=None, error="",
+               exe_error="", created_error=""):
+        d = {"status": status, "alive": status == "running", "exe": exe,
+             "created": created, "winerror": 0, "error": error}
+        if exe_error:
+            d["exe_error"] = exe_error
+        if created_error:
+            d["created_error"] = created_error
+        return d
+
+    def _case(self, state, status, old_pid=4242, old_info=None, extra=None, probe=None,
+              allow_preflight=False):
+        probe = probe or FakeProbe()
+        calls = {"spawn": 0}
+
+        def spawn(cmd, cwd):
+            calls["spawn"] += 1
+            probe.adapter = probe.result_adapter
+            probe.adapter_disabled = False
+            return FakeProc(pid=8000 + calls["spawn"])
+
+        d = self.tmp / f"pidcase-{state}-{status}-{len(list(self.tmp.iterdir()))}"
+        m = TunManager(d, probe=probe, spawn=spawn)
+        m.st.update({
+            "state": state, "pid": old_pid,
+            "engine_exe": r"C:\old\engine.exe",
+            "engine_exe_actual": r"C:\old\engine.exe",
+            "pid_created": 111, "config": str(d / "engine.json"),
+            "last_error": "旧错误X", "clean_exit": True,
+            "interface": "proxy-tun",
+            "routes_before": list(probe.routes),
+            "routes_before_v6": list(getattr(probe, "routes_v6", [])),
+            "ipv6_managed": True,
+        })
+        if extra:
+            m.st.update(extra)
+        m._save()
+        if old_info is None:
+            old_info = self._ident(
+                status,
+                exe=(r"C:\old\engine.exe" if status == "running" else None),
+                created=(111 if status == "running" else None),
+                error=("OpenProcess 拒绝访问" if status == "unknown" else ""))
+
+        def ident(pid):
+            if old_pid is not None and int(pid) == int(old_pid):
+                return dict(old_info)
+            if calls["spawn"] and int(pid) == 8000 + calls["spawn"]:
+                return self._ident("running", exe=str(ENGINE_EXE), created=222)
+            return self._ident("exited")
+
+        if not allow_preflight:
+            m.preflight = mock.Mock(side_effect=AssertionError("存在未确认 PID 时不得进入预检"))
+        return m, probe, calls, ident
+
+    def _assert_preserved(self, m, extra_config):
+        self.assertEqual(m.st.get("pid"), 4242)
+        self.assertEqual(m.st.get("engine_exe"), r"C:\old\engine.exe")
+        self.assertEqual(m.st.get("pid_created"), 111)
+        self.assertEqual(m.st.get("config"), extra_config)
+        self.assertEqual(m.st.get("state"), "degraded")
+        self.assertFalse(m.st.get("clean_exit"))
+
+    def test_abnormal_state_with_running_pid_refuses_and_preserves_scene(self):
+        for state in ("degraded", "error", "off", "stopping"):
+            with self.subTest(state=state):
+                m, probe, calls, ident = self._case(state, "running")
+                with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+                    r = m.start(ctx())
+                self.assertFalse(r["ok"])
+                self.assertEqual(calls["spawn"], 0)
+                self._assert_preserved(m, m.st["config"])
+                self.assertIn("旧错误X", m.st["last_error"])
+                self.assertIn("仍然在运行", m.st["last_error"])
+                self.assertEqual(self.taskkills, [])
+                self.assertEqual(getattr(probe, "disabled", []), [])
+
+    def test_normal_running_state_keeps_existing_already_running_behavior(self):
+        for state in ("starting", "running"):
+            with self.subTest(state=state):
+                m, probe, calls, ident = self._case(state, "running")
+                with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+                    r = m.start(ctx())
+                self.assertFalse(r["ok"])
+                self.assertIn("已在运行", r["error"])
+                self.assertEqual(calls["spawn"], 0)
+                self.assertEqual(m.st.get("state"), state)
+                self.assertEqual(m.st.get("pid"), 4242)
+
+    def test_unknown_pid_refuses_for_every_state(self):
+        for state in ("off", "starting", "running", "stopping", "degraded", "error"):
+            with self.subTest(state=state):
+                m, probe, calls, ident = self._case(state, "unknown")
+                with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+                    r = m.start(ctx())
+                self.assertFalse(r["ok"])
+                self.assertEqual(calls["spawn"], 0)
+                self._assert_preserved(m, m.st["config"])
+                self.assertIn("状态无法确认", m.st["last_error"])
+                self.assertIn("旧错误X", m.st["last_error"])
+                self.assertEqual(self.taskkills, [])
+                self.assertEqual(getattr(probe, "disabled", []), [])
+
+    def test_exited_pid_requires_successful_reset_before_new_start(self):
+        for state in ("off", "starting", "running", "stopping", "degraded", "error"):
+            with self.subTest(state=state):
+                m, probe, calls, ident = self._case(state, "exited", allow_preflight=True)
+                with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+                    r = m.start(ctx())
+                self.assertTrue(r["ok"], r.get("error"))
+                self.assertEqual(calls["spawn"], 1)
+                self.assertEqual(m.st.get("state"), "running")
+                self.assertEqual(m.st.get("pid"), 8001)
+                self.assertEqual(m.st.get("engine_exe"), str(ENGINE_EXE))
+
+    def test_exited_pid_cleanup_failure_stays_degraded_without_spawn(self):
+        probe = FakeProbe()
+        probe.adapter = True
+        probe.disable_fails = True
+        m, probe, calls, ident = self._case("degraded", "exited", probe=probe)
+        with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+            r = m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(calls["spawn"], 0)
+        self.assertEqual(m.st.get("state"), "degraded")
+        self.assertFalse(m.st.get("clean_exit"))
+        self.assertIn("没清干净", r["error"])
+
+    def test_no_pid_but_degraded_or_error_must_cleanup_before_start(self):
+        # 无 PID 的 degraded 也先检查残留网卡/路由并验证；清理失败不得 spawn
+        probe = FakeProbe()
+        probe.adapter = True
+        probe.disable_fails = True
+        m, probe, calls, ident = self._case("degraded", "exited", old_pid=None, probe=probe)
+        with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+            r = m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(calls["spawn"], 0)
+        self.assertEqual(m.st.get("state"), "degraded")
+        self.assertFalse(m.st.get("clean_exit"))
+
+    def test_no_pid_degraded_cleanup_success_then_normal_start(self):
+        m, probe, calls, ident = self._case("error", "exited", old_pid=None,
+                                            allow_preflight=True)
+        with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+            r = m.start(ctx())
+        self.assertTrue(r["ok"], r.get("error"))
+        self.assertEqual(calls["spawn"], 1)
+        self.assertEqual(m.st.get("state"), "running")
+
+
+class TestStartFailureBranchWrites(TunCase):
+    def test_preflight_failure_with_residual_adapter_marks_degraded_not_off(self):
+        self.m.st.update({"state": "off", "clean_exit": True, "pid": None})
+        self.probe.adapter = True
+        r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertIn("adapter_clean", r["preflight"]["failed"])
+
+    def test_preflight_failure_without_residual_does_not_claim_clean_exit(self):
+        self.m.st.update({"state": "off", "clean_exit": True, "pid": None})
+        self.probe.admin = False
+        r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertFalse(self.m.st["clean_exit"])
+
+    def test_snapshot_failure_does_not_claim_clean_exit(self):
+        self.m.st.update({"state": "off", "clean_exit": True, "pid": None})
+        with mock.patch.object(self.probe, "default_v4_routes", return_value=None):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertFalse(self.m.st["clean_exit"])
+
+    def test_config_generation_failure_marks_error_not_off(self):
+        with mock.patch.object(cb, "build", side_effect=cb.ConfigError("bad rule")):
+            r = self.m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.m.st["state"], "error")
+        self.assertFalse(self.m.st["clean_exit"])
+        self.assertIn("配置生成失败", self.m.st["last_error"])
+
+    def test_spawn_failure_marks_error_and_not_clean_exit(self):
+        d = self.tmp / "spawnraise"
+
+        def boom(cmd, cwd):
+            raise RuntimeError("spawn boom")
+
+        m = TunManager(d, probe=FakeProbe(), spawn=boom)
+        r = m.start(ctx())
+        self.assertFalse(r["ok"])
+        self.assertEqual(m.st["state"], "error")
+        self.assertFalse(m.st["clean_exit"])
+        self.assertIn("拉起引擎失败", m.st["last_error"])
+
+
+class TestControlledRestartStopChecks(TunCase):
+    """两个受控重启入口：stop 不是 dict 且 ok is not True 时绝不调用 start。"""
+
+    STOP_FAIL_CASES = [
+        ("ok_false", {"ok": False, "state": "degraded", "problems": ["旧停止失败"]}),
+        ("identity_unknown", {"ok": False, "state": "degraded",
+                              "problems": ["引擎进程未能终止：无法确认进程状态：ACCESS_DENIED"]}),
+        ("identity_mismatch", {"ok": False, "state": "degraded",
+                               "problems": ["引擎进程未能终止：映像是别的程序/创建时间不符"]}),
+        ("taskkill_failed", {"ok": False, "state": "degraded",
+                             "problems": ["引擎进程未能终止：taskkill 返回码 1"]}),
+        ("adapter_cleanup_failed", {"ok": False, "state": "degraded",
+                                    "problems": ["禁用残留网卡失败"]}),
+        ("route_restore_failed", {"ok": False, "state": "degraded",
+                                  "problems": ["IPv4 默认路由与启用前不一致"]}),
+        ("non_dict", "not-a-dict"),
+    ]
+
+    def _fresh_running_manager(self, tag):
+        d = self.tmp / f"restart-{tag}-{len(list(self.tmp.iterdir()))}"
+        probe = FakeProbe()
+        self.probe = probe
+        self.spawned = []
+        self.killed = set()
+        self.taskkills = []
+
+        def spawn(cmd, cwd):
+            probe.adapter = probe.result_adapter
+            probe.adapter_disabled = False
+            p = FakeProc(pid=4000 + len(self.spawned))
+            self.spawned.append({"cmd": cmd, "cwd": cwd, "pid": p.pid})
+            return p
+
+        m = TunManager(d, probe=probe, spawn=spawn)
+        r = m.start(ctx())
+        self.assertTrue(r["ok"], r.get("error"))
+        return m
+
+    def _fake_core_for_sync(self, m, target_port=17891):
+        class Adapter:
+            id = "target"
+            preset = {"port": target_port, "label": "Target", "protocol": "mixed"}
+
+            def preferred_endpoint(self, port):
+                return {"type": "http", "port": port}
+
+        class FakeCore:
+            def __init__(self):
+                self.lock = threading.RLock()
+                self.tun = m
+                self.adapter_obj = Adapter()
+
+            def _adapter(self, preset_id=None):
+                return self.adapter_obj
+
+            def tun_ctx(self, preset_id=None, ensure_kernel=False):
+                return {"ok": True, "outlet": {"type": "http", "host": "127.0.0.1",
+                                               "port": target_port}}
+
+            def log(self, msg):
+                pass
+
+            def _probe_endpoint(self, port):
+                return "http"
+
+        return FakeCore()
+
+    def test_switch_outlet_never_starts_when_stop_not_ok(self):
+        for name, stop_res in self.STOP_FAIL_CASES:
+            with self.subTest(case=name):
+                m = self._fresh_running_manager("switch-" + name)
+                with mock.patch.object(m, "_api", side_effect=ConnectionError("no api")), \
+                        mock.patch.object(m, "stop", return_value=stop_res), \
+                        mock.patch.object(TunManager, "start",
+                                          return_value={"ok": True, "called": True}) as start_spy:
+                    r = m.switch_outlet("http", restart=True,
+                                        ctx=ctx(outlet={"type": "http", "host": "127.0.0.1",
+                                                        "port": 17890}))
+                self.assertFalse(r["ok"], name)
+                start_spy.assert_not_called()
+                self.assertFalse(r.get("called"))
+                self.assertIn("受控重启失败", r["error"])
+                self.assertEqual(m.st.get("state"), "running", "失败时保留旧状态")
+
+    def test_switch_outlet_never_starts_when_stop_raises(self):
+        m = self._fresh_running_manager("switch-exc")
+        with mock.patch.object(m, "_api", side_effect=ConnectionError("no api")), \
+                mock.patch.object(m, "stop", side_effect=RuntimeError("stop boom")), \
+                mock.patch.object(TunManager, "start",
+                                  return_value={"ok": True, "called": True}) as start_spy:
+            r = m.switch_outlet("http", restart=True,
+                                ctx=ctx(outlet={"type": "http", "host": "127.0.0.1",
+                                                "port": 17890}))
+        self.assertFalse(r["ok"])
+        start_spy.assert_not_called()
+        self.assertIn("stop boom", r["error"])
+
+    def test_switch_outlet_starts_only_after_stop_ok(self):
+        m = self._fresh_running_manager("switch-ok")
+        with mock.patch.object(m, "_api", side_effect=ConnectionError("no api")), \
+                mock.patch.object(m, "stop", return_value={"ok": True, "state": "off"}), \
+                mock.patch.object(TunManager, "start",
+                                  return_value={"ok": True, "called": True}) as start_spy:
+            r = m.switch_outlet("http", restart=True,
+                                ctx=ctx(outlet={"type": "http", "host": "127.0.0.1",
+                                                "port": 17890}))
+        self.assertTrue(r.get("called"))
+        start_spy.assert_called_once()
+
+    def test_core_tun_outlet_sync_never_starts_when_stop_not_ok(self):
+        for name, stop_res in self.STOP_FAIL_CASES:
+            with self.subTest(case=name):
+                m = self._fresh_running_manager("sync-" + name)
+                fc = self._fake_core_for_sync(m)
+                with mock.patch.object(m, "stop", return_value=stop_res), \
+                        mock.patch.object(m, "start",
+                                          return_value={"ok": True, "called": True}) as start_spy:
+                    r = core.Core.tun_outlet_sync(fc, "target")
+                self.assertFalse(r["ok"], name)
+                start_spy.assert_not_called()
+                self.assertFalse(r.get("called"))
+                self.assertIn("受控重启失败", r["error"])
+                self.assertEqual(m.st.get("state"), "running")
+                self.assertEqual(m.st.get("outlet_label"), "sing-box",
+                                 "停止失败不得提前改掉旧出口标签")
+
+    def test_core_tun_outlet_sync_never_starts_when_stop_raises(self):
+        m = self._fresh_running_manager("sync-exc")
+        fc = self._fake_core_for_sync(m)
+        with mock.patch.object(m, "stop", side_effect=RuntimeError("stop boom")), \
+                mock.patch.object(m, "start",
+                                  return_value={"ok": True, "called": True}) as start_spy:
+            r = core.Core.tun_outlet_sync(fc, "target")
+        self.assertFalse(r["ok"])
+        start_spy.assert_not_called()
+        self.assertIn("stop boom", r["error"])
+
+    def test_core_tun_outlet_sync_starts_only_after_stop_ok(self):
+        m = self._fresh_running_manager("sync-ok")
+        fc = self._fake_core_for_sync(m)
+        with mock.patch.object(m, "stop", return_value={"ok": True, "state": "off"}), \
+                mock.patch.object(m, "start",
+                                  return_value={"ok": True, "called": True}) as start_spy:
+            r = core.Core.tun_outlet_sync(fc, "target")
+        self.assertTrue(r.get("called"))
+        start_spy.assert_called_once()
 
 
 if __name__ == "__main__":

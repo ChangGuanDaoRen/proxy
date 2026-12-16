@@ -300,24 +300,66 @@ class TunManager:
     def _start_locked(self, ctx):
         """启动TUN接管引擎。失败时先确认进程终止与现场清理，不能把未知包装成 off。"""
         pid0 = self.st.get("pid")
+        state0 = self.st.get("state")
         info0 = _proc_identity(pid0) if pid0 else None
         st0 = _identity_status(info0) if pid0 else STATUS_EXITED
-        if self.st.get("state") in ("starting", "running", "stopping") and st0 == STATUS_UNKNOWN:
-            msg = (f"上次TUN引擎进程 pid={pid0} 状态无法确认"
-                   f"（{(info0 or {}).get('error') or '未知原因'}）：拒绝启动第二个TUN引擎")
+        old_err = str(self.st.get("last_error") or "")
+        # 只要状态记录里存在 PID，就必须先按真实进程状态判断，与 state 字段无关。
+        if st0 == STATUS_UNKNOWN:
+            detail = (info0 or {}).get("error") or "查询失败"
+            msg = (f"记录中的TUN引擎进程 pid={pid0} 状态无法确认（{detail}）："
+                   f"拒绝启动第二个TUN引擎；请先确认并处理该进程")
+            if old_err and old_err not in msg:
+                msg += f"；此前错误：{old_err}"
             self.st.update({"state": "degraded", "clean_exit": False, "last_error": msg})
             self._save()
             self.log(msg)
-            return {"ok": False, "error": msg, "state": "degraded"}
-        if self.st.get("state") in ("starting", "running") and st0 == STATUS_RUNNING:
-            return {"ok": False, "error": "TUN已在运行；请先停止再启动", "state": self.st}
-        if self.st.get("state") in ("starting", "running", "degraded", "error", "stopping") \
-                and st0 == STATUS_EXITED:
-            # 上次没退干净（包括状态还写 running 但进程已不在）：先收拾现场
-            r = self.reset_state("启用前清理")
-            if not r["ok"]:
-                return {"ok": False, "error": "上次残留没清干净：" + "；".join(r["problems"]),
-                        "reset": r}
+            return {"ok": False, "error": msg, "state": "degraded",
+                    "process_status": STATUS_UNKNOWN, "pid": pid0, "retryable": False}
+        if st0 == STATUS_RUNNING:
+            if state0 in ("starting", "running"):
+                return {"ok": False, "error": "TUN已在运行；请先停止再启动", "state": self.st}
+            msg = (f"记录中的TUN引擎进程 pid={pid0} 仍然在运行（记录状态 {state0!r}）："
+                   f"请先停止或处理旧进程，拒绝启动第二个TUN引擎")
+            if old_err and old_err not in msg:
+                msg += f"；此前错误：{old_err}"
+            self.st.update({"state": "degraded", "clean_exit": False, "last_error": msg})
+            self._save()
+            self.log(msg)
+            return {"ok": False, "error": msg, "state": "degraded",
+                    "process_status": STATUS_RUNNING, "pid": pid0, "retryable": False}
+        # 以下只有确认 exited（或本来无 PID）才走到这里。只要记录中有 PID，或 state
+        # 处于未完成/异常状态（即使无 PID），都必须先做完整清理与验证；reset_state
+        # 明确成功才允许继续启动。
+        need_reset = bool(pid0) or state0 in ("starting", "running", "stopping",
+                                              "degraded", "error")
+        if need_reset:
+            try:
+                r = self.reset_state("启用前清理")
+            except Exception as e:  # noqa: BLE001
+                msg = f"上次残留清理异常：{type(e).__name__}: {e}"
+                self.st.update({"state": "degraded", "clean_exit": False,
+                                "last_error": msg})
+                self._save()
+                self.log(msg)
+                return {"ok": False, "error": msg, "state": "degraded"}
+            if not isinstance(r, dict) or r.get("ok") is not True:
+                probs = r.get("problems") if isinstance(r, dict) else None
+                if probs:
+                    detail = "；".join(str(x) for x in probs)
+                elif isinstance(r, dict):
+                    detail = str(r.get("error") or "清理未通过")
+                else:
+                    detail = f"reset_state 返回值不是对象（{type(r).__name__}）"
+                msg = "上次残留没清干净：" + detail
+                if old_err and old_err not in msg:
+                    msg += f"；此前错误：{old_err}"
+                self.st.update({"state": "degraded", "clean_exit": False,
+                                "last_error": msg})
+                self._save()
+                self.log(msg)
+                return {"ok": False, "error": msg, "reset": r,
+                        "state": self.st.get("state")}
         tun = ctx.get("tun") or {}
         engine = ctx.get("engine") or {}
         exe = str(engine.get("exe") or "")
@@ -325,18 +367,25 @@ class TunManager:
 
         pre = self.preflight(ctx)
         if not pre["ok"]:
-            self.log(f"预检未通过：{','.join(pre['failed'])}")
-            self.st.update({"state": "off", "last_error": "预检未通过：" + "、".join(pre["failed"]),
+            failed = list(pre.get("failed") or [])
+            residual = (("adapter_clean" in failed) or ("api_port" in failed)
+                        or bool(self.st.get("pid")))
+            msg = "预检未通过：" + "、".join(failed)
+            self.st.update({"state": "degraded" if residual else "off",
+                            "clean_exit": False, "last_error": msg,
                             "steps": pre["checks"], "warnings": []})
             self._save()
-            return {"ok": False, "error": self.st["last_error"], "preflight": pre}
+            self.log(f"预检未通过：{','.join(failed)}")
+            return {"ok": False, "error": msg, "preflight": pre,
+                    "state": self.st["state"]}
 
         # 启动前必须有完整路由快照：IPv4 必须有值；tun.ipv6=true 时 IPv6 也必须可读。
         need_v6 = bool(tun.get("ipv6", True))
         routes_before = self.probe.default_v4_routes()
         if routes_before is None or not routes_before:
             msg = "启动前路由快照失败：读不到有效的 IPv4 默认路由（route print 失败或为空），拒绝启动 TUN"
-            self.st.update({"state": "off", "last_error": msg, "warnings": []})
+            self.st.update({"state": "off", "clean_exit": False,
+                            "last_error": msg, "warnings": []})
             self._save()
             self.log(msg)
             return {"ok": False, "error": msg, "phase": "snapshot", "route_snapshot": "v4"}
@@ -349,7 +398,8 @@ class TunManager:
         if need_v6 and routes_before_v6 is None:
             msg = ("启动前路由快照失败：tun.ipv6=true 但读不到 IPv6 默认路由快照"
                    + (f"（{v6_err}）" if v6_err else "") + "，拒绝启动 TUN")
-            self.st.update({"state": "off", "last_error": msg, "warnings": []})
+            self.st.update({"state": "off", "clean_exit": False,
+                            "last_error": msg, "warnings": []})
             self._save()
             self.log(msg)
             return {"ok": False, "error": msg, "phase": "snapshot", "route_snapshot": "v6"}
@@ -361,10 +411,11 @@ class TunManager:
                            log_path=str(self.engine_log),
                            udp_capable=ctx.get("udp_capable"))
         except cb.ConfigError as e:
-            self.st.update({"state": "off", "last_error": f"配置生成失败：{e}"})
+            self.st.update({"state": "error", "clean_exit": False,
+                            "last_error": f"配置生成失败：{e}"})
             self._save()
             self.log(f"配置生成失败：{e}")
-            return {"ok": False, "error": self.st["last_error"]}
+            return {"ok": False, "error": self.st["last_error"], "state": "error"}
 
         iface = str(tun.get("interface_name") or cb.DEFAULT_IFACE)
         addr = str(cfg["inbounds"][0]["address"][0])
@@ -392,7 +443,7 @@ class TunManager:
         ok, msg = self.check_config(self.conf_path, exe)
         self._step("config_check", ok, msg or "sing-box check通过")
         if not ok:
-            self.st.update({"state": "error", "clean_exit": True,
+            self.st.update({"state": "error", "clean_exit": False,
                             "last_error": "引擎拒绝该配置：" + (msg or "未知")})
             self._save()
             self.log(f"引擎校验脚本失败：{msg}")
@@ -413,10 +464,11 @@ class TunManager:
                 proc = self.spawn([exe, "run", "-c", str(self.conf_path)], work_dir)
             except Exception as e:  # noqa: BLE001
                 msg = f"拉起引擎失败：{e}"
-                self.st.update({"state": "error", "clean_exit": True, "last_error": msg})
+                self.st.update({"state": "error", "clean_exit": False,
+                                "last_error": msg})
                 self._save()
                 self.log(msg)
-                return {"ok": False, "error": msg}
+                return {"ok": False, "error": msg, "state": "error"}
             self._proc = proc
             self.st.update({"pid": proc.pid, "engine_exe": exe, "engine_exe_actual": "",
                             "pid_created": None,
@@ -973,7 +1025,24 @@ class TunManager:
             if not ctx:
                 return {"ok": False, "error": "受控重启缺少引擎上下文"}
             self.log(f"clash_api不可用（{e}），改用受控重启切换出口")
-            self.stop("出口类型变化，受控重启")
+            try:
+                stop_res = self.stop("出口类型变化，受控重启")
+            except Exception as se:  # noqa: BLE001
+                msg = (f"受控重启失败：停止旧TUN时发生异常"
+                       f"（{type(se).__name__}: {se}）；拒绝启动新引擎")
+                self.log(msg)
+                return {"ok": False, "error": msg, "stage": "stop"}
+            if not isinstance(stop_res, dict) or stop_res.get("ok") is not True:
+                if isinstance(stop_res, dict):
+                    detail = (stop_res.get("error")
+                              or "；".join(str(x) for x in (stop_res.get("problems") or []))
+                              or f"ok={stop_res.get('ok')!r}")
+                else:
+                    detail = f"stop 返回值不是对象（{type(stop_res).__name__}）"
+                msg = f"受控重启失败：旧TUN未能确认停止（{detail}）；拒绝启动新引擎"
+                self.log(msg)
+                return {"ok": False, "error": msg, "stage": "stop",
+                        "stop": stop_res}
             return self.start(ctx)
         if now_tag and now_tag != tag:
             return {"ok": False, "error": f"selector未生效（现在是 {now_tag}，期望 {tag}）"}
