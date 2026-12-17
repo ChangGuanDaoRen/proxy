@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -883,13 +884,39 @@ class TunManager:
         problems += probs2
         return problems, adapter_state, routes_now
 
+    def _route_is_tun_residue(self, route, iface):
+        """当前默认路由是否仍指向本项目 TUN（网卡名或 TUN 网段地址）。"""
+        itf = str((route or {}).get("interface") or "").strip().lower()
+        gw = str((route or {}).get("gateway") or "").strip()
+        if itf and itf == str(iface or "").strip().lower():
+            return True
+        addr = str(self.st.get("address") or "").strip()
+        if not addr:
+            return False
+        try:
+            net = ipaddress.ip_interface(addr).network
+        except ValueError:
+            return False
+        for val in (itf, gw):
+            if not val:
+                continue
+            try:
+                if ipaddress.ip_address(val) in net:
+                    return True
+            except ValueError:
+                pass
+        return False
+
     def _verify_routes_restored(self, iface, adapter_state, before4, before6, require_v6=True):
         """核对网卡残留路由与 IPv4/IPv6 默认路由（网关+接口；metric 仅展示）。
 
         adapter_state: absent / enabled / disabled / unknown。
         网卡已禁用但设备仍在时仍要检查残留路由；探针读不到一律当作未知。
+        网卡已确认不存在/禁用且无 TUN 残留路由时，默认路由变化按外部网络切换处理，
+        不把换了 Wi-Fi/网关误判为 TUN 残留；只要仍有 TUN 路由或网卡状态不明，仍 fail-closed。
         """
         problems = []
+        left = []
         if adapter_state != "absent":
             try:
                 left = self.probe.routes_on_interface(iface)
@@ -901,6 +928,16 @@ class TunManager:
                 prefixes = ", ".join(sorted(str(x.get("prefix")) for x in left)[:6])
                 problems.append(f"TUN 路由仍残留 {len(left)} 条（{prefixes}），"
                                 f"请执行 route print 核对后再断网")
+
+        def _external_route_change_ok(routes_now):
+            if adapter_state not in ("absent", "disabled"):
+                return False
+            if left is not None and len(left):
+                return False
+            if adapter_state != "absent" and left is None:
+                return False
+            return not any(self._route_is_tun_residue(r, iface) for r in (routes_now or []))
+
         now4 = self.probe.default_v4_routes()
         if now4 is None:
             problems.append("读不到 IPv4 默认路由（未知），无法确认网络已恢复直连")
@@ -909,8 +946,12 @@ class TunManager:
         elif before4 is None:
             problems.append("缺少启用前 IPv4 默认路由快照，无法确认默认路由已恢复")
         elif sorted(_route_key(r) for r in before4) != sorted(_route_key(r) for r in now4):
-            problems.append("IPv4 默认路由与启用前不一致（启用前 "
-                            f"{_fmt_routes(before4)}，现在 {_fmt_routes(now4)}）")
+            if _external_route_change_ok(now4):
+                self.log("默认路由与启用前不同，但 TUN 网卡无残留，按外部网络变化处理（IPv4 启用前 "
+                         f"{_fmt_routes(before4)}，现在 {_fmt_routes(now4)}）")
+            else:
+                problems.append("IPv4 默认路由与启用前不一致（启用前 "
+                                f"{_fmt_routes(before4)}，现在 {_fmt_routes(now4)}）")
         try:
             now6 = self.probe.default_routes(6)
         except Exception:
@@ -921,8 +962,12 @@ class TunManager:
             elif before6 is None:
                 problems.append("缺少启用前 IPv6 默认路由快照，无法确认 IPv6 默认路由已恢复")
             elif sorted(_route_key(r) for r in before6) != sorted(_route_key(r) for r in now6):
-                problems.append("IPv6 默认路由与启用前不一致（启用前 "
-                                f"{_fmt_routes(before6)}，现在 {_fmt_routes(now6)}）")
+                if _external_route_change_ok(now6):
+                    self.log("默认路由与启用前不同，但 TUN 网卡无残留，按外部网络变化处理（IPv6 启用前 "
+                             f"{_fmt_routes(before6)}，现在 {_fmt_routes(now6)}）")
+                else:
+                    problems.append("IPv6 默认路由与启用前不一致（启用前 "
+                                    f"{_fmt_routes(before6)}，现在 {_fmt_routes(now6)}）")
         return problems, now4, now6
 
     def stop(self, reason="用户关闭"):
@@ -977,7 +1022,7 @@ class TunManager:
                 self.st["adapter_identity"] = None
             self._save()
             if ok:
-                self.log(f"TUN已关闭：网卡状态={adapter_state}，默认路由与启用前一致")
+                self.log(f"TUN已关闭：网卡状态={adapter_state}，默认路由核对通过（无 TUN 残留）")
             else:
                 self.log("TUN关闭不完整：" + "；".join(problems))
             return {"ok": ok, "state": self.st["state"], "problems": problems,

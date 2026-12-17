@@ -207,18 +207,25 @@ class TestStopFailures(ManagerCase):
         self.assertFalse(r["ok"])
         self.assertTrue(any("路由仍残留" in p or "网卡" in p for p in r["problems"]), r["problems"])
 
-    def test_default_route_gateway_change_is_detected(self):
+    def test_external_default_route_change_is_not_residual(self):
         self.m.start(ctx())
         self.probe.adapter = False
-        self.probe.routes = [{"gateway": "10.23.0.99", "interface": "10.23.2.143", "metric": 45}]
+        self.probe.routes = [{"gateway": "10.26.0.1", "interface": "10.26.165.100", "metric": 55}]
+        r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+
+    def test_default_route_tun_residue_is_detected(self):
+        self.m.start(ctx())
+        self.probe.adapter = False
+        self.probe.routes = [{"gateway": "172.19.0.2", "interface": "172.19.0.1", "metric": 0}]
         r = self.m.stop()
         self.assertFalse(r["ok"])
         self.assertTrue(any("IPv4 默认路由" in p for p in r["problems"]))
 
-    def test_default_route_v6_change_is_detected(self):
+    def test_default_route_v6_tun_residue_is_detected(self):
         self.m.start(ctx())
         self.probe.adapter = False
-        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "WLAN", "metric": 256}]
+        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "proxy-tun", "metric": 256}]
         r = self.m.stop()
         self.assertFalse(r["ok"])
         self.assertTrue(any("IPv6 默认路由" in p for p in r["problems"]))

@@ -629,6 +629,7 @@ class TestResetStateStrict(TunCase):
 
     def _dirty(self):
         self.m.st.update({"state": "degraded", "pid": 999999, "interface": "proxy-tun",
+                          "address": "172.19.0.1/30",
                           "routes_before": [{"gateway": "10.23.0.1", "interface": "10.23.2.143",
                                              "metric": 45}],
                           "routes_before_v6": [{"gateway": "fe80::1", "interface": "WLAN",
@@ -650,14 +651,25 @@ class TestResetStateStrict(TunCase):
         self.assertFalse(self.m.st["clean_exit"])
         self.assertEqual(self.taskkills, [])
 
-    def test_v6_route_change_blocks_off(self):
+    def test_v6_tun_residue_blocks_off(self):
         self._dirty()
-        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "WLAN", "metric": 256}]
+        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "proxy-tun", "metric": 256}]
         r = self.m.reset_state("单测")
         self.assertFalse(r["ok"])
         self.assertEqual(self.m.st["state"], "degraded")
         self.assertFalse(self.m.st["clean_exit"])
         self.assertIn("IPv6 默认路由", self.m.st["last_error"])
+
+    def test_external_network_switch_is_not_residual(self):
+        """换 Wi-Fi 后网关/接口变化（10.23 -> 10.26），但 TUN 网卡已消失无残留：应回 off。"""
+        self._dirty()
+        self.probe.routes = [{"gateway": "10.26.0.1", "interface": "10.26.165.100",
+                              "metric": 55}]
+        self.probe.routes_v6 = []
+        r = self.m.reset_state("单测")
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertTrue(self.m.st["clean_exit"])
 
     def test_missing_v6_snapshot_is_unknown_not_success(self):
         self._dirty()
@@ -984,17 +996,32 @@ class TestAdapterStates(TunCase):
         self.assertEqual(self.m.st["state"], "degraded")
         self.assertFalse(self.m.st["clean_exit"])
 
-    def test_disabled_adapter_with_ipv4_default_route_not_restored_fails(self):
+    def test_disabled_adapter_with_external_ipv4_change_is_not_residual(self):
         self._dirty(adapter_disabled=True)
-        self.probe.routes = [{"gateway": "10.23.0.99", "interface": "10.23.2.143", "metric": 45}]
+        self.probe.routes = [{"gateway": "10.26.0.1", "interface": "10.26.165.100",
+                              "metric": 55}]
+        r = self.m.reset_state("单测")
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(self.m.st["state"], "off")
+
+    def test_disabled_adapter_with_ipv4_tun_residue_fails(self):
+        self._dirty(adapter_disabled=True)
+        self.probe.routes = [{"gateway": "172.19.0.2", "interface": "proxy-tun", "metric": 0}]
         r = self.m.reset_state("单测")
         self.assertFalse(r["ok"])
         self.assertIn("IPv4 默认路由", self.m.st["last_error"])
         self.assertEqual(self.m.st["state"], "degraded")
 
-    def test_disabled_adapter_with_ipv6_default_route_not_restored_fails(self):
+    def test_disabled_adapter_with_external_ipv6_change_is_not_residual(self):
         self._dirty(adapter_disabled=True)
         self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "WLAN", "metric": 256}]
+        r = self.m.reset_state("单测")
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(self.m.st["state"], "off")
+
+    def test_disabled_adapter_with_ipv6_tun_residue_fails(self):
+        self._dirty(adapter_disabled=True)
+        self.probe.routes_v6 = [{"gateway": "fe80::2", "interface": "proxy-tun", "metric": 256}]
         r = self.m.reset_state("单测")
         self.assertFalse(r["ok"])
         self.assertIn("IPv6 默认路由", self.m.st["last_error"])

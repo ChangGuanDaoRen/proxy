@@ -3,7 +3,7 @@
 > **2026-12-15 现行实现变更**（保留本审计作为历史记录）：
 > - TUN 预检严格只读：`preflight`/`preflight_static` 不再在发现残留网卡时调用 `disable_adapter`，只报告 `adapter_clean` 失败；清理只在 `tun.recover`/`reset_state` 中做。
 > - 引擎进程回收 (`_stop_proc`) 先核对「映像路径 + 进程创建时间」（启动时记录 `pid_created`），身份不符/读不到身份绝不 `taskkill`；taskkill 检查返回码并回查，只有确认原进程退出才算终止。
-> - `stop()` 与 `reset_state()` 共用同一校验：进程未确认终止不得禁用网卡；检查网卡残留路由并比对启用前后 IPv4/IPv6 默认路由（gateway/interface；metric 仅展示，Windows 自动调整跃点数不算残留），探针读不到（`None`）视为未知；全部确认才写 `off/clean_exit=true`，否则保留 PID/现场并 `degraded`。
+> - `stop()` 与 `reset_state()` 共用同一校验：进程未确认终止不得禁用网卡；检查网卡残留路由并比对启用前后 IPv4/IPv6 默认路由（gateway/interface；metric 仅展示，Windows 自动调整跃点数不算残留；网卡已确认 absent/disabled 且无 TUN 残留路由时，换 Wi-Fi 导致的默认路由变化按外部网络变化处理），探针读不到（`None`）视为未知；全部确认才写 `off/clean_exit=true`，否则保留 PID/现场并 `degraded`。
 > - `status()` 不再在 `starting` 状态触发后台复位，后台复位前二次确认进程状态，避免与 `start()` 并发写乱状态。
 > - 内核/浏览器进程回收 (`Core._terminate_owned_process`) 返回结构化结果（terminated/already_exited/identity_mismatch/unverified/still_running/failed）；`Core.stop()` 在 TUN 未关、系统代理还原失败、浏览器或内核未能终止时中止后续破坏动作，不提前写 `clean_exit`/不删运行副本。
 > - `tun.interface_name` 严格限制字符集，PowerShell 探针参数单引号转义；`default_v4_routes`/`default_routes` 读不到时返回 `None`（未知）而非空表。
