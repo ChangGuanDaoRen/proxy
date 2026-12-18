@@ -30,6 +30,8 @@ class FakeK32:
         self.created = created
         self.closed = []
         self.open_access = []
+        self.terminated = []
+        self.terminate_ok = True
 
     def OpenProcess(self, access, inherit, pid):
         self.open_access.append(access)
@@ -58,6 +60,10 @@ class FakeK32:
         p_u._obj.dwLowDateTime = 0
         p_u._obj.dwHighDateTime = 0
         return 1
+
+    def TerminateProcess(self, h, code):
+        self.terminated.append((h, code))
+        return 1 if self.terminate_ok else 0
 
     def CloseHandle(self, h):
         self.closed.append(h)
@@ -104,6 +110,75 @@ class TestVerifyIdentity(unittest.TestCase):
                                     r"C:\x.exe", 1)
         self.assertEqual(un["status"], procid.STATUS_UNKNOWN)
         self.assertFalse(un["alive"])
+
+
+class TestOpenVerifiedProcess(unittest.TestCase):
+    """同句柄核验 + 终止：PID 在查询与终止之间被复用时不会按 PID 重新定位新进程。"""
+
+    def _open(self, k32, last_error=0, **kw):
+        with mock.patch.object(procid, "_k32", return_value=k32), \
+                mock.patch.object(procid, "_get_last_error", return_value=last_error):
+            return procid.open_verified_process(**kw)
+
+    def test_matching_running_returns_pinned_handle_and_terminates_same_object(self):
+        k32 = FakeK32()
+        proc, res = self._open(
+            k32, pid=4242, expect_exe=r"C:\fake\engine.exe",
+            expect_created=133000000000000001)
+        self.assertIsNotNone(proc)
+        self.assertEqual(res["status"], procid.STATUS_RUNNING)
+        self.assertTrue(res["alive"])
+        self.assertTrue(k32.open_access[0] & procid.PROCESS_TERMINATE)
+        self.assertTrue(k32.open_access[0] & procid.SYNCHRONIZE)
+        ok, err = proc.terminate(7)
+        self.assertTrue(ok, err)
+        self.assertEqual(k32.terminated, [(123, 7)])
+        self.assertEqual(proc.query()["status"], procid.STATUS_RUNNING)
+        proc.close()
+        self.assertEqual(k32.closed, [123])
+        proc.close()
+        self.assertEqual(k32.closed, [123], "重复 close 不得重复 CloseHandle")
+
+    def test_identity_mismatch_or_unverified_closes_handle(self):
+        for label, kw, expect_status in (
+            ("other_exe", {"expect_exe": r"C:\other.exe", "expect_created": 133000000000000001},
+             procid.STATUS_IDENTITY_MISMATCH),
+            ("same_exe_new_created", {"expect_exe": r"C:\fake\engine.exe", "expect_created": 999},
+             procid.STATUS_IDENTITY_MISMATCH),
+            ("missing_exe_record", {"expect_exe": "", "expect_created": 133000000000000001},
+             procid.STATUS_UNVERIFIED),
+            ("missing_created_record", {"expect_exe": r"C:\fake\engine.exe", "expect_created": None},
+             procid.STATUS_UNVERIFIED),
+        ):
+            with self.subTest(case=label):
+                k32 = FakeK32()
+                proc, res = self._open(k32, pid=4242, **kw)
+                self.assertIsNone(proc)
+                self.assertEqual(res["status"], expect_status)
+                self.assertEqual(k32.closed, [123], label)
+
+    def test_exited_unknown_and_open_failure_never_returns_handle(self):
+        k32 = FakeK32(wait_result=procid.WAIT_OBJECT_0)
+        proc, res = self._open(k32, pid=4242, expect_exe=r"C:\fake\engine.exe",
+                               expect_created=133000000000000001)
+        self.assertIsNone(proc)
+        self.assertEqual(res["status"], procid.STATUS_EXITED)
+        self.assertEqual(k32.closed, [123])
+
+        k32b = FakeK32(wait_ok=False)
+        proc2, res2 = self._open(k32b, pid=4242, expect_exe=r"C:\fake\engine.exe",
+                                 expect_created=133000000000000001)
+        self.assertIsNone(proc2)
+        self.assertEqual(res2["status"], procid.STATUS_UNKNOWN)
+        self.assertEqual(k32b.closed, [123])
+
+        k32c = FakeK32(handle=0)
+        proc3, res3 = self._open(k32c, last_error=procid.ERROR_ACCESS_DENIED,
+                                 pid=4242, expect_exe=r"C:\fake\engine.exe",
+                                 expect_created=133000000000000001)
+        self.assertIsNone(proc3)
+        self.assertEqual(res3["status"], procid.STATUS_UNKNOWN)
+        self.assertIn("ACCESS_DENIED", res3["error"])
 
 
 class TestQueryProcess(unittest.TestCase):
@@ -287,6 +362,16 @@ class TestRealWindowsApi(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=10)
+
+    def test_real_open_verified_current_process_and_close(self):
+        info = procid.query_process(os.getpid())
+        self.assertEqual(info["status"], procid.STATUS_RUNNING)
+        proc, res = procid.open_verified_process(os.getpid(), info["exe"], info["created"])
+        self.assertIsNotNone(proc, res)
+        self.assertEqual(res["status"], procid.STATUS_RUNNING)
+        self.assertEqual(proc.query()["status"], procid.STATUS_RUNNING)
+        proc.close()
+        self.assertTrue(proc.closed)
 
     def test_real_query_loop_does_not_leak_handles(self):
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)

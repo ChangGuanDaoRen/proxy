@@ -563,30 +563,30 @@ class TestProcessIdentity(TunCase):
         self.assertTrue(self.m.start(ctx())["ok"])
         return self.m.st["pid"]
 
-    def test_exe_mismatch_never_taskkills(self):
+    def test_exe_mismatch_never_taskkills_and_cleans_verified_adapter(self):
         pid = self._running()
         with mock.patch.object(manager_mod, "_proc_identity",
                                return_value={"alive": True, "exe": r"C:\Windows\notepad.exe",
                                              "created": self.m.st["pid_created"]}):
             r = self.m.stop()
-        self.assertFalse(r["ok"])
-        self.assertEqual(self.taskkills, [], "映像不符不得 taskkill")
-        self.assertEqual(getattr(self.probe, "disabled", []), [], "进程未确认终止不得禁用网卡")
-        self.assertEqual(self.m.st["state"], "degraded")
-        self.assertEqual(self.m.st["pid"], pid)
-        self.assertIn("identity_mismatch", r["killed"]["status"])
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(self.taskkills, [], "映像不符不得 taskkill 新进程")
+        self.assertEqual(r["killed"]["status"], "identity_mismatch")
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertIsNone(self.m.st["pid"])
+        self.assertTrue(self.m.st["clean_exit"])
 
-    def test_created_time_mismatch_never_taskkills(self):
+    def test_created_time_mismatch_never_taskkills_and_cleans_verified_adapter(self):
         self._running()
         with mock.patch.object(manager_mod, "_proc_identity",
                                return_value={"alive": True, "exe": str(ENGINE_EXE),
                                              "created": self.m.st["pid_created"] + 1}):
             r = self.m.stop()
-        self.assertFalse(r["ok"])
+        self.assertTrue(r["ok"], r.get("problems"))
         self.assertEqual(r["killed"]["status"], "identity_mismatch")
         self.assertIn("创建时间", r["killed"]["detail"])
         self.assertEqual(self.taskkills, [])
-        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["state"], "off")
 
     def test_exited_proc_closes_engine_log_handle(self):
         class Handle:
@@ -640,6 +640,74 @@ class TestProcessIdentity(TunCase):
         self.assertFalse(r["ok"])
         self.assertEqual(r["killed"]["status"], "failed")
         self.assertEqual(self.m.st["state"], "degraded")
+
+    def _race_ident(self, second):
+        target = str(ENGINE_EXE)
+        created = self.m.st["pid_created"]
+        calls = {"n": 0}
+        def ident(pid):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"status": "running", "alive": True, "exe": target,
+                        "created": created, "winerror": 0, "error": ""}
+            return second
+        return ident
+
+    def test_recheck_before_taskkill_catches_reused_pid_other_exe(self):
+        self._running()
+        second = {"status": "running", "alive": True,
+                  "exe": r"C:\Windows\System32\notepad.exe",
+                  "created": self.m.st["pid_created"], "winerror": 0, "error": ""}
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               side_effect=self._race_ident(second)):
+            r = self.m.stop()
+        self.assertEqual(r["killed"]["status"], "identity_mismatch")
+        self.assertEqual(self.taskkills, [], "复核发现 PID 被其他 EXE 复用，绝不能 taskkill")
+
+    def test_recheck_before_taskkill_catches_same_exe_new_created(self):
+        self._running()
+        second = {"status": "running", "alive": True, "exe": str(ENGINE_EXE),
+                  "created": int(self.m.st["pid_created"]) + 1,
+                  "winerror": 0, "error": ""}
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               side_effect=self._race_ident(second)):
+            r = self.m.stop()
+        self.assertEqual(r["killed"]["status"], "identity_mismatch")
+        self.assertIn("创建时间", r["killed"]["detail"])
+        self.assertEqual(self.taskkills, [])
+
+    def test_recheck_before_taskkill_unknown_keeps_pid_and_never_kills(self):
+        pid = self._running()
+        second = {"status": "unknown", "alive": False, "exe": None, "created": None,
+                  "winerror": 5, "error": "OpenProcess 拒绝访问"}
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               side_effect=self._race_ident(second)):
+            r = self.m.stop()
+        self.assertEqual(r["killed"]["status"], "unknown")
+        self.assertEqual(self.taskkills, [])
+        self.assertEqual(self.m.st["state"], "degraded")
+        self.assertEqual(self.m.st["pid"], pid)
+        self.assertFalse(self.m.st["clean_exit"])
+
+    def test_identity_reused_after_taskkill_counts_original_exited_once(self):
+        self._running()
+        created = self.m.st["pid_created"]
+        target = str(ENGINE_EXE)
+        def ident(pid):
+            if int(pid) in self.killed:
+                return {"status": "running", "alive": True,
+                        "exe": r"C:\Windows\System32\notepad.exe",
+                        "created": created, "winerror": 0, "error": ""}
+            return {"status": "running", "alive": True, "exe": target,
+                    "created": created, "winerror": 0, "error": ""}
+        with mock.patch.object(manager_mod, "_proc_identity", side_effect=ident):
+            r = self.m.stop()
+        self.assertTrue(r["ok"], r.get("problems"))
+        self.assertEqual(r["killed"]["status"], "terminated")
+        self.assertIn("复用", r["killed"].get("detail", ""))
+        self.assertEqual(len(self.taskkills), 1)
+        self.assertEqual(self.m.st["state"], "off")
+        self.assertIsNone(self.m.st["pid"])
 
     def test_normal_stop_records_identity_and_taskkills_pid(self):
         pid = self._running()
@@ -941,10 +1009,12 @@ class TestStateIdentityReuse(TunCase):
                 mock.patch.object(TunManager, "_schedule_reset") as sched:
             st = self.m.status()
         self.assertFalse(st["running"])
-        self.assertIsNone(st["pid"])
-        self.assertEqual(st["process_status"], "exited")
+        self.assertEqual(st["state"], "degraded")
+        self.assertEqual(st["pid"], pid)
+        self.assertEqual(st["process_status"], "identity_mismatch")
         self.assertTrue(any("复用" in w for w in st["warnings"]), st["warnings"])
         self.assertTrue(sched.called)
+        self.assertEqual(self.m.st["state"], "degraded")
 
     def test_recover_does_not_adopt_reused_pid(self):
         self.assertTrue(self.m.start(ctx())["ok"])
@@ -973,6 +1043,162 @@ class TestStateIdentityReuse(TunCase):
         self.assertEqual(st["process_status"], "unknown")
         self.assertEqual(st["pid"], pid)
         self.assertIn("拒绝访问", st["process_error"])
+
+
+class TestStateIdentityReset(TunCase):
+    """PID 复用后的真实后台复位决策：不误杀新进程，清理残留前不虚假报 off。"""
+
+    def _wait_reset_done(self, m, timeout=5.0):
+        import time as _t
+        end = _t.time() + timeout
+        # status() 会同步置 _resetting=True 再起线程；等它完成
+        while _t.time() < end:
+            with m._reset_lock:
+                if not m._resetting:
+                    return True
+            _t.sleep(0.02)
+        return False
+
+    def _reused_other(self):
+        return {"status": "running", "alive": True,
+                "exe": r"C:\Windows\System32\notepad.exe",
+                "created": self.m.st["pid_created"], "winerror": 0, "error": ""}
+
+    def _reused_same_exe_new_created(self):
+        return {"status": "running", "alive": True, "exe": str(ENGINE_EXE),
+                "created": int(self.m.st["pid_created"]) + 1, "winerror": 0, "error": ""}
+
+    def _state_file(self):
+        return json.loads((self.tmp / "tun" / "state.json").read_text(encoding="utf-8"))
+
+    def test_reused_pid_other_exe_background_reset_cleans_verified_adapter_without_taskkill(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        reused = self._reused_other()
+        with mock.patch.object(manager_mod, "_proc_identity", return_value=reused):
+            st = self.m.status()
+            self.assertEqual(st["state"], "degraded")
+            self.assertFalse(st["running"])
+            self.assertEqual(st["pid"], pid)
+            self.assertEqual(st["process_status"], "identity_mismatch")
+            self.assertTrue(self._wait_reset_done(self.m), "后台复位线程未结束")
+            self.assertEqual(self.taskkills, [], "PID 复用绝不能 taskkill 新进程")
+            self.assertIn("proxy-tun", getattr(self.probe, "disabled", []),
+                          "网卡归属明确时应按安全规则清理")
+            self.assertEqual(self.m.st["state"], "off")
+            self.assertTrue(self.m.st["clean_exit"])
+            self.assertIsNone(self.m.st["pid"])
+            sf = self._state_file()
+            self.assertEqual(sf["state"], "off")
+            self.assertIsNone(sf["pid"])
+            st2 = self.m.status()
+            self.assertEqual(st2["state"], "off")
+            self.assertFalse(st2["running"])
+        txt = (self.tmp / "tun" / "manager.log").read_text(encoding="utf-8")
+        self.assertIn("复用", txt)
+        self.assertIn("复位", txt)
+
+    def test_reused_pid_same_exe_new_created_cleans_without_taskkill(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        self.probe.adapter = False
+        reused = self._reused_same_exe_new_created()
+        with mock.patch.object(manager_mod, "_proc_identity", return_value=reused):
+            st = self.m.status()
+            self.assertEqual(st["state"], "degraded")
+            self.assertEqual(st["process_status"], "identity_mismatch")
+            self.assertIn("创建时间", st["process_error"])
+            self.assertTrue(self._wait_reset_done(self.m))
+            self.assertEqual(self.taskkills, [])
+            self.assertEqual(self.m.st["state"], "off")
+            self.assertIsNone(self.m.st["pid"])
+            self.assertEqual(self._state_file()["state"], "off")
+
+    def test_reused_pid_adapter_identity_unknown_keeps_degraded_and_never_disables(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        self.m.st["adapter_identity"] = None
+        self.m._save()
+        self.probe.adapter = True
+        self.probe.adapter_desc = ""
+        self.probe.adapter_pnp = ""
+        reused = self._reused_other()
+        with mock.patch.object(manager_mod, "_proc_identity", return_value=reused):
+            st = self.m.status()
+            self.assertEqual(st["state"], "degraded")
+            self.assertTrue(self._wait_reset_done(self.m))
+            self.assertEqual(self.taskkills, [])
+            self.assertEqual(getattr(self.probe, "disabled", []), [],
+                             "网卡归属不明确时绝不禁用网卡")
+            self.assertTrue(self.probe.adapter)
+            self.assertEqual(self.m.st["state"], "degraded")
+            self.assertEqual(self.m.st["pid"], pid)
+            self.assertFalse(self.m.st["clean_exit"])
+            self.assertIn("无法确认网卡归属", self.m.st["last_error"])
+            sf = self._state_file()
+            self.assertEqual(sf["state"], "degraded")
+            self.assertEqual(sf["pid"], pid)
+            st2 = self.m.status()
+            self.assertEqual(st2["state"], "degraded")
+            self.assertFalse(st2["running"])
+
+    def test_mismatch_status_not_off_while_cleanup_pending(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        entered = threading.Event()
+        release = threading.Event()
+        orig_disable = self.probe.disable_adapter
+
+        def slow_disable(name):
+            entered.set()
+            release.wait(3)
+            return orig_disable(name)
+
+        self.probe.disable_adapter = slow_disable
+        reused = self._reused_other()
+        try:
+            with mock.patch.object(manager_mod, "_proc_identity", return_value=reused):
+                st = self.m.status()
+                self.assertEqual(st["state"], "degraded")
+                self.assertEqual(st["pid"], pid)
+                self.assertTrue(entered.wait(2), "后台复位未进入网卡清理步骤")
+                sf = self._state_file()
+                self.assertEqual(sf["state"], "degraded", "清理完成前 state 文件不得写 off")
+                self.assertEqual(sf["pid"], pid)
+                st_mid = self.m.status()
+                self.assertEqual(st_mid["state"], "degraded")
+                release.set()
+                self.assertTrue(self._wait_reset_done(self.m))
+                self.assertEqual(self.m.st["state"], "off")
+        finally:
+            release.set()
+
+    def test_unknown_and_unverified_are_distinct_and_persisted_degraded(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        unknown = {"status": "unknown", "alive": False, "exe": None, "created": None,
+                   "winerror": 5, "error": "OpenProcess 拒绝访问"}
+        with mock.patch.object(manager_mod, "_proc_identity", return_value=unknown):
+            st = self.m.status()
+        self.assertEqual(st["state"], "degraded")
+        self.assertEqual(st["process_status"], "unknown")
+        self.assertEqual(st["pid"], pid)
+        self.assertEqual(self._state_file()["state"], "degraded")
+        self.assertEqual(self._state_file()["pid"], pid)
+        # 查询恢复且身份匹配后，状态恢复 running
+        st_back = self.m.status()
+        self.assertEqual(st_back["state"], "running")
+        self.assertTrue(st_back["running"])
+        # 身份无法验证（旧记录缺创建时间）：保持 degraded 并保留 pid，不自动清理
+        self.m.st.pop("pid_created", None)
+        self.m.st["state"] = "running"
+        self.m._save()
+        st2 = self.m.status()
+        self.assertEqual(st2["state"], "degraded")
+        self.assertEqual(st2["process_status"], "unverified")
+        self.assertEqual(st2["pid"], pid)
+        self.assertEqual(self._state_file()["state"], "degraded")
+        self.assertEqual(self.taskkills, [])
 
 
 class TestAdapterStates(TunCase):

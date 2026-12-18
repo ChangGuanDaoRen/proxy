@@ -17,6 +17,13 @@ sys.path.insert(0, str(ROOT))
 
 import adapters  # noqa: E402
 
+CFG_EXAMPLE = ROOT / "config.example.json"
+
+
+def load_example_cfg():
+    """测试统一读取仓库模板，不依赖开发者本机 config.json。"""
+    return json.loads(CFG_EXAMPLE.read_text(encoding="utf-8"))
+
 
 def kern(kid, proto="mixed", port=17890, exe=None):
     return {"id": kid, "label": kid, "protocol": proto, "port": port,
@@ -25,7 +32,7 @@ def kern(kid, proto="mixed", port=17890, exe=None):
 
 class TestTableCoverage(unittest.TestCase):
     def test_every_configured_kernel_has_entry(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = load_example_cfg()
         ids = [k.get("id") for k in cfg.get("kernels", [])]
         missing = [i for i in ids if i not in adapters.CAPABILITY_TABLE]
         self.assertEqual(missing, [], f"这些内核没有能力记录，TUN无法判断能否接入：{missing}")
@@ -130,8 +137,17 @@ class TestAdapterBehaviour(unittest.TestCase):
 
 
 class TestMatrix(unittest.TestCase):
+    def test_example_config_is_repo_template_not_personal_config(self):
+        cfg = load_example_cfg()
+        self.assertTrue(cfg.get("kernels"))
+        self.assertIs(cfg["tun"]["enabled"], False)
+        self.assertEqual(cfg["proxy"].get("active_objects"), [])
+        self.assertEqual(cfg["proxy"].get("objects"), [])
+        self.assertIs(cfg["service"].get("allow_lan"), False)
+        self.assertIs(cfg["service"].get("auth_enabled"), False)
+
     def test_matrix_sorted_and_complete(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = load_example_cfg()
         rows = adapters.capability_matrix(cfg["kernels"])
         self.assertEqual(len(rows), len(cfg["kernels"]))
         order = {"full": 0, "partial": 1, "unverified": 2, "unsupported": 3}

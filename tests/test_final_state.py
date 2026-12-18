@@ -715,6 +715,99 @@ class TestServiceSecurity(Base):
         self.assertFalse(r.get("restart_required"))
 
 
+class TestServiceSecurityStrict(Base):
+    """第二轮：service 配置严格类型 + LAN 认证持久化 fail-closed。"""
+
+    def _cfg(self, c):
+        return json.loads(json.dumps(c.config))
+
+    def test_service_bool_fields_reject_strings_and_port_reject_bool(self):
+        c = self.make()
+        cases = [
+            ("allow_lan_string_false", {"allow_lan": "false"}),
+            ("allow_lan_string_true", {"allow_lan": "true"}),
+            ("auth_enabled_string_false", {"auth_enabled": "false"}),
+            ("auth_enabled_string_true", {"auth_enabled": "true"}),
+            ("auth_token_non_string", {"auth_token": 123}),
+            ("port_bool_true", {"port": True}),
+            ("port_bool_false", {"port": False}),
+            ("port_string", {"port": "8801"}),
+            ("port_zero", {"port": 0}),
+        ]
+        for label, patch_svc in cases:
+            with self.subTest(case=label):
+                cfg = self._cfg(c)
+                cfg["service"].update(patch_svc)
+                r = c.save_config(cfg)
+                self.assertFalse(r.get("ok"), label)
+                self.assertIn("service", str(r.get("error") or ""), label)
+
+    def test_ensure_lan_auth_save_failure_raises_and_does_not_claim_success(self):
+        c = self.make()
+        cfg = self._cfg(c)
+        cfg["service"].update({"allow_lan": True, "auth_enabled": False, "auth_token": ""})
+        self.write_config(cfg)
+        c.config = json.loads(json.dumps(cfg))
+        with mock.patch.object(c, "save_config",
+                               return_value={"ok": False, "error": "disk full"}) as sc:
+            with self.assertRaises(RuntimeError) as cm:
+                c.ensure_lan_auth()
+        self.assertIn("LAN 认证保存失败", str(cm.exception))
+        self.assertIn("disk full", str(cm.exception))
+        self.assertTrue(sc.called)
+        self.assertIs(c.config["service"].get("auth_enabled"), False)
+        self.assertEqual(c.config["service"].get("auth_token"), "")
+        disk = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIs(disk["service"].get("auth_enabled"), False)
+        self.assertEqual(disk["service"].get("auth_token"), "")
+
+    def test_ensure_lan_auth_save_config_exception_wrapped(self):
+        c = self.make()
+        cfg = self._cfg(c)
+        cfg["service"].update({"allow_lan": True, "auth_enabled": False, "auth_token": ""})
+        self.write_config(cfg)
+        c.config = json.loads(json.dumps(cfg))
+        with mock.patch.object(c, "save_config", side_effect=OSError("拒绝访问")):
+            with self.assertRaises(RuntimeError) as cm:
+                c.ensure_lan_auth()
+        self.assertIn("LAN 认证保存失败", str(cm.exception))
+        self.assertIn("OSError", str(cm.exception))
+
+    def test_ensure_lan_auth_success_persists_token_and_memory_matches_disk(self):
+        c = self.make()
+        cfg = self._cfg(c)
+        cfg["service"].update({"allow_lan": True, "auth_enabled": False, "auth_token": ""})
+        self.write_config(cfg)
+        c.config = json.loads(json.dumps(cfg))
+        token, created = c.ensure_lan_auth()
+        self.assertTrue(created)
+        self.assertTrue(isinstance(token, str) and token.strip())
+        self.assertIs(c.config["service"].get("allow_lan"), True)
+        self.assertIs(c.config["service"].get("auth_enabled"), True)
+        self.assertEqual(c.config["service"].get("auth_token"), token)
+        disk = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIs(disk["service"].get("allow_lan"), True)
+        self.assertIs(disk["service"].get("auth_enabled"), True)
+        self.assertEqual(disk["service"].get("auth_token"), token)
+        token2, created2 = c.ensure_lan_auth()
+        self.assertEqual(token2, token)
+        self.assertFalse(created2)
+
+    def test_ensure_lan_auth_existing_token_repairs_missing_disk_config(self):
+        c = self.make()
+        cfg = self._cfg(c)
+        cfg["service"].update({"allow_lan": True, "auth_enabled": True, "auth_token": "keep-me"})
+        self.write_config(cfg)
+        c.config = json.loads(json.dumps(cfg))
+        core.CONFIG_PATH.unlink()
+        token, created = c.ensure_lan_auth()
+        self.assertEqual(token, "keep-me")
+        self.assertFalse(created)
+        disk = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(disk["service"]["auth_token"], "keep-me")
+        self.assertIs(disk["service"]["auth_enabled"], True)
+
+
 class TestServerOriginSecurity(Base):
     """Host/Origin/Content-Type/认证安全边界。"""
 
@@ -825,6 +918,59 @@ class TestServerOriginSecurity(Base):
         finally:
             conn.close()
 
+    def test_lan_without_auth_enabled_or_token_is_rejected(self):
+        mod = self._load_server()
+        for svc in (
+            self._service(allow_lan=True, auth_enabled=False, auth_token=""),
+            self._service(allow_lan=True, auth_enabled=True, auth_token=""),
+            self._service(allow_lan=True, auth_enabled=True, auth_token="   "),
+            self._service(allow_lan=True, auth_enabled="false", auth_token="tok"),
+            self._service(allow_lan="false", auth_enabled=False, auth_token=""),
+            self._service(auth_enabled="false", auth_token=""),
+            self._service(allow_lan=False, auth_enabled=True, auth_token=""),
+        ):
+            mod.C.config = {"service": svc}
+            h = self._handler(mod, "192.168.1.50", host="192.168.1.50:8801",
+                              auth="Bearer tok")
+            self.assertFalse(mod.Handler._auth_ok(h), svc)
+            h2 = self._handler(mod, "127.0.0.1", host="127.0.0.1:8801",
+                               auth="Bearer tok")
+            self.assertFalse(mod.Handler._auth_ok(h2), svc)
+        # 合法 LAN + Bearer 仍可用
+        mod.C.config = {"service": self._service(allow_lan=True, auth_enabled=True,
+                                                 auth_token="tok")}
+        h3 = self._handler(mod, "192.168.1.50", host="192.168.1.50:8801",
+                           auth="Bearer tok")
+        self.assertTrue(mod.Handler._auth_ok(h3))
+        # 本机无认证模式继续可用
+        mod.C.config = {"service": self._service()}
+        h4 = self._handler(mod, "127.0.0.1", host="127.0.0.1:8801")
+        self.assertTrue(mod.Handler._auth_ok(h4))
+
+    def test_invalid_service_types_fail_host_and_origin_checks_closed(self):
+        mod = self._load_server()
+        for svc in (
+            self._service(allow_lan="false"),
+            self._service(auth_enabled="false"),
+            self._service(port=True),
+            self._service(port="8801"),
+            self._service(auth_token=123),
+        ):
+            mod.C.config = {"service": svc}
+            h = self._handler(mod, "127.0.0.1", host="127.0.0.1:8801",
+                              **{"Origin": "http://127.0.0.1:8801"})
+            self.assertFalse(mod.Handler._host_ok(h), svc)
+            self.assertFalse(mod.Handler._origin_ok(h), svc)
+
+    def test_http_lan_without_auth_always_401(self):
+        _mod, port = self._start_server({"allow_lan": True, "auth_enabled": False,
+                                         "auth_token": ""})
+        st, _ = self._req(port, "GET", "/api/state")
+        self.assertEqual(st, 401)
+        st2, _ = self._req(port, "GET", "/api/state",
+                           headers={"Authorization": "Bearer anything"})
+        self.assertEqual(st2, 401)
+
     def test_http_state_changing_requests_enforce_origin_fetch_site_and_content_type(self):
         _mod, port = self._start_server()
         body = json.dumps({"action": "log.tail", "params": {"n": 1}})
@@ -931,7 +1077,7 @@ class TestServerStartupBoundaries(Base):
         order = []
         mod.C = mock.Mock()
         mod.C.config = self._svc()
-        mod.C.startup.side_effect = lambda: order.append("startup")
+        mod.C.startup.side_effect = lambda: (order.append("startup"), {"ok": True})[1]
         mod.C.local_ensure.side_effect = lambda: order.append("local")
         mod.C.shutdown.side_effect = lambda: order.append("shutdown")
         srv = mock.Mock()
@@ -947,6 +1093,140 @@ class TestServerStartupBoundaries(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(order, ["startup", "local", "atexit", "watchdog", "shutdown"])
         mod.C.shutdown.assert_called_once()
+        srv.server_close.assert_called_once()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
+
+
+    def test_invalid_service_config_refuses_startup_before_bind_or_lock(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        for bad in ({"allow_lan": "false"}, {"allow_lan": True, "auth_enabled": "false"},
+                    {"allow_lan": False, "auth_enabled": False, "port": True},
+                    {"allow_lan": False, "auth_enabled": False, "port": "8801"}):
+            with self.subTest(bad=bad):
+                svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+                       "auth_enabled": False, "auth_token": ""}
+                svc.update(bad)
+                mod.C = mock.Mock()
+                mod.C.config = {"service": svc}
+                with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                        mock.patch.object(mod, "_make_server",
+                                          side_effect=AssertionError("非法配置不得 bind")), \
+                        mock.patch.object(sys, "argv", ["server.py"]):
+                    rc = mod.main()
+                self.assertNotEqual(rc, 0)
+                mod.C.startup.assert_not_called()
+                mod.C.shutdown.assert_not_called()
+
+    def test_ensure_lan_auth_save_failure_closes_socket_and_releases_lock(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        mod.C = mock.Mock()
+        mod.C.config = self._svc(allow_lan=True, auth_enabled=False, auth_token="")
+        mod.C.ensure_lan_auth.side_effect = RuntimeError("LAN 认证保存失败：disk full")
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(mod, "_start_watchdog") as wd, \
+                mock.patch.object(mod.atexit, "register") as reg, \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 3)
+        srv.serve_forever.assert_not_called()
+        srv.server_close.assert_called_once()
+        mod.C.startup.assert_not_called()
+        mod.C.shutdown.assert_not_called()
+        wd.assert_not_called()
+        reg.assert_not_called()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire(), "认证初始化失败后必须释放单实例锁")
+        l2.release()
+
+    def test_save_config_ok_false_blocks_lan_serve_and_releases_resources(self):
+        mod = self._load_server()
+        c = self.make()
+        cfg = json.loads(json.dumps(c.config))
+        cfg["service"].update({"allow_lan": True, "auth_enabled": False, "auth_token": ""})
+        self.write_config(cfg)
+        c.config = json.loads(json.dumps(cfg))
+        c.save_config = mock.Mock(return_value={"ok": False, "error": "磁盘只读"})
+        mod.C = c
+        lock_path = self.tmp / ".panel.lock"
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(mod, "_start_watchdog") as wd, \
+                mock.patch.object(mod.atexit, "register") as reg, \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 3)
+        srv.serve_forever.assert_not_called()
+        srv.server_close.assert_called_once()
+        wd.assert_not_called()
+        reg.assert_not_called()
+        self.assertIs(c.config["service"].get("auth_enabled"), False)
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire(), "认证保存失败后必须释放单实例锁")
+        l2.release()
+
+    def test_ensure_lan_auth_token_not_reflected_in_config_aborts(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        mod.C = mock.Mock()
+        mod.C.config = self._svc(allow_lan=True, auth_enabled=False, auth_token="")
+        mod.C.ensure_lan_auth.return_value = ("new-token", True)
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 3)
+        srv.serve_forever.assert_not_called()
+        srv.server_close.assert_called_once()
+        mod.C.startup.assert_not_called()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
+
+    def test_core_startup_failure_aborts_before_serve_and_releases_lock(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        mod.C = mock.Mock()
+        mod.C.config = self._svc()
+        mod.C.startup.return_value = {"ok": False, "stage": "config",
+                                      "error": "首次配置写入失败"}
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(mod, "_start_watchdog") as wd, \
+                mock.patch.object(mod.atexit, "register") as reg, \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 4)
+        srv.serve_forever.assert_not_called()
+        srv.server_close.assert_called_once()
+        mod.C.shutdown.assert_called_once()
+        wd.assert_not_called()
+        reg.assert_not_called()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire(), "核心初始化失败后必须释放单实例锁")
+        l2.release()
+
+    def test_core_startup_exception_aborts_before_serve_and_releases_lock(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        mod.C = mock.Mock()
+        mod.C.config = self._svc()
+        mod.C.startup.side_effect = RuntimeError("boom")
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 4)
+        srv.serve_forever.assert_not_called()
         srv.server_close.assert_called_once()
         l2 = mod._InstanceLock(lock_path)
         self.assertTrue(l2.acquire())
@@ -1038,6 +1318,37 @@ class TestStaticPathSecurity(Base):
         for bad in ("../x", "a/../../x", "/etc/passwd", "a\\..\\x", "", "a//b", "a\x00b",
                     "C:/Windows/win.ini", "C:\\Windows\\win.ini"):
             self.assertIsNone(mod.Handler._safe_resolve(base, bad), repr(bad))
+
+
+class TestSmokeConfigSource(Base):
+    """smoke.py 只读：有本机 config.json 用本机，没有则安全读取模板且不覆盖。"""
+
+    def test_smoke_prefers_local_config_and_falls_back_to_template_without_writing(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("smoke_test_mod", ROOT / "smoke.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        smoke_dir = self.tmp / "smoke-dir"
+        smoke_dir.mkdir()
+        mod.HERE = smoke_dir
+        tpl = smoke_dir / "config.example.json"
+        tpl.write_text(json.dumps({"service": {"port": 8801}}), encoding="utf-8")
+        cfg, path = mod.load_config_for_smoke()
+        self.assertEqual(path.name, "config.example.json")
+        self.assertEqual(cfg["service"]["port"], 8801)
+        self.assertFalse((smoke_dir / "config.json").exists(), "读取模板不得自动创建/覆盖本地配置")
+        local = smoke_dir / "config.json"
+        local.write_text(json.dumps({"service": {"port": 8802}}), encoding="utf-8")
+        cfg2, path2 = mod.load_config_for_smoke()
+        self.assertEqual(path2.name, "config.json")
+        self.assertEqual(cfg2["service"]["port"], 8802)
+        with mock.patch.object(mod, "HERE", smoke_dir):
+            mod.load_config_for_smoke()
+        # 两者都缺失时明确失败
+        local.unlink()
+        tpl.unlink()
+        with self.assertRaises(FileNotFoundError):
+            mod.load_config_for_smoke()
 
 
 if __name__ == "__main__":

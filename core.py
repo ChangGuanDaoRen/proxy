@@ -146,7 +146,8 @@ TUN_DEFAULTS = {
 
 # 端口改写的纯函数在lib/ports.py（可单测），这里只做导入别名。
 from lib.procid import (  # noqa: E402
-    query_process, verify_identity, STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN,
+    query_process, verify_identity, open_verified_process,
+    STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN,
     STATUS_IDENTITY_MISMATCH, STATUS_UNVERIFIED,
 )
 
@@ -234,6 +235,15 @@ def proc_identity(pid):
     return query_process(pid)
 
 
+_REAL_PROC_IDENTITY = proc_identity
+_REAL_QUERY_PROCESS = query_process
+
+
+def _identity_seam_is_real():
+    """生产路径（未被测试/调用方替换身份查询函数）才使用真实进程句柄钉住 PID。"""
+    return proc_identity is _REAL_PROC_IDENTITY and query_process is _REAL_QUERY_PROCESS
+
+
 def proc_info(pid):
     """兼容旧接口 (exe路径, 是否存活)。
 
@@ -258,6 +268,28 @@ def same_path(a, b):
     if not a or not b:
         return False
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def validate_service_config(svc):
+    """严格校验 service 配置类型；返回空串表示合法，否则返回可读错误。
+
+    重点：allow_lan/auth_enabled 必须是真正的 bool，port 必须是真正的 int
+    （bool 是 int 子类，必须显式拒绝），auth_token 必须是字符串。字符串
+    "false" 的 truthiness 绝不能把面板错误地开放到 LAN。
+    """
+    if not isinstance(svc, dict):
+        return "service 必须是对象"
+    for k in ("allow_lan", "auth_enabled"):
+        if k in svc and not isinstance(svc.get(k), bool):
+            return (f"service.{k} 必须是布尔值（实际 {type(svc.get(k)).__name__}）")
+    if "auth_token" in svc and not isinstance(svc.get("auth_token"), str):
+        return (f"service.auth_token 必须是字符串（实际 {type(svc.get('auth_token')).__name__}）")
+    if "bind" in svc and not isinstance(svc.get("bind"), str):
+        return (f"service.bind 必须是字符串（实际 {type(svc.get('bind')).__name__}）")
+    port = svc.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return "service.port 必须是 1-65535 的整数（不能是布尔值或字符串）"
+    return ""
 
 
 def proc_cmdline(pid):
@@ -528,6 +560,9 @@ class Core:
         self._log_handle = None
         self._startup_done = False
         self._deferred_config = None
+        self._deferred_partial_write = False
+        self._nodes_recovery = {"ok": True, "status": "not_run", "error": "",
+                                "action": "", "detail": "", "at": ""}
         self.config = self._load_config(defer_save=defer_startup)
         self.st = self._load_state()
         self.tun = self._make_tun_manager()
@@ -546,21 +581,85 @@ class Core:
         with self.lock:
             if self._startup_done:
                 return {"ok": True, "already": True}
-            self._persist_deferred_config()
+            persisted = self._persist_deferred_config()
+            if not isinstance(persisted, dict) or persisted.get("ok") is not True:
+                err = (persisted or {}).get("error") if isinstance(persisted, dict) else "返回值非法"
+                return {"ok": False, "stage": "config",
+                        "error": str(err or "首次配置持久化失败")}
             if node_pool is not None:
-                try:
-                    rec = node_pool.recover_library_commit(
-                        str(RUNTIME / "pools" / "nodes.json"), quiet=True)
-                    if rec.get("recovered"):
-                        self.log("节点库上次提交异常中断：" + str(rec.get("detail") or rec.get("action")))
-                except Exception as e:  # noqa: BLE001
-                    self.log("节点库提交恢复失败：" + str(e)[:300])
+                self._recover_nodes_at_startup()
             self._cleanup_runtime()
             self._migrate_proxy_objects()
             self._clear_stale_fetch_errors()
             self._startup_side_effects()
             self._startup_done = True
             return {"ok": True}
+
+    def _recover_nodes_at_startup(self):
+        """启动期节点库提交恢复：必须先取得跨进程节点库锁，锁占用时不强制恢复。"""
+        if node_pool is None:
+            return
+        nodes_path = str(RUNTIME / "pools" / "nodes.json")
+        lock_path = str(Path(nodes_path).parent / ".nodes.lock")
+        # 测试/调用方若把 nodes 模块路径单独指到别处且那里有 journal，优先按该路径恢复。
+        try:
+            np_nodes = getattr(node_pool, "NODES_JSON", None)
+            if np_nodes and os.path.abspath(str(np_nodes)) != os.path.abspath(nodes_path):
+                j_np = os.path.join(os.path.dirname(os.path.abspath(str(np_nodes))),
+                                    ".commit-journal.json")
+                j_rt = os.path.join(os.path.dirname(os.path.abspath(nodes_path)),
+                                    ".commit-journal.json")
+                if os.path.isfile(j_np) and not os.path.isfile(j_rt):
+                    nodes_path = str(np_nodes)
+                    lock_path = str(getattr(node_pool, "LOCK_FILE",
+                                            os.path.join(os.path.dirname(nodes_path),
+                                                         ".nodes.lock")))
+        except Exception:
+            pass
+        try:
+            with node_pool.nodes_lock(timeout=0.0, lock_path=lock_path):
+                rec = node_pool.recover_library_commit(nodes_path, quiet=True)
+            if not isinstance(rec, dict) or rec.get("ok") is False:
+                raise RuntimeError(str((rec or {}).get("error") if isinstance(rec, dict)
+                                       else "recover_library_commit 返回值非法"))
+            self._nodes_recovery = {
+                "ok": True, "status": "ok", "error": "", "at": _now(),
+                "action": str(rec.get("action") or ""),
+                "detail": str(rec.get("detail") or ""),
+            }
+            if rec.get("recovered"):
+                self.log("节点库上次提交异常中断：" + str(rec.get("detail") or rec.get("action")))
+        except node_pool.LockError as e:
+            msg = "节点库正被另一个进程操作，启动恢复暂不执行（保留 journal/备份，稍后重试）：" + str(e)
+            self._nodes_recovery = {"ok": False, "status": "locked", "error": msg,
+                                    "at": _now(), "action": "", "detail": ""}
+            self.log("节点库提交恢复暂不可用（锁被占用）：" + str(e)[:300])
+        except Exception as e:  # noqa: BLE001
+            msg = f"节点库提交恢复失败：{type(e).__name__}: {e}"
+            self._nodes_recovery = {"ok": False, "status": "error", "error": msg[:1000],
+                                    "at": _now(), "action": "", "detail": ""}
+            self.log(msg[:300])
+
+    def _nodes_recovery_error_locked(self, mod, nodes_path=None):
+        """在已持有节点库锁的前提下执行/确认恢复；返回空串表示可安全写入。"""
+        path = str(nodes_path or (RUNTIME / "pools" / "nodes.json"))
+        try:
+            rec = mod.recover_library_commit(path, quiet=True)
+            if not isinstance(rec, dict) or rec.get("ok") is False:
+                raise RuntimeError(str((rec or {}).get("error") if isinstance(rec, dict)
+                                       else "recover_library_commit 返回值非法"))
+            self._nodes_recovery = {
+                "ok": True, "status": "ok", "error": "", "at": _now(),
+                "action": str(rec.get("action") or ""),
+                "detail": str(rec.get("detail") or ""),
+            }
+            return ""
+        except Exception as e:  # noqa: BLE001
+            msg = f"节点库提交恢复失败，拒绝写入：{type(e).__name__}: {e}"
+            self._nodes_recovery = {"ok": False, "status": "error", "error": msg[:1000],
+                                    "at": _now(), "action": "", "detail": ""}
+            self.log(msg[:300])
+            return msg
 
     def _startup_side_effects(self):
         # 上次异常退出（强杀 / 直接关窗口，finally没机会跑）且内核已不在时：
@@ -659,26 +758,101 @@ class Core:
                 pass
         return cfg
 
+    @staticmethod
+    def _config_matches_expected(saved, expected):
+        """核对写入后的配置与内存初始化配置关键结构一致（不要求格式字节相同）。"""
+        if not isinstance(saved, dict) or not isinstance(expected, dict):
+            return False
+        try:
+            exp = json.loads(json.dumps(expected, ensure_ascii=False))
+        except Exception:
+            return False
+        for key in ("service", "proxy", "tun", "tun_enabled", "version"):
+            if key in exp and saved.get(key) != exp.get(key):
+                return False
+        if isinstance(exp.get("kernels"), list):
+            saved_k = saved.get("kernels") if isinstance(saved.get("kernels"), list) else []
+            if [k.get("id") for k in saved_k if isinstance(k, dict)] != \
+                    [k.get("id") for k in exp["kernels"] if isinstance(k, dict)]:
+                return False
+        if isinstance(exp.get("templates"), list):
+            saved_t = saved.get("templates") if isinstance(saved.get("templates"), list) else []
+            if len(saved_t) != len(exp["templates"]):
+                return False
+        return True
+
     def _persist_deferred_config(self):
+        """把延迟的首次初始化/迁移配置写入磁盘，成功并校验后才清空待写入内容。"""
         pending = getattr(self, "_deferred_config", None)
         if not pending:
-            return
-        self._deferred_config = None
+            return {"ok": True, "skipped": True}
         action, cfg = pending
         path = Path(CONFIG_PATH)
         example = path.with_name("config.example.json")
+        write_attempted = False
         try:
             SNAPSHOTS.mkdir(parents=True, exist_ok=True)
             if action == "init":
                 if path.is_file():
-                    return  # 导入后到真正启动前已有配置出现：绝不覆盖
+                    try:
+                        existing = json.loads(path.read_text(encoding="utf-8"))
+                    except Exception as e:  # noqa: BLE001
+                        if self._deferred_partial_write:
+                            # 上一次本进程初始化写入失败可能留下损坏文件；重试时允许修复覆盖。
+                            self.log("检测到上次首次初始化失败留下的损坏 config.json，重试覆盖")
+                            existing = None
+                        else:
+                            raise RuntimeError(
+                                f"启动前发现已存在的 config.json 但无法解析（{type(e).__name__}: {e}）；"
+                                f"拒绝用模板覆盖") from e
+                    if existing is not None:
+                        if not isinstance(existing, dict):
+                            raise RuntimeError("启动前发现已存在的 config.json 但根对象不是对象；拒绝覆盖")
+                        if self._deferred_partial_write and not self._config_matches_expected(existing, cfg):
+                            # 上一次本进程写入的残留但内容不符：保留用户当前文件，改为采用它
+                            self.config = existing
+                            self._deferred_config = None
+                            self._deferred_partial_write = False
+                            self.log("启动前 config.json 已变化，已采用现有配置，未用模板覆盖")
+                            return {"ok": True, "skipped": True, "adopted": True}
+                        self.config = existing if not self._deferred_partial_write else self.config
+                        if not self._deferred_partial_write:
+                            self._deferred_config = None
+                            self.log("启动前已有 config.json，已采用现有配置，未用模板覆盖")
+                            return {"ok": True, "skipped": True, "adopted": True}
+                        # 上一次残留但内容与模板一致：视为已完成，校验通过后清 pending
+                        if self._config_matches_expected(existing, cfg):
+                            self._deferred_config = None
+                            self._deferred_partial_write = False
+                            return {"ok": True, "action": "init"}
                 if example.is_file():
-                    shutil.copy2(example, SNAPSHOTS / f"config-{_stamp()}-from-example.json")
+                    try:
+                        shutil.copy2(example, SNAPSHOTS / f"config-{_stamp()}-from-example.json")
+                    except Exception as e:  # noqa: BLE001
+                        self.log(f"首次配置备份快照失败（继续写入）：{e}")
             elif path.is_file():
-                shutil.copy2(path, SNAPSHOTS / f"config-{_stamp()}-tun-migrate.json")
+                try:
+                    shutil.copy2(path, SNAPSHOTS / f"config-{_stamp()}-tun-migrate.json")
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"迁移前备份快照失败（继续写入）：{e}")
+            if action == "init":
+                write_attempted = True
+                self._deferred_partial_write = True
             _write_json_atomic(path, cfg)
+            if not path.is_file():
+                raise RuntimeError("写入后 config.json 不存在")
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if not self._config_matches_expected(saved, cfg):
+                raise RuntimeError("写入后 config.json 关键结构与初始化配置不一致")
+            self._deferred_config = None
+            self._deferred_partial_write = False
+            return {"ok": True, "action": action}
         except Exception as e:  # noqa: BLE001
-            self.log(f"延迟写入配置失败：{e}")
+            if action == "init" and write_attempted:
+                self._deferred_partial_write = True
+            msg = f"延迟写入配置失败（待写入内容已保留，可重试）：{type(e).__name__}: {e}"
+            self.log(msg[:300])
+            return {"ok": False, "error": msg}
 
     # ---------------------------------------------------------------- TUN配置
 
@@ -935,22 +1109,85 @@ class Core:
     def log_tail(self, n=80):
         return list(self.logs)[-int(n):]
 
-    def ensure_lan_auth(self):
-        """开放LAN（绑0.0.0.0）时必须带令牌，否则局域网内任何人能操作面板。
+    def _lan_auth_persisted(self, token):
+        """核对内存有效配置与磁盘已保存配置的 LAN 认证完全一致。返回 (ok, why)。"""
+        if not isinstance(self.config, dict):
+            return False, "内存配置不是对象"
+        svc = self.config.get("service")
+        err = validate_service_config(svc)
+        if err:
+            return False, "内存配置不合法：" + err
+        if svc.get("allow_lan") is not True:
+            return False, "内存配置 allow_lan 不是 true"
+        if svc.get("auth_enabled") is not True:
+            return False, "内存配置 auth_enabled 不是 true"
+        if not isinstance(svc.get("auth_token"), str) or not svc["auth_token"].strip():
+            return False, "内存配置 auth_token 为空"
+        if svc.get("auth_token") != token:
+            return False, "内存配置令牌与本次令牌不一致"
+        try:
+            saved = json.loads(Path(CONFIG_PATH).read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            return False, f"读取已保存 config.json 失败：{type(e).__name__}: {e}"
+        if not isinstance(saved, dict):
+            return False, "已保存 config.json 根对象不是对象"
+        ssvc = saved.get("service")
+        serr = validate_service_config(ssvc)
+        if serr:
+            return False, "已保存配置不合法：" + serr
+        if ssvc.get("allow_lan") is not True:
+            return False, "已保存配置 allow_lan 不是 true"
+        if ssvc.get("auth_enabled") is not True:
+            return False, "已保存配置 auth_enabled 不是 true"
+        if not isinstance(ssvc.get("auth_token"), str) or not ssvc["auth_token"].strip():
+            return False, "已保存配置 auth_token 为空"
+        if ssvc.get("auth_token") != token:
+            return False, "已保存配置令牌与内存配置不一致"
+        return True, ""
 
-        没开认证就生成一个并落盘，返回 (token, created)。只在面板启动时调用。
+    def ensure_lan_auth(self):
+        """开放LAN（绑0.0.0.0）时必须带令牌，并且令牌已成功持久化且内存/磁盘一致。
+
+        成功返回 (token, created)；任何校验/保存/回读失败都抛出 RuntimeError，
+        绝不返回一个尚未持久化的令牌让 server.main 继续监听 LAN。
         """
-        svc = self.config.get("service") or {}
-        if svc.get("auth_enabled") and svc.get("auth_token"):
-            return svc.get("auth_token"), False
-        token = secrets.token_urlsafe(24)
-        cfg = json.loads(json.dumps(self.config))
-        cfg.setdefault("service", {})
-        cfg["service"]["auth_enabled"] = True
-        cfg["service"]["auth_token"] = token
-        self.save_config(cfg)
-        self.log("allow_lan=true：已自动开启面板令牌认证")
-        return token, True
+        svc = self.config.get("service") if isinstance(self.config, dict) else None
+        err = validate_service_config(svc)
+        if err:
+            raise RuntimeError("LAN 认证初始化失败：service 配置不合法：" + err)
+        token = svc.get("auth_token")
+        created = False
+        if not (svc.get("auth_enabled") is True
+                and isinstance(token, str) and token.strip()):
+            token = secrets.token_urlsafe(24)
+            created = True
+            cfg = json.loads(json.dumps(self.config))
+            cfg.setdefault("service", {})
+            cfg["service"]["auth_enabled"] = True
+            cfg["service"]["auth_token"] = token
+            try:
+                res = self.save_config(cfg)
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"LAN 认证保存失败：{type(e).__name__}: {e}") from e
+            if not isinstance(res, dict) or res.get("ok") is not True:
+                why = res.get("error") if isinstance(res, dict) else "save_config 返回值非法"
+                raise RuntimeError("LAN 认证保存失败：" + str(why or "未知原因"))
+        else:
+            ok, why = self._lan_auth_persisted(token)
+            if not ok:
+                try:
+                    res = self.save_config(json.loads(json.dumps(self.config)))
+                except Exception as e:  # noqa: BLE001
+                    raise RuntimeError(f"LAN 认证保存失败：{type(e).__name__}: {e}") from e
+                if not isinstance(res, dict) or res.get("ok") is not True:
+                    why2 = res.get("error") if isinstance(res, dict) else "save_config 返回值非法"
+                    raise RuntimeError("LAN 认证保存失败：" + str(why2 or why or "未知原因"))
+        ok, why = self._lan_auth_persisted(token)
+        if not ok:
+            raise RuntimeError("LAN 认证持久化校验失败：" + why)
+        if created:
+            self.log("allow_lan=true：已自动开启面板令牌认证并保存")
+        return token, created
 
     def save_config(self, new_cfg):
         with self.lock:
@@ -959,26 +1196,25 @@ class Core:
     def _save_config_locked(self, new_cfg):
         if not isinstance(new_cfg, dict):
             return {"ok": False, "error": "配置必须是对象"}
-        svc = new_cfg.get("service") or {}
-        if not isinstance(svc, dict):
-            return {"ok": False, "error": "service必须是对象"}
-        if not isinstance(svc.get("port"), int) or not (1 <= svc["port"] <= 65535):
-            return {"ok": False, "error": "服务端口必须是1-65535的整数"}
+        svc = new_cfg.get("service")
+        serr = validate_service_config(svc)
+        if serr:
+            return {"ok": False, "error": serr}
         # LAN 安全边界：allow_lan=false 只能绑回环；allow_lan=true 必须带令牌认证。
         # 普通配置更新不允许把 LAN 服务改成无认证状态。
-        allow_lan = bool(svc.get("allow_lan"))
+        allow_lan = svc.get("allow_lan") is True
         bind = str(svc.get("bind") or "127.0.0.1").strip()
         if not allow_lan:
             if bind not in ("127.0.0.1", "localhost", "::1"):
                 return {"ok": False,
                         "error": "allow_lan=false 时 service.bind 只能绑定回环地址（127.0.0.1/localhost/::1）"}
         else:
-            if not svc.get("auth_enabled") or not str(svc.get("auth_token") or "").strip():
+            if svc.get("auth_enabled") is not True or not str(svc.get("auth_token") or "").strip():
                 return {"ok": False,
                         "error": "allow_lan=true 必须同时开启令牌认证（auth_enabled=true 且 auth_token 非空）"}
         # 本机模式也禁止 auth_enabled=true + 空令牌：否则保存后所有请求都会被 401 拒绝，
         # 面板失去访问能力且只能在配置里手改。保存阶段直接 fail-closed。
-        if svc.get("auth_enabled") and not str(svc.get("auth_token") or "").strip():
+        if svc.get("auth_enabled") is True and not str(svc.get("auth_token") or "").strip():
             return {"ok": False,
                     "error": "auth_enabled=true 时必须提供非空 auth_token（否则面板会拒绝所有请求）"}
         old_svc = (self.config.get("service") or {}) if isinstance(getattr(self, "config", None), dict) else {}
@@ -1001,14 +1237,18 @@ class Core:
             except Exception as e:  # noqa: BLE001
                 return {"ok": False, "error": f"tun配置不合法：{e}"}
         self._normalize_tun(new_cfg, save=False)
-        # 备份优先：改配置前留一份带时间戳的快照。
-        shutil.copy2(CONFIG_PATH, SNAPSHOTS / f"config-{_stamp()}.json")
+        # 备份优先：改配置前留一份带时间戳的快照（首次初始化尚无旧文件时跳过）。
+        SNAPSHOTS.mkdir(parents=True, exist_ok=True)
+        if Path(CONFIG_PATH).is_file():
+            shutil.copy2(CONFIG_PATH, SNAPSHOTS / f"config-{_stamp()}.json")
         _write_json_atomic(CONFIG_PATH, new_cfg)
         try:
             self._trim_snapshots()
         except Exception:
             pass
         self.config = new_cfg
+        # 新配置已经成功落盘：此前延迟的首次初始化/迁移内容已包含在内，不应再次覆盖。
+        self._deferred_config = None
         self.log("config.json已更新（已备份旧版）")
         out = {"ok": True}
         old_bind = "0.0.0.0" if old_svc.get("allow_lan") else str(old_svc.get("bind") or "127.0.0.1")
@@ -1669,92 +1909,173 @@ class Core:
                  unknown / still_running / failed。
         规则：先查 PID 状态；unknown 不当作已退出也不终止；running 时必须同时核对
         映像路径与创建时间（旧状态缺创建时间视为无法确认，不凭 EXE 路径就杀）；
-        映像不符或创建时间不符（PID 被同 EXE 或其他进程复用）绝不 taskkill；
-        taskkill 后重新查询，只有确认原进程退出才算成功。
+        真正终止前紧贴着再做一次身份复核；生产路径使用同一个已核验进程句柄钉住
+        PID（避免查询与 taskkill 之间 PID 被复用），并在句柄上保留 TerminateProcess
+        兜底；taskkill 后重新查询，只有确认原进程退出才算成功。
         """
         if not pid:
             return {"ok": True, "status": "already_exited", "pid": None, "exe": "",
                     "rc": None, "detail": "无进程记录"}
+
+        def check(info, phase):
+            stat = (info or {}).get("status") or STATUS_UNKNOWN
+            exe = (info or {}).get("exe")
+            if stat == STATUS_EXITED:
+                return {"ok": True, "status": "already_exited", "pid": pid,
+                        "exe": exe or "", "rc": None, "detail": "进程已退出"}
+            if stat == STATUS_UNKNOWN:
+                detail = "无法确认进程状态：" + ((info or {}).get("error") or "查询失败")
+                self.log(f"无法确认 {label} pid={pid} 状态（{phase}），不终止："
+                         f"{(info or {}).get('error') or '查询失败'}")
+                return {"ok": False, "status": "unknown", "pid": pid, "exe": exe or "",
+                        "rc": None, "detail": detail}
+            if not expect_exe:
+                self.log(f"拒绝回收 {label}：pid={pid} 没有记录启动映像，无法确认身份，不杀")
+                return {"ok": False, "status": "unverified", "pid": pid, "exe": exe or "",
+                        "rc": None, "detail": "没有记录进程映像，无法确认身份"}
+            if not exe:
+                detail = "读不到进程映像" + (f"：{(info or {}).get('exe_error')}"
+                                         if (info or {}).get("exe_error") else "")
+                self.log(f"拒绝回收 {label}：pid={pid} {detail}，不能仅凭记录路径杀进程")
+                return {"ok": False, "status": "unverified", "pid": pid, "exe": "",
+                        "rc": None, "detail": detail}
+            if not same_path(exe, expect_exe):
+                self.log(f"拒绝回收 {label}：PID {pid} 的exe与启动记录不一致（实际 {exe}），不杀")
+                return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe,
+                        "rc": None,
+                        "detail": f"PID {pid} 已属于其他程序（实际 {exe}）"}
+            cur_created = (info or {}).get("created")
+            if expect_created is None:
+                detail = "启动记录缺少进程创建时间（旧状态或字段缺失），无法验证身份，保留记录请人工处理"
+                self.log(f"拒绝回收 {label}：pid={pid} {detail}")
+                return {"ok": False, "status": "unverified", "pid": pid, "exe": exe,
+                        "rc": None, "detail": detail}
+            if cur_created is None:
+                detail = "读不到进程创建时间" + (f"：{(info or {}).get('created_error')}"
+                                         if (info or {}).get("created_error") else "")
+                self.log(f"拒绝回收 {label}：pid={pid} {detail}，无法确认身份")
+                return {"ok": False, "status": "unverified", "pid": pid, "exe": exe,
+                        "rc": None, "detail": detail}
+            if int(cur_created) != int(expect_created):
+                self.log(f"拒绝回收 {label}：PID {pid} 创建时间与启动记录不符（可能被同 EXE 另一进程复用），不杀")
+                return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe,
+                        "rc": None,
+                        "detail": f"PID {pid} 的创建时间与启动记录不符（PID 已被复用）"}
+            return None
+
         info = proc_identity(pid)
-        stat = info.get("status") or STATUS_UNKNOWN
-        exe = info.get("exe")
-        if stat == STATUS_EXITED:
-            return {"ok": True, "status": "already_exited", "pid": pid, "exe": exe or "",
-                    "rc": None, "detail": "进程已退出"}
-        if stat == STATUS_UNKNOWN:
-            detail = "无法确认进程状态：" + (info.get("error") or "查询失败")
-            self.log(f"无法确认 {label} pid={pid} 状态，不终止：{info.get('error') or '查询失败'}")
-            return {"ok": False, "status": "unknown", "pid": pid, "exe": exe or "",
-                    "rc": None, "detail": detail}
-        if not expect_exe:
-            self.log(f"拒绝回收 {label}：pid={pid} 没有记录启动映像，无法确认身份，不杀")
-            return {"ok": False, "status": "unverified", "pid": pid, "exe": exe or "",
-                    "rc": None, "detail": "没有记录进程映像，无法确认身份"}
-        if not exe:
-            detail = "读不到进程映像" + (f"：{info.get('exe_error')}" if info.get("exe_error") else "")
-            self.log(f"拒绝回收 {label}：pid={pid} {detail}，不能仅凭记录路径杀进程")
-            return {"ok": False, "status": "unverified", "pid": pid, "exe": "",
-                    "rc": None, "detail": detail}
-        if not same_path(exe, expect_exe):
-            self.log(f"拒绝回收 {label}：PID {pid} 的exe与启动记录不一致（实际 {exe}），不杀")
-            return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe,
-                    "rc": None, "detail": f"PID {pid} 已属于其他程序（实际 {exe}）"}
-        cur_created = info.get("created")
-        if expect_created is None:
-            detail = "启动记录缺少进程创建时间（旧状态或字段缺失），无法验证身份，保留记录请人工处理"
-            self.log(f"拒绝回收 {label}：pid={pid} {detail}")
-            return {"ok": False, "status": "unverified", "pid": pid, "exe": exe,
-                    "rc": None, "detail": detail}
-        if cur_created is None:
-            detail = "读不到进程创建时间" + (f"：{info.get('created_error')}" if info.get("created_error") else "")
-            self.log(f"拒绝回收 {label}：pid={pid} {detail}，无法确认身份")
-            return {"ok": False, "status": "unverified", "pid": pid, "exe": exe,
-                    "rc": None, "detail": detail}
-        if int(cur_created) != int(expect_created):
-            self.log(f"拒绝回收 {label}：PID {pid} 创建时间与启动记录不符（可能被同 EXE 另一进程复用），不杀")
-            return {"ok": False, "status": "identity_mismatch", "pid": pid, "exe": exe,
-                    "rc": None, "detail": f"PID {pid} 的创建时间与启动记录不符（PID 已被复用）"}
+        bad = check(info, "初次查询")
+        if bad:
+            return bad
+        # 关键终止前紧贴着再次核验身份：第一次查询通过后 PID 仍可能在窗口内被复用。
+        info2 = proc_identity(pid)
+        bad2 = check(info2, "终止前复核")
+        if bad2:
+            if bad2.get("status") != "already_exited":
+                self.log(f"终止前身份复核未通过，放弃终止 {label} pid={pid}："
+                         f"{bad2.get('status')} {bad2.get('detail')}")
+            return bad2
+
+        pinned = None
+        if _identity_seam_is_real():
+            try:
+                pinned, pres = open_verified_process(pid, expect_exe, expect_created)
+            except Exception as e:  # noqa: BLE001
+                msg = f"打开已核验进程句柄失败：{type(e).__name__}: {e}"
+                self.log(f"拒绝终止 {label} pid={pid}：{msg}")
+                return {"ok": False, "status": "unknown", "pid": pid, "exe": expect_exe,
+                        "rc": None, "detail": msg}
+            if pinned is None:
+                pst = (pres or {}).get("status") or STATUS_UNKNOWN
+                detail = ((pres or {}).get("detail") or (pres or {}).get("error")
+                          or "进程句柄身份核验失败")
+                if pst == STATUS_EXITED:
+                    return {"ok": True, "status": "already_exited", "pid": pid,
+                            "exe": expect_exe, "rc": None, "detail": "进程已退出"}
+                if pst == STATUS_IDENTITY_MISMATCH:
+                    return {"ok": False, "status": "identity_mismatch", "pid": pid,
+                            "exe": expect_exe, "rc": None, "detail": detail}
+                if pst == STATUS_UNVERIFIED:
+                    return {"ok": False, "status": "unverified", "pid": pid,
+                            "exe": expect_exe, "rc": None, "detail": detail}
+                return {"ok": False, "status": "unknown", "pid": pid, "exe": expect_exe,
+                        "rc": None, "detail": detail}
+            self.log(f"终止前身份核验通过并已钉住进程句柄：{label} pid={pid}（EXE+创建时间匹配）")
+        else:
+            self.log(f"终止前身份核验通过：{label} pid={pid}（EXE+创建时间匹配）")
+
         rc, err = None, ""
         try:
-            r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                               capture_output=True, timeout=15,
-                               creationflags=hidden_flags())
-            rc = r.returncode
-            err = ((r.stderr or b"") + (r.stdout or b"")).decode("gbk", errors="replace").strip()[:200]
-        except Exception as e:  # noqa: BLE001
-            err = f"{type(e).__name__}: {e}"
-        for _ in range(12):
-            info2 = proc_identity(pid)
-            st2 = info2.get("status") or STATUS_UNKNOWN
-            if st2 == STATUS_EXITED:
-                self.log(f"已停止 {label} pid={pid}")
-                return {"ok": True, "status": "terminated", "pid": pid,
-                        "exe": expect_exe, "rc": rc, "detail": ""}
-            if st2 == STATUS_UNKNOWN:
-                detail = "taskkill 后无法确认进程状态：" + (info2.get("error") or "查询失败")
-                self.log(f"停止 {label} 后无法确认结果：pid={pid} {info2.get('error') or '查询失败'}")
-                return {"ok": False, "status": "unknown", "pid": pid, "exe": expect_exe,
-                        "rc": rc, "detail": detail}
-            exe2, created2 = info2.get("exe"), info2.get("created")
-            if exe2 and not same_path(exe2, expect_exe):
-                self.log(f"已停止 {label} pid={pid}（PID 已被其他映像复用）")
-                return {"ok": True, "status": "terminated", "pid": pid,
-                        "exe": expect_exe, "rc": rc, "detail": "PID 已被复用"}
-            if created2 is not None and int(created2) != int(expect_created):
-                self.log(f"已停止 {label} pid={pid}（PID 已被新的进程复用）")
-                return {"ok": True, "status": "terminated", "pid": pid,
-                        "exe": expect_exe, "rc": rc, "detail": "PID 已被复用"}
-            time.sleep(0.2)
-        if rc is None:
-            detail = f"taskkill 执行失败：{err}"
-        elif rc != 0:
-            detail = f"taskkill 返回码 {rc}" + (f"：{err}" if err else "")
-        else:
-            detail = f"taskkill 返回 {rc} 但进程仍在运行"
-        self.log(f"停止 {label} 失败：{detail}")
-        return {"ok": False,
-                "status": "failed" if rc != 0 else "still_running",
-                "pid": pid, "exe": expect_exe, "rc": rc, "detail": detail}
+            try:
+                r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                   capture_output=True, timeout=15,
+                                   creationflags=hidden_flags())
+                rc = r.returncode
+                err = ((r.stderr or b"") + (r.stdout or b"")).decode(
+                    "gbk", errors="replace").strip()[:200]
+            except Exception as e:  # noqa: BLE001
+                err = f"{type(e).__name__}: {e}"
+            for _ in range(12):
+                info2 = proc_identity(pid)
+                st2 = info2.get("status") or STATUS_UNKNOWN
+                if st2 == STATUS_EXITED:
+                    self.log(f"已停止 {label} pid={pid}")
+                    return {"ok": True, "status": "terminated", "pid": pid,
+                            "exe": expect_exe, "rc": rc, "detail": ""}
+                if st2 == STATUS_UNKNOWN:
+                    detail = "taskkill 后无法确认进程状态：" + (info2.get("error") or "查询失败")
+                    self.log(f"停止 {label} 后无法确认结果：pid={pid} "
+                             f"{info2.get('error') or '查询失败'}")
+                    return {"ok": False, "status": "unknown", "pid": pid,
+                            "exe": expect_exe, "rc": rc, "detail": detail}
+                exe2, created2 = info2.get("exe"), info2.get("created")
+                if exe2 and not same_path(exe2, expect_exe):
+                    self.log(f"已停止 {label} pid={pid}（PID 已被其他映像复用）")
+                    return {"ok": True, "status": "terminated", "pid": pid,
+                            "exe": expect_exe, "rc": rc, "detail": "PID 已被复用"}
+                if created2 is not None and int(created2) != int(expect_created):
+                    self.log(f"已停止 {label} pid={pid}（PID 已被新的进程复用）")
+                    return {"ok": True, "status": "terminated", "pid": pid,
+                            "exe": expect_exe, "rc": rc, "detail": "PID 已被复用"}
+                time.sleep(0.2)
+            # taskkill 未确认退出但已核验句柄仍在：只终止该句柄指向的原进程对象（不按 PID 重新定位）。
+            if pinned is not None:
+                ok_t, err_t = pinned.terminate()
+                self.log(f"taskkill 未确认终止 {label} pid={pid}（rc={rc}），"
+                         f"尝试用已核验句柄 TerminateProcess：ok={ok_t}"
+                         + (f" err={err_t}" if err_t else ""))
+                if ok_t:
+                    for _ in range(25):
+                        info3 = proc_identity(pid)
+                        st3 = info3.get("status") or STATUS_UNKNOWN
+                        if st3 == STATUS_EXITED:
+                            self.log(f"已通过已核验句柄停止 {label} pid={pid}")
+                            return {"ok": True, "status": "terminated", "pid": pid,
+                                    "exe": expect_exe, "rc": rc,
+                                    "detail": "taskkill 未生效，已用句柄终止"}
+                        if st3 == STATUS_UNKNOWN:
+                            break
+                        e3, c3 = info3.get("exe"), info3.get("created")
+                        if (e3 and not same_path(e3, expect_exe)) or \
+                                (c3 is not None and int(c3) != int(expect_created)):
+                            return {"ok": True, "status": "terminated", "pid": pid,
+                                    "exe": expect_exe, "rc": rc,
+                                    "detail": "taskkill 未生效，已用句柄终止（PID 已被复用）"}
+                        time.sleep(0.2)
+                    err = err_t or "TerminateProcess 后仍未确认退出"
+            if rc is None:
+                detail = f"taskkill 执行失败：{err}"
+            elif rc != 0:
+                detail = f"taskkill 返回码 {rc}" + (f"：{err}" if err else "")
+            else:
+                detail = f"taskkill 返回 {rc} 但进程仍在运行"
+            self.log(f"停止 {label} 失败：{detail}")
+            return {"ok": False,
+                    "status": "failed" if rc != 0 else "still_running",
+                    "pid": pid, "exe": expect_exe, "rc": rc, "detail": detail}
+        finally:
+            if pinned is not None:
+                pinned.close()
 
     def _kill_owned(self, pid_key, exe_key, label, created_key=None):
         """终止 state 中记录的自有进程；成功才清掉 PID/EXE/创建时间，失败保留记录并如实返回。"""
@@ -3172,6 +3493,7 @@ class Core:
             # 逐内核状态、浏览器状态、源站状态、最近一次出口探测（均为第二/三轮补全）
             "kernels": self._kernel_rows(),
             "sources": self.source_summary(),
+            "nodes_recovery": dict(getattr(self, "_nodes_recovery", {}) or {}),
             "template_count": len(self.config.get("templates", [])),
             "browser_pids": self.st.get("browser_pids") or [],
             "browser_running": any(self._browser_alive(b)
@@ -3792,9 +4114,17 @@ class Core:
                 "preset": (self.st.get("kernel_preset") or "") if klive else "",
                 "pid": int(pid) if klive else None,
                 "pool": bool(klive) and (self.st.get("kernel_preset") or "") == "pool"}
-        return {"ok": True, "meta": meta, "gen": gen, "clash_api": mod.CLASH_API,
-                "current": cur, "mode": mode_s, "manual_tag": manual, "kernel": kern,
-                "nodes": [self._node_public(n) for n in all_nodes]}
+        rec = dict(getattr(self, "_nodes_recovery", {}) or {})
+        rec_ok = bool(rec.get("ok"))
+        out = {"ok": True, "meta": meta, "gen": gen, "clash_api": mod.CLASH_API,
+               "current": cur, "mode": mode_s, "manual_tag": manual, "kernel": kern,
+               "nodes": [self._node_public(n) for n in all_nodes],
+               "recovery": rec, "recovery_ok": rec_ok,
+               "recovery_error": "" if rec_ok else str(rec.get("error") or "")}
+        if not rec_ok:
+            out["ok"] = False
+            out["error"] = "节点库提交恢复未完成，节点库暂不可写：" + out["recovery_error"]
+        return out
 
     def _clash_api(self, method="GET", path="/proxies/proxy", body=None, timeout=3.0):
         """打内核自带的clash_api（默认127.0.0.1:9090）；回环请求一律不走系统代理。"""
@@ -3833,9 +4163,15 @@ class Core:
             return {"ok": False, "error": "clash_api调用失败：%s: %s" % (type(exc).__name__, exc)}
         try:
             with node_pool.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(node_pool)
+                if rerr:
+                    return {"ok": False, "error": rerr}
                 node_pool.set_manual(tag)      # 记住选择，下次rebuild的selector.default跟着走
+        except node_pool.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未写入手动选择：" + str(exc)}
         except Exception as exc:
             self.log("写meta.manual_tag失败: %s" % exc)
+            return {"ok": False, "error": "写meta.manual_tag失败：%s" % exc}
         return {"ok": True, "mode": "manual" if tag else "auto", "tag": tag, "now": now}
 
     @_locked
@@ -3847,6 +4183,9 @@ class Core:
             return {"ok": False, "error": f"clash_api {mod.CLASH_API} 未监听：先把节点池内核跑起来再测速"}
         try:
             with mod.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(mod)
+                if rerr:
+                    return {"ok": False, "error": rerr}
                 return self._nodes_test_locked(mod, workers, timeout, url)
         except mod.LockError as exc:
             return {"ok": False, "error": "节点库被占用，未执行测速：" + str(exc)}
@@ -3907,6 +4246,9 @@ class Core:
                 "delay_ms": None, "last_test": None, "last_ok": None, "raw_uri": uri, "note": ""}
         try:
             with mod.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(mod)
+                if rerr:
+                    return {"ok": False, "error": rerr}
                 all_nodes = mod.load_nodes()   # 锁内重新读取，避免覆盖其他进程刚写入的修改
                 if any((n.get("raw_uri") or "") == uri for n in all_nodes):
                     return {"ok": False, "error": "该节点已存在"}
@@ -3930,6 +4272,9 @@ class Core:
             return {"ok": False, "error": "节点tag格式不合法"}
         try:
             with mod.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(mod)
+                if rerr:
+                    return {"ok": False, "error": rerr}
                 all_nodes = mod.load_nodes()
                 keep = [n for n in all_nodes if n.get("tag") != tag]
                 if len(keep) == len(all_nodes):
@@ -3952,6 +4297,9 @@ class Core:
             return {"ok": False, "error": "节点tag格式不合法"}
         try:
             with mod.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(mod)
+                if rerr:
+                    return {"ok": False, "error": rerr}
                 all_nodes = mod.load_nodes()
                 hit = next((n for n in all_nodes if n.get("tag") == tag), None)
                 if not hit:
@@ -3988,10 +4336,27 @@ class Core:
         """更新订阅：重抓6个免费源 + 旧库，重建nodes.json与pool.json（会联网，约1分钟）。"""
         mod = self._pool()
         t0 = time.time()
+        # 联网抓源之前先确认节点库恢复成功（失败时不能先把网络任务跑完再报错）
+        try:
+            with mod.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(mod)
+                if rerr:
+                    return {"ok": False, "error": rerr}
+        except mod.LockError as exc:
+            return {"ok": False, "error": "节点库被占用，未更新：" + str(exc)}
         try:
             all_nodes, pool, stats = mod.build()
         except mod.LockError as exc:
+            self._nodes_recovery = {"ok": False, "status": "locked",
+                                    "error": "节点库正被另一个进程操作：" + str(exc),
+                                    "at": _now(), "action": "", "detail": ""}
             return {"ok": False, "error": "节点库被占用，未更新：" + str(exc)}
+        except getattr(mod, "CommitRecoveryError", RuntimeError) as exc:
+            msg = "节点库提交恢复失败，未更新：" + str(exc)
+            self._nodes_recovery = {"ok": False, "status": "error", "error": msg[:1000],
+                                    "at": _now(), "action": "", "detail": ""}
+            self.log(msg[:300])
+            return {"ok": False, "error": msg}
         by_src = {}
         for n in all_nodes:
             by_src[n.get("source", "")] = by_src.get(n.get("source", ""), 0) + 1
@@ -4007,6 +4372,9 @@ class Core:
         mod = self._pool()
         try:
             with mod.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(mod)
+                if rerr:
+                    return {"ok": False, "error": rerr}
                 all_nodes = mod.load_nodes()
                 path = Path(mod.POOL_JSON)
                 before = path.stat().st_size if path.is_file() else 0
@@ -4014,6 +4382,12 @@ class Core:
                 st = path.stat()
         except mod.LockError as exc:
             return {"ok": False, "error": "节点库被占用，未重建：" + str(exc)}
+        except getattr(mod, "CommitRecoveryError", RuntimeError) as exc:
+            msg = "节点库提交恢复失败，未重建：" + str(exc)
+            self._nodes_recovery = {"ok": False, "status": "error", "error": msg[:1000],
+                                    "at": _now(), "action": "", "detail": ""}
+            self.log(msg[:300])
+            return {"ok": False, "error": msg}
         gen = {"path": str(path), "before": before, "after": st.st_size,
                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))}
         enabled = sum(1 for n in all_nodes if n.get("enabled"))

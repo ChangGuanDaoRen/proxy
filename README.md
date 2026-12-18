@@ -63,8 +63,10 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
 - **HTTP 安全边界**：本机模式同时校验真实 socket 对端为回环、`Host` 只能是 localhost/回环 IP 且端口等于实际监听端口；
   POST/PUT 等状态修改还校验 `Origin`（与当前 Host/端口同源）和 `Sec-Fetch-Site`（拒绝跨站），JSON 接口要求
   `Content-Type: application/json`（`text/plain` 等直接 415）；无 Origin 的本地 Python 客户端仍可正常访问。
-  `allow_lan=true` 时保留 LAN 访问，但必须同时开启令牌认证并有非空 `auth_token`（保存配置时强校验，空令牌 fail-closed），
-  继续用 `hmac.compare_digest` 比较 Bearer Token；修改绑定/端口等监听设置会返回 `restart_required`，需重启面板后生效。
+  `allow_lan=true` 时保留 LAN 访问，但必须同时开启令牌认证并有非空 `auth_token`（保存配置时强校验，空令牌 fail-closed）；
+  启动时强制确认令牌已成功持久化且内存/磁盘一致，保存失败会关闭 socket/释放单实例锁并拒绝监听 LAN；
+  `_auth_ok` 对 `allow_lan=true` 独立 fail-closed（`auth_enabled=false` 也拒绝），继续用 `hmac.compare_digest` 比较 Bearer Token；
+  修改绑定/端口等监听设置会返回 `restart_required`，需重启面板后生效。
 - **长操作有常驻进度条**（测速、更新订阅、重建配置、切换内核…）：显示阶段与已过秒数，期间冲突按钮
   变灰、重复点击被拒绝，结束后自动恢复。没有真实进度就不显示百分比。
 - **诊断信息默认折叠**：首屏只有「在不在接管、出口是谁、出口通不通」，注册表值、PID、配置 hash、
@@ -129,8 +131,9 @@ python smoke.py
 smoke.py 在从未启动过内核/面板的干净检出里会把 `runtime/state.json` 标为 `SKIP`，不当作失败。
 
 GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上覆盖 Python 3.10 与 3.13、Node LTS，
-自动跑 unittest（含 Node UI 逻辑测试）、`node tests/ui_objects_test.mjs`、`node tests/ui_coord_test.mjs`，
-再在 8801 拉起真实面板后执行 `python smoke.py`。
+自动跑 unittest（含 Node UI 逻辑测试）、`node tests/ui_objects_test.mjs`、`node tests/ui_coord_test.mjs`、
+`node tests/ui_security_test.mjs`，再在 8801 拉起真实面板后执行 `python smoke.py`。
+`smoke.py` 只读：本机有 `config.json` 用本机配置，没有时安全读取 `config.example.json` 模板做结构检查，不会覆盖用户配置。
 
 ## 安全
 

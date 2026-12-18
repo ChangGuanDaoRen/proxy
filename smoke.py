@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import py_compile
 import socket
 import sys
@@ -40,6 +41,8 @@ HERE = Path(__file__).resolve().parent
 UNIFIED = 17890
 PAC_PORT = 8767
 PANEL_PORT = 8801
+# 默认巡检本机 8801；隔离副本验收可用环境变量指向临时面板端口（不改变配置检查口径）
+PANEL_CHECK_PORT = int(os.environ.get("PROXY_SMOKE_PANEL_PORT", str(PANEL_PORT)))
 
 results: list[tuple[bool, str]] = []
 
@@ -50,6 +53,17 @@ def ok(cond: bool, msg: str, detail: str = "") -> None:
 
 def read_json(p: Path):
     return json.loads(p.read_text(encoding="utf-8-sig"))
+
+
+def load_config_for_smoke():
+    """优先读取本机运行配置；不存在时安全读取仓库通用模板（只读，绝不写入/覆盖）。"""
+    local = HERE / "config.json"
+    template = HERE / "config.example.json"
+    if local.is_file():
+        return read_json(local), local
+    if template.is_file():
+        return read_json(template), template
+    raise FileNotFoundError("缺少 config.json 与 config.example.json")
 
 
 def main() -> int:
@@ -71,9 +85,13 @@ def main() -> int:
     ok(not (HERE / "pac.py").is_file(), "pac.py 已删除")
     ok(not (HERE / "pac.template.js").is_file(), "pac.template.js 已删除")
 
-    # 2) 配置
+    # 2) 配置（本机 config.json 优先；不存在时只读仓库模板，不自动覆盖用户配置）
+    cfg = None
+    cfg_path = None
     try:
-        cfg = read_json(HERE / "config.json")
+        cfg, cfg_path = load_config_for_smoke()
+        if cfg_path.name != "config.json":
+            print(f"INFO  本机 config.json 不存在，配置结构检查使用通用模板 {cfg_path.name}")
         kernels = cfg.get("kernels", [])
         ids = {k.get("id") for k in kernels}
         ok(len(kernels) >= 5, "config.kernels数量", f"实际 {len(kernels)}")
@@ -83,7 +101,7 @@ def main() -> int:
         ok(not bad, "templates的preset_id都能对上kernels", str(bad))
         ok(all(k.get("exe") for k in kernels), "每个内核都有exe")
     except Exception as e:  # noqa: BLE001
-        ok(False, "读取config.json", str(e))
+        ok(False, "读取config.json或config.example.json", str(e))
 
     # 2b) TUN接管层（离线检查，不启引擎、不改网络）
     try:
@@ -101,7 +119,7 @@ def main() -> int:
         from tun import config_builder as cb
 
         sb = HERE / "kernels" / "singbox" / "sing-box.exe"
-        eng = read_json(HERE / "config.json").get("tun", {}) or {}
+        eng = (cfg or {}).get("tun", {}) or {}
         if sb.is_file():
             import subprocess
             import tempfile
@@ -130,14 +148,16 @@ def main() -> int:
         ok(False, "TUN规则 / 配置生成", f"{type(e).__name__}: {e}")
 
     try:
-        tun_cfg = read_json(HERE / "config.json").get("tun") or {}
-        ok("tun" in read_json(HERE / "config.json"), "config.json有tun段（旧配置会自动迁移）")
+        if not isinstance(cfg, dict):
+            cfg, cfg_path = load_config_for_smoke()
+        tun_cfg = cfg.get("tun") or {}
+        ok("tun" in cfg, "配置有tun段（旧配置会自动迁移）")
         ok(isinstance(tun_cfg.get("enabled"), bool), "tun.enabled是布尔值")
         ok(int(tun_cfg.get("api_port") or 0) != 9090,
            "TUN引擎的clash_api端口避开节点池的9090", str(tun_cfg.get("api_port")))
         ok(isinstance(tun_cfg.get("ipv6"), bool), "tun.ipv6 是布尔值", str(tun_cfg.get("ipv6")))
     except Exception as e:  # noqa: BLE001
-        ok(False, "读取config.json的tun段", str(e))
+        ok(False, "读取配置的tun段", str(e))
 
     try:
         tun_state_path = HERE / "runtime" / "tun" / "state.json"
@@ -208,12 +228,12 @@ def main() -> int:
     # 5) 面板
     try:
         _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with _opener.open(f"http://127.0.0.1:{PANEL_PORT}/api/state", timeout=5) as r:
+        with _opener.open(f"http://127.0.0.1:{PANEL_CHECK_PORT}/api/state", timeout=5) as r:
             data = json.loads(r.read().decode("utf-8"))
         ok(data.get("ok") is True, "面板 /api/state ok=true")
         ok("state" in data and "preset" in data["state"], "面板返回state.preset")
     except Exception as e:  # noqa: BLE001
-        ok(False, "面板8801", str(e))
+        ok(False, f"面板{PANEL_CHECK_PORT}", str(e))
 
     # 6) 统一端口（内核没启动时跳过，不算失败）
     kernel_expected = False

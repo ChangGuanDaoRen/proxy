@@ -13,6 +13,7 @@ import os
 from ctypes import wintypes
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_TERMINATE = 0x0001
 SYNCHRONIZE = 0x00100000
 STILL_ACTIVE = 259  # 仅保留兼容常量；存活判断改用 WaitForSingleObject signaled 状态
 WAIT_OBJECT_0 = 0
@@ -58,6 +59,8 @@ def _configure_prototypes(k32):
     k32.GetProcessTimes.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
 
 
 def _k32():
@@ -142,6 +145,78 @@ def verify_identity(info, expect_exe=None, expect_created=None, *, require_exe=T
     return out
 
 
+def _empty_info():
+    return {"status": STATUS_UNKNOWN, "alive": False, "exe": None, "created": None,
+            "winerror": 0, "error": ""}
+
+
+def _open_error_info(err, pid=None):
+    out = _empty_info()
+    out["winerror"] = err
+    if err == ERROR_INVALID_PARAMETER:
+        out.update(status=STATUS_EXITED, error="PID 不存在（ERROR_INVALID_PARAMETER）")
+    elif err == ERROR_ACCESS_DENIED:
+        out["error"] = "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED），无法确认进程状态"
+    else:
+        out["error"] = f"OpenProcess 失败（WinError {err}），无法确认进程状态"
+    return out
+
+
+def _read_handle_info(k32, h):
+    """用已打开的进程句柄读取状态/EXE/创建时间；不关闭句柄。"""
+    out = _empty_info()
+    try:
+        try:
+            ctypes.set_last_error(0)
+        except Exception:
+            pass
+        wait_rc = k32.WaitForSingleObject(h, 0)
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"WaitForSingleObject 异常：{type(e).__name__}: {e}"
+        return out
+    try:
+        wait_rc = int(wait_rc)
+    except Exception:
+        out["error"] = f"WaitForSingleObject 返回非法值：{wait_rc!r}"
+        return out
+    if wait_rc == WAIT_FAILED:
+        err = _get_last_error()
+        out["winerror"] = err
+        out["error"] = f"WaitForSingleObject 失败（WinError {err}），无法确认进程状态"
+        return out
+    if wait_rc == WAIT_OBJECT_0:
+        out.update(status=STATUS_EXITED, alive=False, error="")
+        return out
+    if wait_rc != WAIT_TIMEOUT:
+        out["error"] = f"WaitForSingleObject 返回未识别状态 {wait_rc}，无法确认进程状态"
+        return out
+    out.update(status=STATUS_RUNNING, alive=True)
+    buf = ctypes.create_unicode_buffer(32768)
+    size = wintypes.DWORD(32768)
+    try:
+        ok_exe = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+    except Exception as e:  # noqa: BLE001
+        ok_exe = False
+        out["exe_error"] = f"QueryFullProcessImageName 异常：{type(e).__name__}: {e}"
+    if ok_exe:
+        out["exe"] = buf.value
+    else:
+        out.setdefault("exe_error", "QueryFullProcessImageName 失败")
+    c, e_, k, u = (wintypes.FILETIME(), wintypes.FILETIME(),
+                   wintypes.FILETIME(), wintypes.FILETIME())
+    try:
+        ok_time = k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e_),
+                                      ctypes.byref(k), ctypes.byref(u))
+    except Exception as e:  # noqa: BLE001
+        ok_time = False
+        out["created_error"] = f"GetProcessTimes 异常：{type(e).__name__}: {e}"
+    if ok_time:
+        out["created"] = (int(c.dwHighDateTime) << 32) | int(c.dwLowDateTime)
+    else:
+        out.setdefault("created_error", "GetProcessTimes 失败")
+    return out
+
+
 def query_process(pid):
     """查询 PID 的进程身份。
 
@@ -154,8 +229,7 @@ def query_process(pid):
       error:  可读说明（成功为空串）
       exe_error / created_error: 单项读取失败说明（有则写）
     """
-    out = {"status": STATUS_UNKNOWN, "alive": False, "exe": None, "created": None,
-           "winerror": 0, "error": ""}
+    out = _empty_info()
     if not pid:
         out.update(status=STATUS_EXITED, error="无 PID 记录")
         return out
@@ -179,66 +253,146 @@ def query_process(pid):
         out["error"] = f"OpenProcess 异常：{type(e).__name__}: {e}"
         return out
     if not h:
-        err = _get_last_error()
-        out["winerror"] = err
-        if err == ERROR_INVALID_PARAMETER:
-            out.update(status=STATUS_EXITED, error="PID 不存在（ERROR_INVALID_PARAMETER）")
-        elif err == ERROR_ACCESS_DENIED:
-            out["error"] = "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED），无法确认进程状态"
-        else:
-            out["error"] = f"OpenProcess 失败（WinError {err}），无法确认进程状态"
-        return out
+        return _open_error_info(_get_last_error(), pid_i)
     try:
-        # 进程退出码 259 与 STILL_ACTIVE 相同，不能靠 GetExitCodeProcess 判断存活；
-        # 用进程对象是否 signaled（零超时等待）作为权威状态判断。
-        try:
-            try:
-                ctypes.set_last_error(0)
-            except Exception:
-                pass
-            wait_rc = k32.WaitForSingleObject(h, 0)
-        except Exception as e:  # noqa: BLE001
-            out["error"] = f"WaitForSingleObject 异常：{type(e).__name__}: {e}"
-            return out
-        wait_rc = int(wait_rc)
-        if wait_rc == WAIT_FAILED:
-            err = _get_last_error()
-            out["winerror"] = err
-            out["error"] = f"WaitForSingleObject 失败（WinError {err}），无法确认进程状态"
-            return out
-        if wait_rc == WAIT_OBJECT_0:
-            out.update(status=STATUS_EXITED, alive=False, error="")
-            return out
-        if wait_rc != WAIT_TIMEOUT:
-            out["error"] = f"WaitForSingleObject 返回未识别状态 {wait_rc}，无法确认进程状态"
-            return out
-        out.update(status=STATUS_RUNNING, alive=True)
-        buf = ctypes.create_unicode_buffer(32768)
-        size = wintypes.DWORD(32768)
-        try:
-            ok_exe = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
-        except Exception as e:  # noqa: BLE001
-            ok_exe = False
-            out["exe_error"] = f"QueryFullProcessImageName 异常：{type(e).__name__}: {e}"
-        if ok_exe:
-            out["exe"] = buf.value
-        else:
-            out.setdefault("exe_error", "QueryFullProcessImageName 失败")
-        c, e_, k, u = (wintypes.FILETIME(), wintypes.FILETIME(),
-                       wintypes.FILETIME(), wintypes.FILETIME())
-        try:
-            ok_time = k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e_),
-                                          ctypes.byref(k), ctypes.byref(u))
-        except Exception as e:  # noqa: BLE001
-            ok_time = False
-            out["created_error"] = f"GetProcessTimes 异常：{type(e).__name__}: {e}"
-        if ok_time:
-            out["created"] = (int(c.dwHighDateTime) << 32) | int(c.dwLowDateTime)
-        else:
-            out.setdefault("created_error", "GetProcessTimes 失败")
-        return out
+        return _read_handle_info(k32, h)
     finally:
         try:
             k32.CloseHandle(h)
         except Exception:
             pass
+
+
+class VerifiedProcess:
+    """持有已核验身份的进程句柄，避免查询与终止之间 PID 被复用误杀新进程。
+
+    句柄在对象存活期间保持打开；Windows 在进程对象仍有打开句柄时不会释放 PID，
+    因此基于该句柄的验证与 TerminateProcess 操作指向同一个进程对象。
+    """
+
+    def __init__(self, k32, handle, pid, info, verification):
+        self._k32 = k32
+        self.handle = handle
+        self.pid = int(pid)
+        self.info = dict(info or {})
+        self.verification = dict(verification or {})
+        self.closed = False
+
+    def query(self):
+        if self.closed:
+            return {"status": STATUS_UNKNOWN, "alive": False, "exe": None,
+                    "created": None, "winerror": 0,
+                    "error": "进程句柄已关闭，无法查询"}
+        return _read_handle_info(self._k32, self.handle)
+
+    def terminate(self, exit_code=1):
+        """只终止句柄指向的原进程对象，不按 PID 重新定位。返回 (ok, error)。"""
+        if self.closed:
+            return False, "进程句柄已关闭"
+        try:
+            try:
+                ctypes.set_last_error(0)
+            except Exception:
+                pass
+            ok = self._k32.TerminateProcess(self.handle, int(exit_code))
+        except Exception as e:  # noqa: BLE001
+            return False, f"TerminateProcess 异常：{type(e).__name__}: {e}"
+        if not ok:
+            return False, f"TerminateProcess 失败（WinError {_get_last_error()}）"
+        return True, ""
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self._k32.CloseHandle(self.handle)
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+        return False
+
+
+def open_verified_process(pid, expect_exe=None, expect_created=None, *,
+                          require_exe=True, require_created=True, path_equal=None):
+    """打开进程句柄并在同一句柄上核对 EXE/创建时间。
+
+    返回 (proc, result)：
+      - 身份完整匹配且进程 running：proc 为 VerifiedProcess（调用方必须 close/with），
+        result 为 verify_identity 结果（附加 info/pid）；
+      - 进程已退出：proc=None, result.status=exited；
+      - 状态未知/无法读取/身份不符/身份无法验证：proc=None，返回对应状态，
+        调用方不得据此 taskkill 或清空 PID。
+    """
+    out_info = _empty_info()
+    if not pid:
+        res = verify_identity({"status": STATUS_EXITED}, expect_exe, expect_created,
+                              require_exe=require_exe, require_created=require_created,
+                              path_equal=path_equal)
+        res.update(info=out_info, pid=None)
+        return None, res
+    try:
+        pid_i = int(pid)
+    except Exception:
+        out_info["error"] = f"PID 非法：{pid!r}"
+        res = {"status": STATUS_UNKNOWN, "alive": False, "matches": False,
+               "identity": "unknown", "detail": out_info["error"],
+               "error": out_info["error"], "info": out_info, "pid": pid}
+        return None, res
+    try:
+        k32 = _k32()
+    except Exception as e:  # noqa: BLE001
+        msg = f"无法加载 kernel32：{type(e).__name__}: {e}"
+        out_info["error"] = msg
+        res = {"status": STATUS_UNKNOWN, "alive": False, "matches": False,
+               "identity": "unknown", "detail": msg, "error": msg,
+               "info": out_info, "pid": pid_i}
+        return None, res
+    try:
+        try:
+            ctypes.set_last_error(0)
+        except Exception:
+            pass
+        h = k32.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                            False, pid_i)
+    except Exception as e:  # noqa: BLE001
+        msg = f"OpenProcess 异常：{type(e).__name__}: {e}"
+        out_info["error"] = msg
+        res = {"status": STATUS_UNKNOWN, "alive": False, "matches": False,
+               "identity": "unknown", "detail": msg, "error": msg,
+               "info": out_info, "pid": pid_i}
+        return None, res
+    if not h:
+        out_info = _open_error_info(_get_last_error(), pid_i)
+        if out_info.get("status") == STATUS_EXITED:
+            res = verify_identity(out_info, expect_exe, expect_created,
+                                  require_exe=require_exe, require_created=require_created,
+                                  path_equal=path_equal)
+        else:
+            res = {"status": STATUS_UNKNOWN, "alive": False, "matches": False,
+                   "identity": "unknown", "detail": out_info.get("error") or "OpenProcess 失败",
+                   "error": out_info.get("error") or "OpenProcess 失败"}
+        res.update(info=out_info, pid=pid_i)
+        return None, res
+    try:
+        out_info = _read_handle_info(k32, h)
+        res = verify_identity(out_info, expect_exe, expect_created,
+                              require_exe=require_exe, require_created=require_created,
+                              path_equal=path_equal)
+        res.update(info=out_info, pid=pid_i)
+        if res.get("status") == STATUS_RUNNING and res.get("alive"):
+            proc = VerifiedProcess(k32, h, pid_i, out_info, res)
+            h = None  # 所有权转交 VerifiedProcess
+            return proc, res
+        return None, res
+    finally:
+        if h:
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass

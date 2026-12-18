@@ -290,9 +290,12 @@ class Handler(BaseHTTPRequestHandler):
 
         本机模式必须同时满足：对端是回环、Host 是 localhost/回环 IP、端口等于实际监听端口。
         allow_lan 模式保留局域网访问，但仍校验 Host 格式与端口，认证由 _auth_ok 强制。
+        任何 service 配置类型不合法（如 allow_lan="false"）一律 fail-closed 拒绝。
         """
-        svc = C.config.get("service") or {}
-        allow_lan = bool(svc.get("allow_lan"))
+        svc = C.config.get("service") if isinstance(getattr(C, "config", None), dict) else None
+        if core.validate_service_config(svc):
+            return False
+        allow_lan = svc.get("allow_lan") is True
         if not allow_lan:
             try:
                 peer = str(self.client_address[0])
@@ -319,12 +322,19 @@ class Handler(BaseHTTPRequestHandler):
         return self._is_loopback_host(host)
 
     def _auth_ok(self):
-        svc = C.config.get("service") or {}
-        if not svc.get("auth_enabled"):
+        """认证独立 fail-closed：allow_lan=true 时无论 auth_enabled 是什么都强制令牌。"""
+        svc = C.config.get("service") if isinstance(getattr(C, "config", None), dict) else None
+        if core.validate_service_config(svc):
+            return False          # 配置类型不合法：直接拒绝
+        allow_lan = svc.get("allow_lan") is True
+        auth_enabled = svc.get("auth_enabled") is True
+        if allow_lan and not auth_enabled:
+            return False          # LAN 模式未开认证：绝不因为 auth_enabled=false 就放行
+        if not auth_enabled and not allow_lan:
             return True
-        token = str(svc.get("auth_token") or "")
-        if not token:
-            return False          # 开了认证却没有令牌：fail-closed
+        token = svc.get("auth_token")
+        if not isinstance(token, str) or not token.strip():
+            return False          # 开了认证或 LAN 却没有令牌：fail-closed
         got = str(self.headers.get("Authorization", ""))
         return hmac.compare_digest(got, "Bearer " + token)
 
@@ -366,7 +376,10 @@ class Handler(BaseHTTPRequestHandler):
         req_host, req_port = req
         if port != req_port or host != req_host:
             return False
-        if not bool((C.config.get("service") or {}).get("allow_lan")):
+        svc = C.config.get("service") if isinstance(getattr(C, "config", None), dict) else None
+        if core.validate_service_config(svc):
+            return False
+        if svc.get("allow_lan") is not True:
             return self._is_loopback_host(host)
         return True
 
@@ -539,8 +552,13 @@ def _make_server(bind, port):
 
 
 def main():
-    svc = C.config["service"]
-    if svc.get("allow_lan"):
+    cfg = C.config if isinstance(getattr(C, "config", None), dict) else None
+    svc = cfg.get("service") if isinstance(cfg, dict) else None
+    svc_err = core.validate_service_config(svc)
+    if svc_err:
+        print("service 配置不合法，拒绝启动：" + svc_err, file=sys.stderr)
+        return 2
+    if svc.get("allow_lan") is True:
         bind = "0.0.0.0"
     else:
         bind = str(svc.get("bind") or "127.0.0.1").strip()
@@ -550,7 +568,7 @@ def main():
             bind = "127.0.0.1"
     if bind == "localhost":
         bind = "127.0.0.1"
-    port = int(svc["port"])
+    port = svc["port"]
     # 可选 --port N：只覆盖本次绑定的端口（验收时在8802起临时实例，不动config.json）
     argv = sys.argv[1:]
     if "--port" in argv:
@@ -581,13 +599,36 @@ def main():
         startup_attempted = False
         try:
             # fail-closed：监听0.0.0.0却不开令牌，等于把面板暴露给整个局域网。
-            if svc.get("allow_lan"):
-                token, created = C.ensure_lan_auth()
+            if svc.get("allow_lan") is True:
+                try:
+                    token, created = C.ensure_lan_auth()
+                except Exception as e:  # noqa: BLE001
+                    print("LAN 认证初始化失败，拒绝继续监听：" + str(e), file=sys.stderr)
+                    return 3
+                svc_now = (C.config.get("service")
+                           if isinstance(getattr(C, "config", None), dict) else None)
+                err_now = core.validate_service_config(svc_now)
+                if (err_now or not isinstance(token, str) or not token.strip()
+                        or svc_now.get("allow_lan") is not True
+                        or svc_now.get("auth_enabled") is not True
+                        or svc_now.get("auth_token") != token):
+                    print("LAN 认证初始化失败：认证配置未生效或未持久化，拒绝继续监听",
+                          file=sys.stderr)
+                    return 3
                 print(f"open LAN: token auth {'enabled (new token)' if created else 'active'}; "
                       f"requests need Authorization: Bearer {token}")
             # 成功绑定后才执行启动副作用，避免第二个实例或绑定失败实例误停现有内核/TUN。
             startup_attempted = True
-            C.startup()
+            try:
+                started = C.startup()
+            except Exception as e:  # noqa: BLE001
+                print("核心初始化失败，拒绝继续监听：" + str(e), file=sys.stderr)
+                return 4
+            if not isinstance(started, dict) or started.get("ok") is not True:
+                why = (started.get("error") if isinstance(started, dict) else
+                       f"返回值不是对象（{type(started).__name__}）")
+                print("核心初始化失败，拒绝继续监听：" + str(why or "未知错误"), file=sys.stderr)
+                return 4
             try:
                 # 默认全部使用go自带配置：缺生效副本时自动从kernels\ 原件补齐，不需要用户填路径模板。
                 C.local_ensure()

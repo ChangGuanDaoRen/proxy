@@ -687,7 +687,89 @@ def _cleanup_commit_artifacts(journal_path, entries):
         pass
 
 
-def _read_commit_journal(journal_path):
+def _norm_abs(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _journal_allowed_paths(journal_path, nodes_path=None):
+    """返回 journal 中允许出现的正式文件路径、备份目录、临时文件目录。"""
+    base = os.path.dirname(os.path.abspath(str(journal_path)))
+    nodes_abs = os.path.abspath(str(nodes_path)) if nodes_path else os.path.join(base, "nodes.json")
+    allowed_formal = {
+        _norm_abs(nodes_abs),
+        _norm_abs(os.path.join(base, "nodes.json")),
+        _norm_abs(os.path.join(base, "pool.json")),
+        _norm_abs(os.path.join(base, "active", "pool.json")),
+        _norm_abs(os.path.join(os.path.dirname(base), "active", "pool.json")),
+    }
+    allowed_dirs = {
+        _norm_abs(base),
+        _norm_abs(os.path.join(base, "active")),
+        _norm_abs(os.path.join(os.path.dirname(base), "active")),
+    }
+    return base, allowed_formal, allowed_dirs
+
+
+def _validate_journal_entries(journal_path, j, nodes_path=None):
+    """验证 journal 中所有路径都属于节点库预期目录；非法路径直接拒绝，绝不写入/删除。"""
+    base, allowed_formal, allowed_dirs = _journal_allowed_paths(journal_path, nodes_path)
+    base_norm = _norm_abs(base)
+    for idx, e in enumerate(j.get("files") or []):
+        if not isinstance(e, dict) or not e.get("path"):
+            raise CommitRecoveryError(f"提交记录 {journal_path} 第 {idx} 条缺文件条目；请人工核对节点库")
+        raw_path = e.get("path")
+        if not isinstance(raw_path, str) or not os.path.isabs(raw_path):
+            raise CommitRecoveryError(
+                f"提交记录 {journal_path} 包含非绝对正式文件路径：{raw_path!r}；拒绝恢复")
+        pnorm = _norm_abs(raw_path)
+        if pnorm not in allowed_formal:
+            raise CommitRecoveryError(
+                f"提交记录 {journal_path} 的正式文件路径不在节点库预期目录：{raw_path}；拒绝恢复")
+        old_exists = e.get("old_exists")
+        if not isinstance(old_exists, bool):
+            raise CommitRecoveryError(
+                f"提交记录 {journal_path} 文件 {raw_path} 的 old_exists 非布尔值；拒绝恢复")
+        new_sha = e.get("new_sha256")
+        if not isinstance(new_sha, str) or not new_sha:
+            raise CommitRecoveryError(
+                f"提交记录 {journal_path} 文件 {raw_path} 缺 new_sha256；拒绝恢复")
+        old_sha = e.get("old_sha256")
+        if old_sha is not None and not isinstance(old_sha, str):
+            raise CommitRecoveryError(
+                f"提交记录 {journal_path} 文件 {raw_path} 的 old_sha256 非法；拒绝恢复")
+        if old_exists and not (isinstance(old_sha, str) and old_sha):
+            raise CommitRecoveryError(
+                f"提交记录 {journal_path} 文件 {raw_path} 缺 old_sha256；拒绝恢复")
+        backup = e.get("backup")
+        if old_exists:
+            if not isinstance(backup, str) or not os.path.isabs(backup):
+                raise CommitRecoveryError(
+                    f"提交记录 {journal_path} 文件 {raw_path} 的备份路径非法；拒绝恢复")
+            b_abs = os.path.abspath(backup)
+            if _norm_abs(os.path.dirname(b_abs)) != base_norm or \
+                    not os.path.basename(b_abs).startswith(".commit-backup-"):
+                raise CommitRecoveryError(
+                    f"提交记录 {journal_path} 的备份路径不在预期存储范围：{backup}；拒绝恢复")
+        elif backup not in (None, ""):
+            raise CommitRecoveryError(
+                f"提交记录 {journal_path} 文件 {raw_path} 标记不存在却带备份路径；拒绝恢复")
+        tmp = e.get("tmp")
+        if tmp is not None:
+            if not isinstance(tmp, str) or not os.path.isabs(tmp):
+                raise CommitRecoveryError(
+                    f"提交记录 {journal_path} 文件 {raw_path} 的临时路径非法；拒绝恢复")
+            t_abs = os.path.abspath(tmp)
+            t_parent = _norm_abs(os.path.dirname(t_abs))
+            if t_parent not in allowed_dirs:
+                raise CommitRecoveryError(
+                    f"提交记录 {journal_path} 的临时路径不在预期存储范围：{tmp}；拒绝恢复")
+            if not os.path.basename(t_abs).endswith(".tmp"):
+                raise CommitRecoveryError(
+                    f"提交记录 {journal_path} 的临时路径不是 .tmp 文件：{tmp}；拒绝恢复")
+    return j
+
+
+def _read_commit_journal(journal_path, nodes_path=None):
     try:
         with open(journal_path, "r", encoding="utf-8") as fh:
             j = json.load(fh)
@@ -698,24 +780,25 @@ def _read_commit_journal(journal_path):
     if not isinstance(j, dict) or j.get("version") != 1 or not isinstance(j.get("files"), list):
         raise CommitRecoveryError(
             f"提交记录 {journal_path} 结构非法；请人工核对节点库三个文件")
-    for e in j["files"]:
-        if not isinstance(e, dict) or not e.get("path"):
-            raise CommitRecoveryError(f"提交记录 {journal_path} 缺文件条目；请人工核对节点库")
-    return j
+    if not j.get("files"):
+        raise CommitRecoveryError(f"提交记录 {journal_path} 没有文件条目；拒绝恢复")
+    return _validate_journal_entries(journal_path, j, nodes_path=nodes_path)
 
 
 def recover_library_commit(nodes_path=None, *, quiet=False):
     """检查并恢复上次异常中断的多文件提交（幂等，只动节点库三个文件与提交记录）。
 
+    调用方必须已持有节点库跨进程锁（nodes_lock/commit_library/build/auto 的约定）。
     - 所有目标文件都已是新内容（hash 匹配）→ 视为提交已完成，清理记录/备份；
     - 否则按备份原子回滚到提交前旧内容；
     - 备份缺失/校验失败/回滚再次失败 → 保留提交记录并抛 CommitRecoveryError，
       明确告知哪些文件需要人工恢复，不假装成功。
+    - journal 中任何路径越出节点库预期目录 → 直接 CommitRecoveryError，不写入/删除。
     """
     journal_path = _commit_journal_path(nodes_path)
     if not os.path.isfile(journal_path):
         return {"ok": True, "recovered": False, "action": "none"}
-    j = _read_commit_journal(journal_path)
+    j = _read_commit_journal(journal_path, nodes_path=nodes_path)
     entries = j["files"]
     all_new = True
     for e in entries:

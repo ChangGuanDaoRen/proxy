@@ -1096,6 +1096,85 @@ class TestCoreStopTransactions(CoreHarness):
             self.assertTrue(run_copy.is_file(), f"{desc}: 进程可能仍存活，必须保留配置副本")
             self.assertIn("身份校验失败", r2.get("error", ""), desc)
 
+    def test_terminate_rechecks_identity_before_kill_other_exe(self):
+        c = self.make()
+        self._prep(c)
+        calls = []
+        seen = {"n": 0}
+        def ident(pid):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return self._ident(self.KEXE, "running", 111)
+            return self._ident(r"C:\Windows\System32\notepad.exe", "running", 111)
+        with mock.patch.object(core, "proc_identity", side_effect=ident), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            res = c._kill_owned("kernel_pid", "kernel_exe", "内核")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "identity_mismatch")
+        self.assertEqual(calls, [], "终止前复核发现 PID 被其他 EXE 复用，绝不能 taskkill")
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+        self.assertEqual(c.st.get("kernel_exe"), self.KEXE)
+
+    def test_terminate_rechecks_identity_before_kill_same_exe_new_created(self):
+        c = self.make()
+        self._prep(c)
+        calls = []
+        seen = {"n": 0}
+        def ident(pid):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return self._ident(self.KEXE, "running", 111)
+            return self._ident(self.KEXE, "running", 222)
+        with mock.patch.object(core, "proc_identity", side_effect=ident), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            res = c._kill_owned("kernel_pid", "kernel_exe", "内核")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "identity_mismatch")
+        self.assertIn("创建时间", res["detail"])
+        self.assertEqual(calls, [])
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+
+    def test_terminate_rechecks_identity_before_kill_unknown(self):
+        c = self.make()
+        self._prep(c)
+        calls = []
+        seen = {"n": 0}
+        def ident(pid):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return self._ident(self.KEXE, "running", 111)
+            return self._ident("", "unknown", None, "OpenProcess 拒绝访问")
+        with mock.patch.object(core, "proc_identity", side_effect=ident), \
+                mock.patch.object(core.subprocess, "run", side_effect=lambda *a, **k: calls.append(a)):
+            res = c._kill_owned("kernel_pid", "kernel_exe", "内核")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "unknown")
+        self.assertEqual(calls, [])
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+
+    def test_identity_reused_after_taskkill_counts_original_exited_without_second_kill(self):
+        c = self.make()
+        self._prep(c)
+        calls = []
+        flag = {"killed": False}
+        def ident(pid):
+            if flag["killed"]:
+                return self._ident(r"C:\Windows\System32\notepad.exe", "running", 999)
+            return self._ident(self.KEXE, "running", 111)
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            flag["killed"] = True
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        with mock.patch.object(core, "proc_identity", side_effect=ident), \
+                mock.patch.object(core.subprocess, "run", side_effect=fake_run):
+            res = c._kill_owned("kernel_pid", "kernel_exe", "内核")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["status"], "terminated")
+        self.assertIn("复用", res.get("detail", ""))
+        self.assertEqual(len(calls), 1, "只允许对核验过的原进程执行一次 taskkill")
+        self.assertIsNone(c.st.get("kernel_pid"))
+        self.assertTrue(any("身份核验" in line or "复核" in line for line in c.logs))
+
     def test_kill_owned_without_exe_record_refuses_to_kill(self):
         c = self.make()
         c.st.update({"kernel_pid": 4321, "kernel_exe": "", "kernel_created": 111})
@@ -1116,7 +1195,7 @@ CLASH_CFG = ROOT / "kernels" / "clash-meta" / "config.yaml"
 class TestAdapterEndpoints(unittest.TestCase):
     @unittest.skipUnless(XRAY_CFG.is_file(), "需要本机 kernels/xray/config.json")
     def test_xray_prefers_its_real_socks_port(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
         preset = next(k for k in cfg["kernels"] if k["id"] == "xray")
         a = adapters.KernelAdapter(preset)
         cands = a.inbound_candidates(str(ROOT / "kernels" / "xray" / "config.json"))
@@ -1126,7 +1205,7 @@ class TestAdapterEndpoints(unittest.TestCase):
         self.assertNotEqual(ports.get(17890), "socks")  # 不能把 17890 当 socks
 
     def test_every_kernel_exposes_at_least_one_candidate(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
         for preset in cfg["kernels"]:
             a = adapters.KernelAdapter(preset)
             cands = a.inbound_candidates("")
@@ -1135,7 +1214,7 @@ class TestAdapterEndpoints(unittest.TestCase):
 
     @unittest.skipUnless(CLASH_CFG.is_file(), "需要本机 kernels/clash-meta/config.yaml")
     def test_clash_yaml_does_not_mistake_proxy_port_for_inbound(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
         preset = next(k for k in cfg["kernels"] if k["id"] == "clash-meta")
         a = adapters.KernelAdapter(preset)
         cands = a.inbound_candidates(str(ROOT / "kernels" / "clash-meta" / "config.yaml"))
@@ -1146,7 +1225,7 @@ class TestAdapterEndpoints(unittest.TestCase):
 
 class TestUdpPolicy(unittest.TestCase):
     def test_three_states(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
         def adapter(kid):
             return adapters.KernelAdapter(next(k for k in cfg["kernels"] if k["id"] == kid))
         self.assertEqual(adapter("singbox").udp_policy("auto")[0], "auto")      # 已验证可用

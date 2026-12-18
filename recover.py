@@ -24,7 +24,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from lib.spawn import hidden_flags  # noqa: E402
-from lib.procid import query_process, STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN  # noqa: E402
+from lib.procid import (query_process, open_verified_process,  # noqa: E402
+                         STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN)
 
 def _configure_stdio():
     """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
@@ -51,6 +52,7 @@ def _pythonw():
 
 
 PYTHONW = _pythonw()
+_REAL_QUERY_PROCESS = query_process
 
 
 def log(msg):
@@ -91,46 +93,72 @@ def spawn_detached(args, cwd):
     return p.pid
 
 
-def _read_tun_enabled():
-    """读取并校验 config.json 的 tun.enabled（兼容 Core 的旧配置迁移语义）。
+def _read_config_source():
+    """读取配置来源并区分：本机 config.json 缺失/不可读/解析失败/结构非法。
 
-    返回 (enabled, stage, error)：任何读取/解析/结构错误都返回 enabled=None，
-    调用方必须 fail-closed，不能把配置未知当成 tun.enabled=false。
-
-    兼容规则与 core._normalize_tun() 一致：
-    - 没有 tun 段（旧配置，可能只有 tun_enabled 或什么也没有）：合法，不报错；
-      Core 会补默认值/迁移。旧 tun_enabled=true 只保留其历史迁移语义，
-      不视为用户刚刚明确要求自动启用 TUN，因此本次恢复不自动 tun.enable。
-    - tun 存在但缺少 enabled：Core 会补默认 False，合法，不自动启用。
-    - tun.enabled=true 且带 _migrated_from=tun_enabled 标记：是旧字段迁移来的意图，
-      不自动启用；只有显式的新版完整 tun.enabled=true 才执行 TUN 恢复。
-    - tun / tun.enabled / tun_enabled 明确类型错误仍按结构校验 fail-closed。
+    只有 config.json 不存在时才允许读取 config.example.json 作为首次安装安全默认值；
+    config.json 存在但损坏/无权限一律 fail-closed，绝不静默用模板替代用户配置。
+    返回 (cfg, source_name, from_example, stage, error)。
     """
     path = ROOT / "config.json"
+    example = ROOT / "config.example.json"
     try:
-        text = path.read_text(encoding="utf-8")
+        path.stat()
+        exists = True
+    except FileNotFoundError:
+        exists = False
     except Exception as e:  # noqa: BLE001
-        return None, "读取", f"读取 config.json 失败：{type(e).__name__}: {e}"
+        return None, "config.json", False, "读取", \
+            f"读取 config.json 失败：{type(e).__name__}: {e}"
+    if exists:
+        src_path, label, from_example = path, "config.json", False
+    else:
+        try:
+            example.stat()
+        except FileNotFoundError:
+            return None, "config.json", False, "读取", \
+                "config.json 不存在，且缺少 config.example.json，无法初始化本地配置"
+        except Exception as e:  # noqa: BLE001
+            return None, "config.example.json", True, "读取", \
+                f"读取 config.example.json 失败：{type(e).__name__}: {e}"
+        src_path, label, from_example = example, "config.example.json", True
+    try:
+        text = src_path.read_text(encoding="utf-8")
+    except Exception as e:  # noqa: BLE001
+        return None, label, from_example, "读取", \
+            f"读取 {label} 失败：{type(e).__name__}: {e}"
     try:
         cfg = json.loads(text)
     except Exception as e:  # noqa: BLE001
-        return None, "解析", f"解析 config.json 失败：{type(e).__name__}: {e}"
+        return None, label, from_example, "解析", \
+            f"解析 {label} 失败：{type(e).__name__}: {e}"
     if not isinstance(cfg, dict):
-        return None, "结构校验", f"config.json 结构校验失败：根对象必须是对象(dict)，实际 {type(cfg).__name__}"
+        return None, label, from_example, "结构校验", \
+            f"{label} 结构校验失败：根对象必须是对象(dict)，实际 {type(cfg).__name__}"
+    return cfg, label, from_example, "", ""
+
+
+def _tun_enabled_from_cfg(cfg, label="config.json", from_example=False):
+    """从已加载配置校验 tun.enabled（兼容 Core 旧配置迁移语义）。"""
+    if not isinstance(cfg, dict):
+        return None, "结构校验", f"{label} 结构校验失败：根对象必须是对象(dict)"
     if "tun_enabled" in cfg and not isinstance(cfg.get("tun_enabled"), bool):
-        return None, "结构校验", ("config.json 结构校验失败：tun_enabled 必须是布尔值，"
+        return None, "结构校验", (f"{label} 结构校验失败：tun_enabled 必须是布尔值，"
                                    f"实际 {type(cfg.get('tun_enabled')).__name__}")
     if "tun" in cfg:
         tun = cfg.get("tun")
         if not isinstance(tun, dict):
-            return None, "结构校验", f"config.json 结构校验失败：tun 必须是对象(dict)，实际 {type(tun).__name__}"
+            return None, "结构校验", f"{label} 结构校验失败：tun 必须是对象(dict)，实际 {type(tun).__name__}"
         if "enabled" not in tun:
             # Core _normalize_tun 会补默认 False；合法的旧/部分配置，不自动启用 TUN
             return False, "", ""
         en = tun.get("enabled")
         if not isinstance(en, bool):
-            return None, "结构校验", (f"config.json 结构校验失败：tun.enabled 必须是布尔值，"
+            return None, "结构校验", (f"{label} 结构校验失败：tun.enabled 必须是布尔值，"
                                        f"实际 {type(en).__name__}")
+        if from_example:
+            # 模板只提供安全默认值，不代表用户运行意图，绝不因模板自动启用 TUN
+            return False, "", ""
         if en and tun.get("_migrated_from") == "tun_enabled":
             # 旧 tun_enabled=true 的迁移结果：保留用户意图字段，但不是本次自动启用请求
             return False, "", ""
@@ -139,25 +167,65 @@ def _read_tun_enabled():
     return False, "", ""
 
 
+def _read_tun_enabled():
+    """读取并校验配置的 tun.enabled（config.json 缺失时才回退模板）。
+
+    返回 (enabled, stage, error)：任何读取/解析/结构错误都返回 enabled=None，
+    调用方必须 fail-closed，不能把配置未知当成 tun.enabled=false。
+    """
+    cfg, label, from_example, stage, err = _read_config_source()
+    if err:
+        return None, stage, err
+    return _tun_enabled_from_cfg(cfg, label, from_example)
+
+
+def _service_config_error(svc):
+    """service 配置严格类型校验（与 core.validate_service_config 语义一致）。"""
+    if not isinstance(svc, dict):
+        return "service 必须是对象"
+    for k in ("allow_lan", "auth_enabled"):
+        if k in svc and not isinstance(svc.get(k), bool):
+            return f"service.{k} 必须是布尔值（实际 {type(svc.get(k)).__name__}）"
+    if "auth_token" in svc and not isinstance(svc.get("auth_token"), str):
+        return f"service.auth_token 必须是字符串（实际 {type(svc.get('auth_token')).__name__}）"
+    if "bind" in svc and not isinstance(svc.get("bind"), str):
+        return f"service.bind 必须是字符串（实际 {type(svc.get('bind')).__name__}）"
+    port = svc.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return "service.port 必须是 1-65535 的整数（不能是布尔值或字符串）"
+    return ""
+
+
 def _read_service_cfg():
-    """读 config.json 的 service 段；失败返回 (None, 可读错误)。"""
-    try:
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-        svc = cfg.get("service") or {}
-        if not isinstance(svc, dict):
-            return None, "config.json 的 service 不是对象"
-        return svc, ""
-    except Exception as e:  # noqa: BLE001
-        return None, f"读取 config.json 失败：{type(e).__name__}: {e}"
+    """读 service 段；config.json 缺失时才读取模板；存在但损坏 fail-closed。"""
+    cfg, label, _from_example, _stage, err = _read_config_source()
+    if err:
+        return None, err
+    svc = cfg.get("service")
+    if svc is None:
+        svc = {}
+    if not isinstance(svc, dict):
+        return None, f"{label} 的 service 不是对象"
+    serr = _service_config_error(svc)
+    if serr:
+        return None, f"{label} 的 service 配置不合法：{serr}"
+    return svc, ""
 
 
 def _auth_headers(service):
     """根据 service 配置生成请求头；开启认证但没令牌时返回 (None, 错误)。"""
-    if service.get("auth_enabled") or service.get("allow_lan"):
-        tok = str(service.get("auth_token") or "").strip()
-        if not tok:
+    if not isinstance(service, dict):
+        return None, "service 不是对象"
+    for k in ("allow_lan", "auth_enabled"):
+        if k in service and not isinstance(service.get(k), bool):
+            return None, f"service.{k} 必须是布尔值，拒绝使用不合法认证配置"
+    allow_lan = service.get("allow_lan") is True
+    auth_enabled = service.get("auth_enabled") is True
+    if auth_enabled or allow_lan:
+        tok = service.get("auth_token")
+        if not isinstance(tok, str) or not tok.strip():
             return None, "面板已开启认证（或 allow_lan=true）但 config.json 没有 auth_token"
-        return {"Authorization": "Bearer " + tok}, ""
+        return {"Authorization": "Bearer " + tok.strip()}, ""
     return {}, ""
 
 
@@ -328,6 +396,48 @@ def _panel_identity(pid):
     return {"pid": pid_i, "exe": exe, "created": created_i}, ""
 
 
+_REAL_PANEL_IDENTITY = _panel_identity
+
+
+def _panel_seam_is_real():
+    return (_panel_identity is _REAL_PANEL_IDENTITY
+            and query_process is _REAL_QUERY_PROCESS
+            and _pid_alive is _REAL_PID_ALIVE
+            and _is_our_panel is _REAL_IS_OUR_PANEL)
+
+
+def _panel_original_gone(pid, expected):
+    """判断原面板进程是否已退出（即使 PID 已被其他进程复用也不算原进程仍活着）。"""
+    try:
+        info = query_process(int(pid))
+    except Exception:
+        return False
+    st = info.get("status")
+    if st == STATUS_EXITED:
+        return True
+    if st != STATUS_RUNNING:
+        return False
+    exe = info.get("exe")
+    created = info.get("created")
+    if not exe or created is None:
+        return False
+    if expected:
+        exp_exe = str(expected.get("exe") or "")
+        try:
+            same_exe = bool(exp_exe) and os.path.normcase(os.path.abspath(exe)) == \
+                os.path.normcase(os.path.abspath(exp_exe))
+        except Exception:
+            same_exe = False
+        if not same_exe:
+            return True
+        try:
+            if int(created) != int(expected.get("created")):
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
 def _is_our_panel(pid, expected=None):
     """确认监听面板端口的进程属于本项目：EXE/创建时间/命令行都指向本目录 server.py。"""
     snap, err = _panel_identity(pid)
@@ -349,6 +459,10 @@ def _is_our_panel(pid, expected=None):
     if want in norm or ("server.py" in norm and (root_s + "\\") in norm):
         return True, "server.py"
     return False, "命令行不是本项目面板：" + cmd[:160]
+
+
+_REAL_IS_OUR_PANEL = _is_our_panel
+_REAL_PID_ALIVE = _pid_alive
 
 
 _EXCLUDE_DIRS = {"runtime", "temp", "tests", "__pycache__", ".git", ".local", "kernels",
@@ -402,12 +516,21 @@ def main():
     # 0) 配置读取/解析/结构校验必须最先完成：在任何恢复副作用（包括旧面板重启时的
     #    tun.stop / taskkill、kernel.ensure、tun.enable、spawn_detached）之前。
     #    配置未知时 fail-closed，不能当作 tun.enabled=false，也不能擅自启用/停止 TUN。
-    want_tun, cfg_stage, cfg_err = _read_tun_enabled()
+    cfg, cfg_source, from_example, cfg_stage, cfg_err = _read_config_source()
     if cfg_err:
         log(f"[配置阶段 {cfg_stage}] {cfg_err}；无法判断 TUN 是否应恢复，中止恢复"
             f"（配置未知，不启用或停止 TUN）")
         log(f"[结果] 配置{cfg_stage}失败，返回 10（未改动 TUN/代理/面板状态）")
         return 10
+    want_tun, cfg_stage, cfg_err = _tun_enabled_from_cfg(cfg, cfg_source, from_example)
+    if cfg_err:
+        log(f"[配置阶段 {cfg_stage}] {cfg_err}；无法判断 TUN 是否应恢复，中止恢复"
+            f"（配置未知，不启用或停止 TUN）")
+        log(f"[结果] 配置{cfg_stage}失败，返回 10（未改动 TUN/代理/面板状态）")
+        return 10
+    if from_example:
+        log(f"[配置阶段] 本机 config.json 不存在，使用通用模板 {cfg_source} 作为安全默认值"
+            f"（tun.enabled={bool(want_tun)}，不代表用户运行意图）")
     # 1) 面板（2026-12-14 PAC 下线：不再有 8767 服务要拉）
     #    面板在听但源码/配置比它新 → 它内存里是过期规则，先优雅停 TUN 再重启面板。
     #    重启前先核对监听进程身份，taskkill 后必须确认旧 PID 消失且端口释放。
@@ -472,25 +595,66 @@ def main():
                     f"身份={why2 or 'ok'}，启动时间={started}->{started2}）；"
                     f"中止重启，不 taskkill、不启动第二个实例")
                 return 13
-            time.sleep(2)
+            # 不再固定 sleep：复核通过后立刻终止，尽量缩短查询到终止的时间窗口。
+            pinned = None
+            panel_already_exited = False
+            if _panel_seam_is_real():
+                try:
+                    pinned, pres = open_verified_process(
+                        pid, snap.get("exe"), snap.get("created"))
+                except Exception as e:  # noqa: BLE001
+                    log(f"旧面板终止前打开已核验句柄失败（pid={pid}）：{type(e).__name__}: {e}；"
+                        f"不 taskkill、不启动第二个实例")
+                    return 13
+                if pinned is None:
+                    pst = (pres or {}).get("status") or STATUS_UNKNOWN
+                    detail = ((pres or {}).get("detail") or (pres or {}).get("error")
+                              or "句柄身份核验失败")
+                    if pst == STATUS_EXITED:
+                        panel_already_exited = True
+                        log(f"旧面板 pid={pid} 在终止前已退出（{detail}）")
+                    else:
+                        log(f"旧面板终止前身份复核失败（pid={pid}，{pst}：{detail}）；"
+                            f"不 taskkill、不启动第二个实例")
+                        return 13
+                else:
+                    log(f"旧面板终止前身份核验通过并已钉住进程句柄：pid={pid}"
+                        f"（EXE+创建时间匹配，监听者={lp_now}）")
+            else:
+                log(f"旧面板终止前身份复核通过：pid={pid}（EXE+创建时间+命令行匹配）")
             try:
-                r = subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                                   capture_output=True, timeout=20,
-                                   creationflags=hidden_flags())
-                if r.returncode != 0:
-                    log(f"taskkill 返回码 {r.returncode}（旧面板 pid={pid}）")
-            except Exception as e:  # noqa: BLE001
-                log(f"taskkill 失败：{type(e).__name__}: {e}")
-            gone = False
-            for _ in range(30):
-                if not _pid_alive(pid) and not port_open(PANEL_PORT):
-                    gone = True
-                    break
-                time.sleep(0.5)
-            if not gone:
-                log(f"旧面板未能完全退出（pid存活={_pid_alive(pid)}，端口占用={port_open(PANEL_PORT)}）；"
-                    f"中止恢复，不启动第二个实例")
-                return 7
+                if panel_already_exited:
+                    rc = 0
+                else:
+                    try:
+                        r = subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                                           capture_output=True, timeout=20,
+                                           creationflags=hidden_flags())
+                        rc = r.returncode
+                        if rc != 0:
+                            log(f"taskkill 返回码 {rc}（旧面板 pid={pid}）")
+                    except Exception as e:  # noqa: BLE001
+                        rc = None
+                        log(f"taskkill 失败：{type(e).__name__}: {e}")
+                    if pinned is not None and (rc is None or rc != 0):
+                        ok_t, err_t = pinned.terminate()
+                        log(f"旧面板 taskkill 未确认终止（rc={rc}），尝试用已核验句柄 "
+                            f"TerminateProcess：ok={ok_t}" + (f" err={err_t}" if err_t else ""))
+                gone = False
+                for _ in range(30):
+                    alive_now = _pid_alive(pid)
+                    port_busy = port_open(PANEL_PORT)
+                    if not port_busy and (not alive_now or _panel_original_gone(pid, snap)):
+                        gone = True
+                        break
+                    time.sleep(0.5)
+                if not gone:
+                    log(f"旧面板未能完全退出（pid存活={_pid_alive(pid)}，端口占用={port_open(PANEL_PORT)}）；"
+                        f"中止恢复，不启动第二个实例")
+                    return 7
+            finally:
+                if pinned is not None:
+                    pinned.close()
             log(f"旧面板已停止（pid={pid}），端口 {PANEL_PORT} 已释放")
             pid = None
     if pid:
@@ -506,6 +670,16 @@ def main():
         if not ok:
             log("面板没起来或健康检查未通过，放弃（不改 HKCU）")
             return 2
+    if from_example:
+        # 首次安装：面板负责把 config.example.json 初始化为本机 config.json；
+        # 模板不是用户运行意图，不能自动启动出口内核、TUN、出网探测或节点自动维护。
+        local_cfg = ROOT / "config.json"
+        if local_cfg.is_file():
+            log(f"[首次安装] 面板已启动，本机 config.json 已生成：{local_cfg}")
+        else:
+            log("[首次安装] 面板已启动，等待面板完成本机 config.json 初始化")
+        log("[结果] 首次安装：未自动启用出口内核或 TUN（等待用户在面板中操作）")
+        return 0
     # 2) 确保出口内核在跑：只按选中内核启动内核，不改代理对象选择、不碰 TUN
     #    （旧实现调用 targets.set_active ["system"]，在系统全局卡被 TUN 取代后会
     #    被映射成选择 TUN 并自动启用 TUN，违反 tun.enabled 意图）。

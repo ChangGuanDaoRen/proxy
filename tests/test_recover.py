@@ -126,6 +126,180 @@ class TestAuth(RecoverCase):
         self.assertFalse(ok)
 
 
+class TestConfigFallback(RecoverCase):
+    """首次安装：config.json 缺失时安全读取模板；已存在损坏则 fail-closed。"""
+
+    def _cfg(self, tun_enabled=False, service=None):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        if service:
+            svc.update(service)
+        return {"service": svc, "tun": {"enabled": bool(tun_enabled)}}
+
+    def _write_example(self, cfg):
+        (self.tmp / "config.example.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def test_missing_config_with_valid_example_uses_template_and_skips_kernel_tun(self):
+        self._write_example(self._cfg(tun_enabled=False))
+        want, stage, err = recover._read_tun_enabled()
+        self.assertIs(want, False)
+        self.assertEqual(err, "")
+        self.assertFalse((self.tmp / "config.json").exists())
+        action_mock = mock.Mock(side_effect=AssertionError("首次安装不得调用 action"))
+        spawn_mock = mock.Mock(side_effect=AssertionError("已有面板时不得再拉起"))
+        with mock.patch.object(recover, "port_open", return_value=True), \
+                mock.patch.object(recover, "_panel_pid", return_value=4321), \
+                mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
+                mock.patch.object(recover, "_newest_source_mtime", return_value=0.0), \
+                mock.patch.object(recover, "panel_health", return_value=(True, "ok")), \
+                mock.patch.object(recover, "action", action_mock), \
+                mock.patch.object(recover, "spawn_detached", spawn_mock), \
+                mock.patch.object(recover, "probe", side_effect=AssertionError("首次安装不得探测出网")):
+            rc = recover.main()
+        self.assertEqual(rc, 0)
+        self.assertFalse(action_mock.called)
+        self.assertFalse(spawn_mock.called)
+        txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8")
+        self.assertIn("通用模板", txt)
+        self.assertIn("首次安装", txt)
+        self.assertIn("未自动启用出口内核或 TUN", txt)
+        self.assertFalse((self.tmp / "config.json").exists(), "recover 不得自行覆盖/创建用户配置")
+
+    def test_missing_config_example_starts_panel_only_and_never_starts_kernel(self):
+        self._write_example(self._cfg(tun_enabled=False))
+        state = {"ready": False, "spawns": []}
+
+        def fake_port_open(port, host="127.0.0.1", timeout=0.6):
+            if port == recover.PANEL_PORT:
+                return state["ready"]
+            return False
+
+        def fake_spawn(args, cwd):
+            state["spawns"].append([str(a) for a in args])
+            state["ready"] = True
+            return 5555
+
+        with mock.patch.object(recover, "port_open", side_effect=fake_port_open), \
+                mock.patch.object(recover, "_panel_pid",
+                                  side_effect=lambda port: 5555 if state["ready"] else None), \
+                mock.patch.object(recover, "_wait_new_panel", return_value=(True, "ok")), \
+                mock.patch.object(recover, "spawn_detached", side_effect=fake_spawn), \
+                mock.patch.object(recover, "action",
+                                  side_effect=AssertionError("首次安装不得启动内核/TUN")), \
+                mock.patch.object(recover, "probe",
+                                  side_effect=AssertionError("首次安装不得探测")):
+            rc = recover.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(state["spawns"]), 1)
+        self.assertTrue(any("server.py" in a for a in state["spawns"][0]))
+        self.assertFalse(any("nodes.py" in " ".join(a) for a in state["spawns"]))
+        txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8")
+        self.assertIn("首次安装", txt)
+        self.assertNotIn("阶段2 代理内核恢复", txt)
+
+    def test_missing_config_and_missing_example_fails_closed(self):
+        want, stage, err = recover._read_tun_enabled()
+        self.assertIsNone(want)
+        self.assertEqual(stage, "读取")
+        self.assertIn("config.json", err)
+        self.assertIn("config.example.json", err)
+        action_mock = mock.Mock(side_effect=AssertionError("不得调用 action"))
+        spawn_mock = mock.Mock(side_effect=AssertionError("不得启动"))
+        with mock.patch.object(recover, "port_open", return_value=True), \
+                mock.patch.object(recover, "_panel_pid", return_value=4321), \
+                mock.patch.object(recover, "action", action_mock), \
+                mock.patch.object(recover, "spawn_detached", spawn_mock):
+            rc = recover.main()
+        self.assertEqual(rc, 10)
+        self.assertFalse(action_mock.called)
+        self.assertFalse(spawn_mock.called)
+
+    def test_corrupt_config_does_not_fall_back_to_valid_example(self):
+        (self.tmp / "config.json").write_text("{not valid json", encoding="utf-8")
+        self._write_example(self._cfg(tun_enabled=True))
+        want, stage, err = recover._read_tun_enabled()
+        self.assertIsNone(want)
+        self.assertEqual(stage, "解析")
+        self.assertIn("config.json", err)
+        action_mock = mock.Mock(side_effect=AssertionError("损坏配置不得调用 action"))
+        run_mock = mock.Mock(side_effect=AssertionError("损坏配置不得 taskkill"))
+        spawn_mock = mock.Mock(side_effect=AssertionError("损坏配置不得启动面板"))
+        with mock.patch.object(recover, "port_open", return_value=True), \
+                mock.patch.object(recover, "_panel_pid", return_value=4321), \
+                mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
+                mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
+                mock.patch.object(recover, "action", action_mock), \
+                mock.patch.object(recover.subprocess, "run", run_mock), \
+                mock.patch.object(recover, "spawn_detached", spawn_mock):
+            rc = recover.main()
+        self.assertEqual(rc, 10)
+        self.assertFalse(action_mock.called)
+        self.assertFalse(run_mock.called)
+        self.assertFalse(spawn_mock.called)
+
+    def test_unreadable_config_does_not_fall_back_to_example(self):
+        self.write_full_config(tun_enabled=True)
+        self._write_example(self._cfg(tun_enabled=False))
+        cfg_path = self.tmp / "config.json"
+        orig = Path.read_text
+
+        def deny(self_path, *a, **k):
+            if self_path == cfg_path:
+                raise PermissionError("拒绝访问")
+            return orig(self_path, *a, **k)
+
+        with mock.patch.object(Path, "read_text", deny):
+            want, stage, err = recover._read_tun_enabled()
+        self.assertIsNone(want)
+        self.assertEqual(stage, "读取")
+        self.assertIn("config.json", err)
+
+    def test_template_tun_enabled_true_never_auto_enables(self):
+        self._write_example(self._cfg(tun_enabled=True))
+        want, stage, err = recover._read_tun_enabled()
+        self.assertIs(want, False, "模板只提供安全默认值，不代表用户运行意图")
+        self.assertEqual(err, "")
+        want2, stage2, err2 = recover._tun_enabled_from_cfg(
+            self._cfg(tun_enabled=True), "config.example.json", from_example=True)
+        self.assertIs(want2, False)
+        self.assertEqual(err2, "")
+
+    def test_valid_local_config_preferred_over_example(self):
+        self.write_full_config(tun_enabled=True)
+        self._write_example(self._cfg(tun_enabled=False))
+        want, stage, err = recover._read_tun_enabled()
+        self.assertIs(want, True)
+        self.assertEqual(err, "")
+        svc, serr = recover._read_service_cfg()
+        self.assertEqual(serr, "")
+        self.assertEqual(svc["port"], 8801)
+
+    def test_action_and_panel_health_read_newly_generated_local_config_auth(self):
+        self._write_example(self._cfg(tun_enabled=False, service={
+            "allow_lan": True, "auth_enabled": False, "auth_token": ""}))
+        ok0, detail0 = recover.panel_health()
+        self.assertFalse(ok0)
+        self.assertIn("auth_token", detail0)
+        # 面板启动后生成/保存了本地配置（带令牌），后续读取必须用本地配置而不是模板
+        self.write_config(allow_lan=True, auth_enabled=True, auth_token="generated-token")
+        captured = []
+
+        def fake_build_opener(*handlers):
+            return _Opener(captured, payload={"ok": True, "state": {"preset": "x"}})
+
+        with mock.patch.object(recover.urllib.request, "build_opener",
+                               side_effect=fake_build_opener):
+            ok, detail = recover.panel_health()
+            r = recover.action("tun.status")
+        self.assertTrue(ok, detail)
+        self.assertEqual(r, {"ok": True, "state": {"preset": "x"}})
+        self.assertEqual(len(captured), 2)
+        for req in captured:
+            self.assertEqual(req.get_header("Authorization"), "Bearer generated-token")
+
+
 class TestRestartLogic(RecoverCase):
     def test_refuses_foreign_listener_and_does_not_kill(self):
         self.write_full_config(tun_enabled=False)
@@ -225,6 +399,22 @@ class TestRestartLogic(RecoverCase):
                 1234, expected={"exe": sys.executable, "created": 222})[0])
             self.assertFalse(recover._is_our_panel(
                 1234, expected={"exe": r"C:\other\pythonw.exe", "created": 111})[0])
+
+    def test_panel_original_gone_distinguishes_reused_exe_created_unknown(self):
+        snap = {"pid": 1234, "exe": sys.executable, "created": 111}
+        cases = [
+            ({"status": "exited"}, True),
+            ({"status": "running", "exe": r"C:\Windows\notepad.exe", "created": 111}, True),
+            ({"status": "running", "exe": sys.executable, "created": 222}, True),
+            ({"status": "running", "exe": sys.executable, "created": 111}, False),
+            ({"status": "running", "exe": None, "created": 111}, False),
+            ({"status": "running", "exe": sys.executable, "created": None}, False),
+            ({"status": "unknown", "error": "ACCESS_DENIED"}, False),
+        ]
+        for info, expected in cases:
+            with self.subTest(info=info):
+                with mock.patch.object(recover, "query_process", return_value=info):
+                    self.assertIs(recover._panel_original_gone(1234, snap), expected)
 
     def test_pid_alive_uses_exact_proc_identity(self):
         with mock.patch.object(recover, "query_process",
@@ -742,7 +932,7 @@ class TestOldPanelRestartSafety(RecoverCase):
         self.assertIn("状态接口超时", txt)
 
     def _normal_restart(self, new_listener_pid=5555, health=(True, "ok"), wait_timeout=40,
-                        recheck_fail=False):
+                        recheck_fail=False, reuse_after_kill=False, sleep_log=None):
         self.write_full_config(tun_enabled=True)
         orig_wait_new_panel = recover._wait_new_panel
         state = {"old_alive": True, "old_listening": True, "new_ready": False}
@@ -792,8 +982,13 @@ class TestOldPanelRestartSafety(RecoverCase):
             run_kwargs.append(dict(kw))
             if cmd and str(cmd[0]).lower().endswith("taskkill"):
                 taskkills.append(list(cmd))
-                state["old_alive"] = False
-                state["old_listening"] = False
+                if reuse_after_kill:
+                    # 模拟 taskkill 后原进程退出、同一 PID 立刻被无关进程复用
+                    state["old_alive"] = True
+                    state["old_listening"] = False
+                else:
+                    state["old_alive"] = False
+                    state["old_listening"] = False
             return mock.Mock(returncode=0, stdout="", stderr="")
 
         def fake_spawn(args, cwd):
@@ -810,26 +1005,47 @@ class TestOldPanelRestartSafety(RecoverCase):
             if recheck_fail and panel_checks["n"] >= 2:
                 return False, "命令行已变（模拟 PID 被复用）"
             return True, "server.py"
-        with mock.patch.object(recover, "port_open", side_effect=fake_port_open), \
-                mock.patch.object(recover, "_wait_new_panel",
-                                  side_effect=lambda pid, timeout=40: orig_wait_new_panel(pid, wait_timeout)), \
-                mock.patch.object(recover, "_panel_pid", side_effect=fake_panel_pid), \
-                mock.patch.object(recover, "_is_our_panel", side_effect=fake_is_our_panel), \
-                mock.patch.object(recover, "_panel_identity",
-                                  return_value=({"pid": 4321, "exe": sys.executable,
-                                                 "created": 111}, "")), \
-                mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
-                mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
-                mock.patch.object(recover, "panel_health", return_value=health), \
-                mock.patch.object(recover, "action", side_effect=fake_action), \
-                mock.patch.object(recover, "probe",
-                                  return_value="HTTP/1.1 204 No Content (0.01s)"), \
-                mock.patch.object(recover.time, "sleep", return_value=None), \
-                mock.patch.object(recover, "_pid_alive", side_effect=fake_pid_alive), \
-                mock.patch.object(recover.subprocess, "run", side_effect=fake_run), \
-                mock.patch.object(recover, "spawn_detached", side_effect=fake_spawn), \
-                mock.patch.object(nodes_mod, "AUTO_LOCK_FILE", str(self.tmp / ".auto.lock")):
+
+        def fake_sleep(sec):
+            if sleep_log is not None:
+                sleep_log.append(sec)
+            return None
+
+        reuse_query = mock.patch.object(
+            recover, "query_process",
+            return_value={"status": "running", "alive": True,
+                          "exe": r"C:\Windows\System32\notepad.exe",
+                          "created": 999, "winerror": 0, "error": ""})
+        patches = [
+            mock.patch.object(recover, "port_open", side_effect=fake_port_open),
+            mock.patch.object(recover, "_wait_new_panel",
+                              side_effect=lambda pid, timeout=40: orig_wait_new_panel(pid, wait_timeout)),
+            mock.patch.object(recover, "_panel_pid", side_effect=fake_panel_pid),
+            mock.patch.object(recover, "_is_our_panel", side_effect=fake_is_our_panel),
+            mock.patch.object(recover, "_panel_identity",
+                              return_value=({"pid": 4321, "exe": sys.executable,
+                                             "created": 111}, "")),
+            mock.patch.object(recover, "_proc_start_epoch", return_value=1.0),
+            mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0),
+            mock.patch.object(recover, "panel_health", return_value=health),
+            mock.patch.object(recover, "action", side_effect=fake_action),
+            mock.patch.object(recover, "probe",
+                              return_value="HTTP/1.1 204 No Content (0.01s)"),
+            mock.patch.object(recover.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(recover, "_pid_alive", side_effect=fake_pid_alive),
+            mock.patch.object(recover.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(recover, "spawn_detached", side_effect=fake_spawn),
+            mock.patch.object(nodes_mod, "AUTO_LOCK_FILE", str(self.tmp / ".auto.lock")),
+        ]
+        if reuse_after_kill:
+            patches.append(reuse_query)
+        for pat in patches:
+            pat.start()
+        try:
             rc = recover.main()
+        finally:
+            for pat in reversed(patches):
+                pat.stop()
         txt = Path(self.tmp / "recover.log").read_text(encoding="utf-8") \
             if (self.tmp / "recover.log").exists() else ""
         return rc, actions, action_calls, spawns, taskkills, txt, run_kwargs
@@ -852,6 +1068,23 @@ class TestOldPanelRestartSafety(RecoverCase):
         self.assertIn("阶段2 代理内核恢复", txt)
         self.assertIn("阶段3 TUN恢复", txt)
         self.assertIn("阶段5 节点池维护", txt)
+
+    def test_no_fixed_two_second_sleep_before_taskkill(self):
+        sleeps = []
+        rc, _actions, _calls, _spawns, taskkills, _txt, _kw = self._normal_restart(
+            sleep_log=sleeps)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(taskkills), 1)
+        self.assertNotIn(2, sleeps, "身份复核后不得再固定等待 2 秒再 taskkill")
+        self.assertNotIn(2.0, sleeps)
+
+    def test_pid_reused_after_taskkill_counts_original_gone_without_miskill(self):
+        rc, actions, _calls, spawns, taskkills, txt, _kw = self._normal_restart(
+            reuse_after_kill=True)
+        self.assertEqual(rc, 0, txt)
+        self.assertEqual(len(taskkills), 1, "只允许对已核验原进程执行一次 taskkill")
+        self.assertTrue(any("server.py" in a for a in spawns[0]))
+        self.assertIn("旧面板已停止", txt)
 
     def test_taskkill_rechecks_panel_identity_before_kill(self):
         rc, actions, _calls, spawns, taskkills, txt, _kw = self._normal_restart(

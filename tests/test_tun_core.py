@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -565,6 +566,100 @@ class TestConfigPortability(CoreTunCase):
 
 
 class TestCoreStartupDeferred(CoreTunCase):
+    def _example_cfg(self):
+        cfg = json.loads(json.dumps(MINIMAL))
+        cfg["tun"] = json.loads(json.dumps(core.TUN_DEFAULTS))
+        cfg["tun"]["enabled"] = False
+        cfg["tun"]["rules"] = []
+        cfg["tun_enabled"] = False
+        cfg["proxy"]["objects"] = []
+        cfg["proxy"]["active_objects"] = []
+        cfg["service"]["bind"] = "127.0.0.1"
+        cfg["service"]["port"] = 8801
+        return cfg
+
+    def test_deferred_init_write_failure_keeps_pending_and_retry_succeeds(self):
+        core.CONFIG_PATH.unlink()
+        example = core.CONFIG_PATH.with_name("config.example.json")
+        example.write_text(json.dumps(self._example_cfg(), ensure_ascii=False), encoding="utf-8")
+        c = core.Core(defer_startup=True)
+        self.assertIsNotNone(c._deferred_config)
+        self.assertFalse(core.CONFIG_PATH.exists())
+        with mock.patch.object(core, "_write_json_atomic", side_effect=OSError("disk full")):
+            r = c.startup()
+        self.assertIsInstance(r, dict)
+        self.assertIs(r.get("ok"), False)
+        self.assertEqual(r.get("stage"), "config")
+        self.assertIn("延迟写入配置失败", r.get("error", ""))
+        self.assertIs(c._startup_done, False, "首次配置写入失败不得标记启动完成")
+        self.assertIsNotNone(c._deferred_config, "写入失败后待初始化配置必须保留")
+        self.assertFalse(core.CONFIG_PATH.exists())
+        # 恢复后再次 startup 必须能重试成功
+        r2 = c.startup()
+        self.assertIs(r2.get("ok"), True, r2)
+        self.assertIs(c._startup_done, True)
+        self.assertIsNone(c._deferred_config)
+        self.assertTrue(core.CONFIG_PATH.is_file())
+        saved = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIs(saved["tun"]["enabled"], False)
+
+    def test_deferred_init_readback_mismatch_or_corrupt_file_keeps_pending(self):
+        core.CONFIG_PATH.unlink()
+        example = core.CONFIG_PATH.with_name("config.example.json")
+        example.write_text(json.dumps(self._example_cfg(), ensure_ascii=False), encoding="utf-8")
+        c = core.Core(defer_startup=True)
+        with mock.patch.object(core.Core, "_config_matches_expected", return_value=False):
+            r = c.startup()
+        self.assertIs(r.get("ok"), False)
+        self.assertIs(c._startup_done, False)
+        self.assertIsNotNone(c._deferred_config)
+        # 模拟上一次失败未留下文件后，写入内容损坏（JSON 无法解析）同样必须失败并保留待写入内容
+        core.CONFIG_PATH.unlink(missing_ok=True)
+        def corrupt_write(path, obj):
+            Path(path).write_text("{broken", encoding="utf-8")
+        with mock.patch.object(core, "_write_json_atomic", side_effect=corrupt_write):
+            r2 = c.startup()
+        self.assertIs(r2.get("ok"), False)
+        self.assertIs(c._startup_done, False)
+        self.assertIsNotNone(c._deferred_config)
+        # 再重试一次成功覆盖损坏文件（模板初始化场景）
+        r3 = c.startup()
+        self.assertIs(r3.get("ok"), True, r3)
+        self.assertIs(c._startup_done, True)
+        self.assertIsNone(c._deferred_config)
+
+    def test_deferred_init_never_overwrites_config_that_appears_before_startup(self):
+        core.CONFIG_PATH.unlink()
+        example = core.CONFIG_PATH.with_name("config.example.json")
+        example.write_text(json.dumps(self._example_cfg(), ensure_ascii=False), encoding="utf-8")
+        c = core.Core(defer_startup=True)
+        user_cfg = self._example_cfg()
+        user_cfg["proxy"]["objects"] = [{"id": "mine", "name": "用户对象", "path": "x"}]
+        core.CONFIG_PATH.write_text(json.dumps(user_cfg, ensure_ascii=False), encoding="utf-8")
+        before = core.CONFIG_PATH.read_bytes()
+        r = c.startup()
+        self.assertIs(r.get("ok"), True, r)
+        self.assertEqual(core.CONFIG_PATH.read_bytes(), before,
+                         "启动前已出现的用户 config.json 绝不能被模板覆盖")
+        self.assertEqual([o["id"] for o in c.config["proxy"]["objects"]], ["mine"])
+        self.assertIsNone(c._deferred_config)
+
+    def test_deferred_init_never_overwrites_corrupt_existing_config_on_retry(self):
+        core.CONFIG_PATH.unlink()
+        example = core.CONFIG_PATH.with_name("config.example.json")
+        example.write_text(json.dumps(self._example_cfg(), ensure_ascii=False), encoding="utf-8")
+        c = core.Core(defer_startup=True)
+        core.CONFIG_PATH.write_text("{broken-user-config", encoding="utf-8")
+        before = core.CONFIG_PATH.read_bytes()
+        r1 = c.startup()
+        r2 = c.startup()
+        self.assertIs(r1.get("ok"), False)
+        self.assertIs(r2.get("ok"), False)
+        self.assertIn("拒绝用模板覆盖", r1.get("error", ""))
+        self.assertEqual(core.CONFIG_PATH.read_bytes(), before,
+                         "已存在的损坏 config.json 不得被首次初始化逻辑覆盖")
+        self.assertIsNotNone(c._deferred_config)
+
     def test_startup_recovers_pending_node_library_commit(self):
         with mock.patch.object(core.node_pool, "recover_library_commit",
                                return_value={"ok": True, "recovered": True,
@@ -593,6 +688,88 @@ class TestCoreStartupDeferred(CoreTunCase):
             mg.assert_called_once()
             clr.assert_called_once()
             side.assert_called_once()
+
+
+class TestNodeRecoveryStartupLock(CoreTunCase):
+    """启动期节点库恢复必须持跨进程锁；锁占用/失败状态要暴露到 nodes_state 并阻止后续写入。"""
+
+    def _paths(self):
+        pools = core.RUNTIME / "pools"
+        pools.mkdir(parents=True, exist_ok=True)
+        active = core.RUNTIME / "active"
+        active.mkdir(parents=True, exist_ok=True)
+        return pools / "nodes.json", pools / "pool.json", active / "pool.json", pools / ".nodes.lock"
+
+    def _make_crash_journal(self):
+        nodes, pool, active, lock = self._paths()
+        for p, text in ((nodes, "nodes-old\n"), (pool, "pool-old\n"), (active, "pool-old\n")):
+            p.write_text(text, encoding="utf-8")
+        files = [(str(nodes), "nodes-new\n"), (str(pool), "pool-new\n"), (str(active), "pool-new\n")]
+        real_replace = core.node_pool.os.replace
+        def crash(src, dst, target=None):
+            if os.path.abspath(str(dst)) == os.path.abspath(str(pool)):
+                raise KeyboardInterrupt("simulated crash")
+            return real_replace(src, dst)
+        with mock.patch.object(core.node_pool.os, "replace", side_effect=crash):
+            with self.assertRaises(KeyboardInterrupt):
+                core.node_pool._write_files_atomic(files)
+        self.assertTrue((nodes.parent / ".commit-journal.json").is_file())
+        return nodes, pool, active, lock
+
+    def _assert_old(self, nodes, pool, active):
+        self.assertEqual(nodes.read_text(encoding="utf-8"), "nodes-old\n")
+        self.assertEqual(pool.read_text(encoding="utf-8"), "pool-old\n")
+        self.assertEqual(active.read_text(encoding="utf-8"), "pool-old\n")
+
+    def test_startup_recovery_waits_for_nodes_lock_and_does_not_rollback_when_busy(self):
+        nodes, pool, active, lock = self._make_crash_journal()
+        with core.node_pool.nodes_lock(timeout=0.0, lock_path=str(lock)):
+            c = core.Core()
+            self.assertFalse(c._nodes_recovery.get("ok"))
+            self.assertEqual(c._nodes_recovery.get("status"), "locked")
+            self.assertTrue((nodes.parent / ".commit-journal.json").is_file())
+            self.assertEqual(nodes.read_text(encoding="utf-8"), "nodes-new\n")
+            self.assertEqual(pool.read_text(encoding="utf-8"), "pool-old\n")
+            with mock.patch.object(core.node_pool, "NODES_JSON", str(nodes)), \
+                    mock.patch.object(core.node_pool, "POOL_JSON", str(pool)):
+                st = c.nodes_state()
+            self.assertIs(st["ok"], False)
+            self.assertIs(st["recovery_ok"], False)
+            self.assertEqual(st["recovery"]["status"], "locked")
+            self.assertIn("节点库", st["recovery_error"])
+        # 锁释放后，新一次启动恢复必须成功回滚并清理 journal
+        c2 = core.Core()
+        self.assertTrue(c2._nodes_recovery.get("ok"), c2._nodes_recovery)
+        self._assert_old(nodes, pool, active)
+        self.assertFalse((nodes.parent / ".commit-journal.json").exists())
+
+    def test_startup_recovery_under_lock_rolls_back_crash_journal(self):
+        nodes, pool, active, lock = self._make_crash_journal()
+        c = core.Core()
+        self.assertTrue(c._nodes_recovery.get("ok"), c._nodes_recovery)
+        self.assertEqual(c._nodes_recovery.get("action"), "rolled_back")
+        self._assert_old(nodes, pool, active)
+        self.assertFalse((nodes.parent / ".commit-journal.json").exists())
+
+    def test_startup_recovery_failure_visible_in_nodes_state_and_blocks_writes(self):
+        nodes, pool, active, lock = self._paths()
+        nodes.write_text("KEEP\n", encoding="utf-8")
+        (nodes.parent / ".commit-journal.json").write_text("{not json", encoding="utf-8")
+        c = core.Core()
+        self.assertFalse(c._nodes_recovery.get("ok"))
+        self.assertEqual(c._nodes_recovery.get("status"), "error")
+        self.assertIn("提交记录", c._nodes_recovery.get("error", ""))
+        with mock.patch.object(core.node_pool, "NODES_JSON", str(nodes)), \
+                mock.patch.object(core.node_pool, "POOL_JSON", str(pool)):
+            st = c.nodes_state()
+        self.assertIs(st["ok"], False)
+        self.assertIs(st["recovery_ok"], False)
+        self.assertIn("提交记录", st["recovery_error"])
+        r = c.nodes_add({"uri": "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#x"})
+        self.assertFalse(r.get("ok"), r)
+        self.assertIn("恢复", r.get("error", ""))
+        self.assertEqual(nodes.read_text(encoding="utf-8"), "KEEP\n")
+        self.assertTrue((nodes.parent / ".commit-journal.json").is_file())
 
 
 class TestOutletPortWait(CoreTunCase):

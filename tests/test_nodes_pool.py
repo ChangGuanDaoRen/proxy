@@ -544,6 +544,93 @@ class TestMultiFileCommitRecovery(PoolCase):
         self.assertEqual(after, before, "正式节点库必须保持提交前内容")
         self.assertFalse((self.pools / ".commit-journal.json").exists())
 
+    def _write_raw_journal(self, entries):
+        jp = self.pools / ".commit-journal.json"
+        jp.write_text(json.dumps({"version": 1, "txn": "evil", "at": "x",
+                                  "state": "prepared", "files": entries}),
+                      encoding="utf-8")
+        return jp
+
+    def test_journal_with_formal_path_outside_expected_dir_is_rejected_without_side_effects(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("KEEP-OUTSIDE", encoding="utf-8")
+        self._seed_old()
+        jp = self._write_raw_journal([{
+            "path": str(outside), "old_exists": False, "old_sha256": None,
+            "backup": None, "new_sha256": "0" * 64, "tmp": None,
+        }])
+        with self.assertRaises(N.CommitRecoveryError) as cm:
+            N.recover_library_commit(str(self.nodes_json))
+        self.assertIn("预期目录", str(cm.exception))
+        self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP-OUTSIDE")
+        self.assertTrue(jp.is_file())
+        self._assert_old()
+
+    def test_journal_with_backup_or_tmp_outside_expected_scope_is_rejected(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("KEEP-OUTSIDE", encoding="utf-8")
+        self._seed_old()
+        old_sha = hashlib.sha256(b"nodes-old\n").hexdigest()
+        cases = [
+            ("backup", {
+                "path": str(self.nodes_json), "old_exists": True,
+                "old_sha256": old_sha, "backup": str(outside),
+                "new_sha256": hashlib.sha256(b"nodes-new\n").hexdigest(), "tmp": None,
+            }),
+            ("tmp", {
+                "path": str(self.nodes_json), "old_exists": False,
+                "old_sha256": None, "backup": None,
+                "new_sha256": hashlib.sha256(b"nodes-new\n").hexdigest(),
+                "tmp": str(outside),
+            }),
+            ("relative", {
+                "path": "..\\outside.txt", "old_exists": False,
+                "old_sha256": None, "backup": None,
+                "new_sha256": "0" * 64, "tmp": None,
+            }),
+        ]
+        for label, entry in cases:
+            with self.subTest(case=label):
+                jp = self._write_raw_journal([entry])
+                with self.assertRaises(N.CommitRecoveryError, msg=label):
+                    N.recover_library_commit(str(self.nodes_json))
+                self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP-OUTSIDE", label)
+                self.assertTrue(jp.is_file(), label)
+                self._assert_old()
+
+    def test_corrupt_journal_fails_closed_without_touching_files(self):
+        self._seed_old()
+        jp = self.pools / ".commit-journal.json"
+        jp.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(N.CommitRecoveryError):
+            N.recover_library_commit(str(self.nodes_json))
+        self._assert_old()
+        self.assertTrue(jp.is_file())
+
+    def test_recovery_caller_lock_excludes_other_recovery_instance(self):
+        self._seed_old()
+        real_replace = N.os.replace
+        def crash_pool(src, dst, target=None):
+            if os.path.abspath(str(dst)) == os.path.abspath(str(self.pool_json)):
+                raise KeyboardInterrupt("crash")
+            return real_replace(src, dst)
+        with mock.patch.object(N.os, "replace", side_effect=crash_pool):
+            with self.assertRaises(KeyboardInterrupt):
+                N._write_files_atomic(self._files())
+        jp = self.pools / ".commit-journal.json"
+        self.assertTrue(jp.is_file())
+        with N.nodes_lock(timeout=0.0):
+            with self.assertRaises(N.LockError):
+                with N.nodes_lock(timeout=0.05):
+                    N.recover_library_commit(str(self.nodes_json))
+            self.assertTrue(jp.is_file(), "锁被占用时另一个恢复实例不得清理 journal")
+            self.assertEqual(self.nodes_json.read_text(encoding="utf-8"), "nodes-new\n")
+            self.assertEqual(self.pool_json.read_text(encoding="utf-8"), "pool-old\n")
+        r = N.recover_library_commit(str(self.nodes_json))
+        self.assertEqual(r["action"], "rolled_back")
+        self._assert_old()
+        self.assertFalse(jp.exists())
+
     def test_success_commit_library_three_files_same_generation(self):
         nodes = [_mk(1, tag="pd-001"), _mk(2, tag="pd-002")]
         pool, meta = N.commit_library(nodes, {"x": 1}, validate=False)
