@@ -199,5 +199,43 @@ class TestBuiltinTables(unittest.TestCase):
         self.assertGreaterEqual(s["by_action"]["direct"], 1)
 
 
+class TestStrictBooleanRules(unittest.TestCase):
+    def test_normalize_rule_enabled_strict_boolean(self):
+        for good in (True, False):
+            r = rules.normalize_rule({"action": "direct", "domain": ["a.com"],
+                                      "enabled": good})
+            self.assertIs(r["enabled"], good)
+        self.assertIs(rules.normalize_rule({"action": "direct",
+                                            "domain": ["a.com"]})["enabled"], True)
+        for bad in ("true", "false", 0, 1, None, [], {}):
+            with self.subTest(enabled=bad):
+                with self.assertRaises(rules.RuleError) as cm:
+                    rules.normalize_rule({"action": "direct", "domain": ["a.com"],
+                                          "enabled": bad})
+                self.assertIn("enabled", str(cm.exception))
+
+    def test_build_rule_set_tun_booleans_strict(self):
+        for field in ("use_builtin_rules", "exclude_private_networks"):
+            for good in (True, False):
+                with self.subTest(field=field, good=good):
+                    rs = rules.build_rule_set({field: good})
+                    self.assertIn("rules", rs)
+            for bad in ("true", "false", 0, 1, None, [], {}):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(rules.RuleError) as cm:
+                        rules.build_rule_set({field: bad})
+                    self.assertIn(field, str(cm.exception))
+        # 合法旧配置缺字段仍采用默认值
+        self.assertTrue(rules.build_rule_set({})["rules"])
+        # 用户规则 enabled 非法不会变成启用规则（按既有语义产生警告并跳过）
+        rs = rules.build_rule_set({"use_builtin_rules": False, "rules": [
+            {"action": "block", "domain": ["bad.example"], "enabled": "false"},
+            {"action": "block", "domain": ["good.example"], "enabled": True},
+        ]})
+        self.assertTrue(any("enabled" in w for w in rs["warnings"]))
+        self.assertFalse(any("bad.example" in (r.get("domain") or []) for r in rs["rules"]))
+        self.assertTrue(any("good.example" in (r.get("domain") or []) for r in rs["rules"]))
+
+
 if __name__ == "__main__":
     unittest.main()

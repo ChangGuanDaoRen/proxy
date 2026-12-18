@@ -635,3 +635,51 @@ class TestInterfaceNameAndPsEscaping(unittest.TestCase):
         with mock.patch.object(windows, "powershell", side_effect=AssertionError("不应执行")):
             self.assertIsNone(windows.routes_on_interface("bad\nname"))
             self.assertEqual(windows.dns_servers("bad\rname"), [])
+
+
+class TestStrictTunBooleans(unittest.TestCase):
+    FIELDS = {
+        "enabled": False,
+        "auto_route": True,
+        "strict_route": False,
+        "dns_hijack": True,
+        "ipv6": True,
+        "exclude_private_networks": True,
+        "fakeip": True,
+        "use_builtin_rules": True,
+        "recover_on_start": True,
+    }
+
+    def test_all_tun_boolean_fields_strict(self):
+        defaults = cb._tun_defaults({})
+        for field, default in self.FIELDS.items():
+            with self.subTest(field=field, case="missing default"):
+                self.assertIs(defaults[field], default)
+                self.assertIs(cb.validate({})[field], default)
+            for good in (True, False):
+                with self.subTest(field=field, good=good):
+                    got = cb._tun_defaults({field: good})[field]
+                    self.assertIs(got, good)
+                    self.assertIs(cb.validate({field: good})[field], good)
+            for bad in ("true", "false", 0, 1, 2, None, [], {}):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(cb.ConfigError) as cm:
+                        cb.validate({field: bad})
+                    self.assertIn(f"tun.{field}", str(cm.exception))
+                    with self.assertRaises(cb.ConfigError) as cm2:
+                        cb._tun_defaults({field: bad})
+                    self.assertIn(f"tun.{field}", str(cm2.exception))
+
+    def test_user_rule_enabled_strict_boolean(self):
+        for good in (True, False):
+            with self.subTest(good=good):
+                cb.validate({"rules": [{"action": "block", "domain": ["a.com"],
+                                        "enabled": good}]})
+        for bad in ("true", "false", 0, 1, None, [], {}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(cb.ConfigError) as cm:
+                    cb.validate({"rules": [{"action": "block", "domain": ["a.com"],
+                                            "enabled": bad}]})
+                self.assertIn("rules[0].enabled", str(cm.exception))
+        # 缺失 enabled 的旧规则仍合法（默认启用）
+        cb.validate({"rules": [{"action": "block", "domain": ["a.com"]}]})

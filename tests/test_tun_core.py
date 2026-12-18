@@ -275,6 +275,66 @@ class TestSaveValidation(CoreTunCase):
         self.assertIn("tun", r.get("error", ""))
 
 
+    def test_tun_boolean_fields_rejected_without_memory_disk_or_tun_side_effects(self):
+        c = self.make()
+        before_disk = core.CONFIG_PATH.read_bytes()
+        before_cfg = json.loads(json.dumps(c.config))
+        fields = ("enabled", "auto_route", "strict_route", "dns_hijack", "ipv6",
+                  "exclude_private_networks", "fakeip", "use_builtin_rules",
+                  "recover_on_start")
+        with mock.patch.object(c.tun, "start", side_effect=AssertionError("不得启动TUN")) as tstart:
+            for field in fields:
+                for bad in ("true", "false", 0, 1, None, [], {}):
+                    with self.subTest(field=field, bad=bad):
+                        cfg = json.loads(json.dumps(c.config))
+                        cfg["tun"][field] = bad
+                        r = c.save_config(cfg)
+                        self.assertIs(r.get("ok"), False)
+                        self.assertIn(f"tun.{field}", str(r.get("error", "")))
+                        self.assertEqual(core.CONFIG_PATH.read_bytes(), before_disk)
+                        self.assertEqual(c.config, before_cfg)
+            for bad in ("false", "true", 0, 1, None, [], {}):
+                with self.subTest(field="rules[0].enabled", bad=bad):
+                    cfg = json.loads(json.dumps(c.config))
+                    cfg["tun"]["rules"] = [{"id": "r1", "action": "block",
+                                            "domain": ["ads.example"], "enabled": bad}]
+                    r = c.save_config(cfg)
+                    self.assertIs(r.get("ok"), False)
+                    self.assertIn("rules[0].enabled", str(r.get("error", "")))
+                    self.assertEqual(core.CONFIG_PATH.read_bytes(), before_disk)
+                    self.assertEqual(c.config, before_cfg)
+            tstart.assert_not_called()
+        self.assertEqual(c.tun.st.get("state", "off"), "off")
+
+    def test_tun_boolean_explicit_false_not_turned_true(self):
+        c = self.make()
+        cfg = json.loads(json.dumps(c.config))
+        cfg["tun"].update({"enabled": False, "auto_route": False, "ipv6": False,
+                           "use_builtin_rules": False, "recover_on_start": False,
+                           "rules": [{"id": "r1", "action": "block",
+                                      "domain": ["ads.example"], "enabled": False}]})
+        r = c.save_config(cfg)
+        self.assertTrue(r.get("ok"), r.get("error"))
+        saved = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIs(saved["tun"]["enabled"], False)
+        self.assertIs(saved["tun"]["auto_route"], False)
+        self.assertIs(saved["tun"]["ipv6"], False)
+        self.assertIs(saved["tun"]["use_builtin_rules"], False)
+        self.assertIs(saved["tun"]["recover_on_start"], False)
+        self.assertIs(saved["tun"]["rules"][0]["enabled"], False)
+        self.assertIs(saved["tun_enabled"], False)
+
+    def test_invalid_recover_on_start_skips_tun_recover(self):
+        c = self.make()
+        c.st.update({"kernel_pid": None, "kernel_preset": ""})
+        c.config["tun"]["recover_on_start"] = "false"
+        with mock.patch.object(c.tun, "recover",
+                               side_effect=AssertionError("非法布尔值不得触发recover")) as rec:
+            c._startup_side_effects()
+        rec.assert_not_called()
+        self.assertTrue(any("recover_on_start" in x for x in list(c.logs)[-20:]))
+
+
 class TestTunStatus(CoreTunCase):
     def test_status_available(self):
         c = self.make()
@@ -1974,6 +2034,55 @@ class TestNodesStateAndPoolSelect(CoreTunCase):
         self.assertEqual(saved["meta"].get("manual_tag"), "n1")
 
 
+    def test_pool_select_none_and_empty_string_select_auto(self):
+        for value in (None, ""):
+            with self.subTest(tag=value):
+                c = self.make()
+                self._pool_kernel(c)
+                self._write_library([self._node("n1")], {"manual_tag": "old"})
+                state = {"cur": "n1"}
+                calls = []
+                def api(method, path="/proxies/proxy", body=None, timeout=3.0):
+                    calls.append((method, body))
+                    if method == "GET":
+                        return {"now": state["cur"]}
+                    if method == "PUT":
+                        state["cur"] = body.get("name")
+                        return {}
+                    raise AssertionError(method)
+                c._clash_api = mock.Mock(side_effect=api)
+                r = c.pool_select(value)
+                self.assertIs(r["ok"], True, r)
+                self.assertEqual(r["status"], "ok")
+                self.assertIsNone(r["tag"])
+                self.assertEqual(r["runtime"]["target"], "auto")
+                self.assertEqual(r["runtime"]["current"], "auto")
+                self.assertIs(r["runtime"]["switched"], True)
+                self.assertEqual(r["persisted"], {"written": True, "manual_tag": None})
+                self.assertEqual(state["cur"], "auto")
+                self.assertEqual([x[0] for x in calls], ["GET", "PUT", "GET"])
+                self.assertEqual(calls[1][1], {"name": "auto"})
+                saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+                self.assertIsNone(saved["meta"].get("manual_tag"))
+
+    def test_pool_select_invalid_tag_types_rejected_without_api_or_disk_changes(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1")], {"manual_tag": "old"})
+        before = self.nodes_json.read_bytes()
+        c._clash_api = mock.Mock(side_effect=AssertionError("非法 tag 不得调用 Clash API"))
+        for bad in (False, True, 0, 1, 1.5, ["n1"], {"tag": "n1"}, "bad tag"):
+            with self.subTest(tag=bad):
+                r = c.pool_select(bad)
+                self.assertIs(r["ok"], False)
+                self.assertEqual(r.get("status"), "invalid_input")
+                self.assertIn("tag", r.get("error", ""))
+                c._clash_api.assert_not_called()
+                self.assertEqual(self.nodes_json.read_bytes(), before)
+                saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+                self.assertEqual(saved["meta"].get("manual_tag"), "old")
+
+
 class TestNodesPatchAndStructuralValidation(CoreTunCase):
     """nodes_patch 严格输入校验 + 结构非法节点库的读取/写入保护。"""
 
@@ -2105,6 +2214,163 @@ class TestNodesPatchAndStructuralValidation(CoreTunCase):
                 self.assertEqual(self.nodes_json.read_bytes(), before)
 
 
+    def _pool_kernel(self, c):
+        c.st.update({"kernel_preset": "pool", "kernel_pid": 4242})
+        c._kernel_alive = mock.Mock(return_value=True)
+        c._clash_api = mock.Mock(return_value={"now": "n1"})
+
+    def test_nodes_delete_manual_node_clears_manual_tag_single_save(self):
+        c = self.make()
+        self._write_library([self._node("n1"), self._node("n2")],
+                            {"manual_tag": "n1", "keep": 1})
+        with mock.patch.object(N, "save_nodes", wraps=N.save_nodes) as sv, \
+                mock.patch.object(c, "stop") as stop, \
+                mock.patch.object(c, "start") as start:
+            r = c.nodes_delete("n1")
+        self.assertIs(r["ok"], True, r)
+        self.assertEqual(sv.call_count, 1, "nodes/meta 必须单次受锁写入")
+        stop.assert_not_called()
+        start.assert_not_called()
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual([n["tag"] for n in saved["nodes"]], ["n2"])
+        self.assertIsNone(saved["meta"].get("manual_tag"))
+        cleared = saved["meta"].get("manual_tag_cleared") or {}
+        self.assertEqual(cleared.get("tag"), "n1")
+        self.assertEqual(cleared.get("reason"), "节点已不存在")
+        self.assertTrue(cleared.get("at"))
+        self.assertEqual(saved["meta"].get("keep"), 1)
+
+    def test_nodes_delete_non_manual_does_not_touch_manual_tag(self):
+        c = self.make()
+        self._write_library([self._node("n1"), self._node("n2")],
+                            {"manual_tag": "n1"})
+        r = c.nodes_delete("n2")
+        self.assertIs(r["ok"], True, r)
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "n1")
+        self.assertNotIn("manual_tag_cleared", saved["meta"])
+        self.assertEqual([n["tag"] for n in saved["nodes"]], ["n1"])
+
+    def test_nodes_patch_disable_manual_node_clears_manual_tag_single_save(self):
+        c = self.make()
+        self._write_library([self._node("n1", enabled=True), self._node("n2")],
+                            {"manual_tag": "n1"})
+        with mock.patch.object(N, "save_nodes", wraps=N.save_nodes) as sv, \
+                mock.patch.object(c, "stop") as stop, \
+                mock.patch.object(c, "start") as start:
+            r = c.nodes_patch("n1", {"enabled": False})
+        self.assertIs(r["ok"], True, r)
+        self.assertEqual(sv.call_count, 1)
+        stop.assert_not_called()
+        start.assert_not_called()
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        n1 = next(n for n in saved["nodes"] if n["tag"] == "n1")
+        self.assertIs(n1["enabled"], False)
+        self.assertIsNone(saved["meta"].get("manual_tag"))
+        cleared = saved["meta"].get("manual_tag_cleared") or {}
+        self.assertEqual(cleared.get("tag"), "n1")
+        self.assertEqual(cleared.get("reason"), "被用户禁用")
+        self.assertTrue(cleared.get("at"))
+
+    def test_nodes_patch_disable_non_manual_does_not_touch_manual_tag(self):
+        c = self.make()
+        self._write_library([self._node("n1"), self._node("n2", enabled=True)],
+                            {"manual_tag": "n1"})
+        r = c.nodes_patch("n2", {"enabled": False})
+        self.assertIs(r["ok"], True, r)
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "n1")
+        self.assertNotIn("manual_tag_cleared", saved["meta"])
+        n2 = next(n for n in saved["nodes"] if n["tag"] == "n2")
+        self.assertIs(n2["enabled"], False)
+
+    def test_nodes_patch_remark_and_enable_keep_manual_tag(self):
+        c = self.make()
+        self._write_library([self._node("n1", enabled=True)], {"manual_tag": "n1"})
+        r = c.nodes_patch("n1", {"remark": "新名", "enabled": True})
+        self.assertIs(r["ok"], True, r)
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "n1")
+        self.assertNotIn("manual_tag_cleared", saved["meta"])
+
+    def test_manual_tag_cleanup_save_failure_keeps_files_unchanged(self):
+        c = self.make()
+        for kind in ("delete", "patch"):
+            with self.subTest(kind=kind):
+                self._write_library([self._node("n1", enabled=True)],
+                                    {"manual_tag": "n1"})
+                before = self.nodes_json.read_bytes()
+                with mock.patch.object(N, "save_nodes", side_effect=OSError("disk full")):
+                    if kind == "delete":
+                        r = c.nodes_delete("n1")
+                    else:
+                        r = c.nodes_patch("n1", {"enabled": False})
+                self.assertIs(r["ok"], False)
+                self.assertEqual(r.get("status"), "persist_failed")
+                self.assertIn("disk full", r.get("error", ""))
+                self.assertEqual(self.nodes_json.read_bytes(), before)
+                saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+                self.assertEqual(saved["meta"].get("manual_tag"), "n1")
+
+    def test_nodes_state_does_not_report_stale_manual_tag_as_manual_mode(self):
+        c = self.make()
+        self._pool_kernel(c)
+        # 禁用节点：节点库中仍存在但 enabled=false
+        self._write_library([self._node("n1", enabled=False), self._node("n2")],
+                            {"manual_tag": "n1"})
+        st = c.nodes_state()
+        self.assertEqual(st["mode"], "auto")
+        self.assertIsNone(st["manual_tag"])
+        self.assertEqual(st["manual_tag_stored"], "n1")
+        self.assertIs(st["manual_tag_valid"], False)
+        self.assertEqual(st["manual_tag_stale_reason"], "被用户禁用")
+        self.assertEqual(st["current"], "n1", "运行时仍是旧节点，不能被误报成节点库手动模式")
+        # 删除节点：manual_tag 指向不存在的节点
+        self._write_library([self._node("n2")], {"manual_tag": "n1"})
+        st = c.nodes_state()
+        self.assertEqual(st["mode"], "auto")
+        self.assertIsNone(st["manual_tag"])
+        self.assertEqual(st["manual_tag_stored"], "n1")
+        self.assertIs(st["manual_tag_valid"], False)
+        self.assertEqual(st["manual_tag_stale_reason"], "节点已不存在")
+        # 有效手动节点
+        self._write_library([self._node("n1", enabled=True), self._node("n2")],
+                            {"manual_tag": "n1"})
+        st = c.nodes_state()
+        self.assertEqual(st["mode"], "manual")
+        self.assertEqual(st["manual_tag"], "n1")
+        self.assertIs(st["manual_tag_valid"], True)
+        self.assertEqual(st["manual_tag_stale_reason"], "")
+
+    def test_build_pool_and_commit_clear_stale_manual_tag_consistently(self):
+        raw_uri = ("vless://11111111-1111-1111-1111-111111111111@example.com:443"
+                   "?security=tls#x")
+        nodes_ok = [self._node("n1", enabled=False), self._node("n2", enabled=True)]
+        nodes_ok[0]["raw_uri"] = raw_uri
+        nodes_ok[1].update({"last_ok": True, "delay_ms": 80, "raw_uri": raw_uri})
+        self._write_library(nodes_ok, {"manual_tag": "n1"})
+        pool = N.build_pool(nodes_ok, write_picked=True)
+        sel = next(o for o in pool["outbounds"] if o.get("tag") == "proxy")
+        self.assertEqual(sel["default"], "n2")
+        self.assertNotEqual(sel["default"], "n1")
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertIsNone(saved["meta"].get("manual_tag"))
+        self.assertEqual(saved["meta"].get("manual_tag_cleared", {}).get("reason"), "被用户禁用")
+        # commit_library 路径同样不能把失效 manual_tag 写回
+        self._write_library([self._node("n2", enabled=True)],
+                            {"manual_tag": "ghost"})
+        n2 = self._node("n2", enabled=True)
+        n2.update({"last_ok": True, "delay_ms": 70, "raw_uri": raw_uri})
+        _pool, meta = N.commit_library([n2], {"manual_tag": "ghost"}, validate=False)
+        self.assertIsNone(meta.get("manual_tag"))
+        self.assertEqual(meta.get("manual_tag_cleared", {}).get("reason"), "节点已不存在")
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertIsNone(saved["meta"].get("manual_tag"))
+        sel2 = next(o for o in json.loads(self.pool_json.read_text(encoding="utf-8"))["outbounds"]
+                    if o.get("tag") == "proxy")
+        self.assertEqual(sel2["default"], "n2")
+
+
 class TestNodesTestAndHeal(CoreTunCase):
     """测速后自动纠偏：heal_exit GET 验证且不写盘；_nodes_test_locked 单次保存 meta。"""
 
@@ -2174,7 +2440,9 @@ class TestNodesTestAndHeal(CoreTunCase):
     def test_heal_exit_put_exception_not_success(self):
         nodes = [self._node("old", last_ok=False, delay=100),
                  self._node("fast", last_ok=True, delay=120)]
+        calls = []
         def api(path, method="GET", body=None, timeout=3.0):
+            calls.append(method)
             if method == "GET":
                 return {"now": "old"}
             raise RuntimeError("put refused")
@@ -2184,20 +2452,30 @@ class TestNodesTestAndHeal(CoreTunCase):
         self.assertIs(r["ok"], False)
         self.assertIs(r["changed"], False)
         self.assertIs(r["verified"], False)
+        self.assertIs(r["restored"], False)
         self.assertEqual(r["status"], "clash_api_failed")
+        self.assertEqual(r["current"], "old")
+        self.assertIs(r["current_known"], True)
+        self.assertEqual(r["state"], "known")
         self.assertIn("失败", r.get("error", ""))
+        self.assertEqual(calls, ["GET", "PUT", "GET"])
         sm.assert_not_called()
 
     def test_heal_exit_readback_mismatch_not_success(self):
         nodes = [self._node("old", last_ok=False, delay=100),
                  self._node("fast", last_ok=True, delay=120)]
-        state = {"cur": "old", "gets": 0}
+        state = {"cur": "old", "gets": 0, "puts": 0}
         def api(path, method="GET", body=None, timeout=3.0):
             if method == "GET":
                 state["gets"] += 1
                 if state["gets"] == 1:
                     return {"now": "old"}
-                return {"now": "other"}
+                if state["gets"] == 2:
+                    state["cur"] = "other"
+                    return {"now": "other"}
+                return {"now": state["cur"]}
+            state["puts"] += 1
+            state["cur"] = body.get("name")
             return {}
         with mock.patch.object(N, "_api", side_effect=api), \
                 mock.patch.object(N, "set_manual") as sm:
@@ -2205,30 +2483,40 @@ class TestNodesTestAndHeal(CoreTunCase):
         self.assertIs(r["ok"], False)
         self.assertIs(r["changed"], False)
         self.assertIs(r["verified"], False)
+        self.assertIs(r["restored"], True)
         self.assertEqual(r["status"], "readback_mismatch")
         self.assertEqual(r.get("actual"), "other")
+        self.assertEqual(r["current"], "old")
+        self.assertIs(r["current_known"], True)
         self.assertIn("不一致", r.get("error", ""))
+        self.assertEqual(state["cur"], "old")
         sm.assert_not_called()
 
     def test_heal_exit_readback_exception_not_success(self):
         nodes = [self._node("old", last_ok=False, delay=100),
                  self._node("fast", last_ok=True, delay=120)]
-        state = {"gets": 0}
-        def api(path, method="GET", body=None, timeout=3.0):
+        state2 = {"cur": "old", "gets": 0, "puts": 0}
+        def api2(path, method="GET", body=None, timeout=3.0):
             if method == "GET":
-                state["gets"] += 1
-                if state["gets"] == 1:
-                    return {"now": "old"}
-                raise RuntimeError("readback failed")
+                state2["gets"] += 1
+                if state2["puts"] >= 1 and state2["cur"] == "fast":
+                    raise RuntimeError("readback failed")
+                return {"now": state2["cur"]}
+            state2["puts"] += 1
+            state2["cur"] = body.get("name")
             return {}
-        with mock.patch.object(N, "_api", side_effect=api), \
+        with mock.patch.object(N, "_api", side_effect=api2), \
                 mock.patch.object(N, "set_manual") as sm:
             r = N.heal_exit(nodes=nodes)
         self.assertIs(r["ok"], False)
         self.assertIs(r["changed"], False)
         self.assertIs(r["verified"], False)
+        self.assertIs(r["restored"], True)
         self.assertEqual(r["status"], "clash_api_failed")
+        self.assertEqual(r["current"], "old")
+        self.assertIs(r["current_known"], True)
         self.assertIn("读回失败", r.get("error", ""))
+        self.assertEqual(state2["puts"], 2)
         sm.assert_not_called()
 
     def test_nodes_test_auto_heal_verifies_and_saves_manual_tag_once(self):
@@ -2278,12 +2566,17 @@ class TestNodesTestAndHeal(CoreTunCase):
         self._write_library([self._node("n1", last_ok=False, delay=None),
                              self._node("n2", last_ok=False, delay=None)],
                             {"manual_tag": "keep"})
-        state = {"gets": 0}
+        state = {"cur": "n1", "gets": 0}
         def api(path, method="GET", body=None, timeout=3.0):
             if method == "GET":
                 state["gets"] += 1
-                return {"now": "n1" if state["gets"] == 1 else "other"}
+                if state["gets"] == 1:
+                    return {"now": "n1"}
+                if state["gets"] == 2:
+                    return {"now": "other"}
+                return {"now": state["cur"]}
             if method == "PUT":
+                state["cur"] = body.get("name")
                 return {}
             raise AssertionError(method)
         with mock.patch.object(core.Core, "port_open",
@@ -2299,8 +2592,15 @@ class TestNodesTestAndHeal(CoreTunCase):
         sm.assert_not_called()
         self.assertIs(r["auto_exit"]["changed"], False)
         self.assertIs(r["auto_exit"]["verified"], False)
+        self.assertIs(r["auto_exit"]["restored"], True)
         self.assertEqual(r["auto_exit"]["status"], "readback_mismatch")
+        self.assertEqual(r["auto_exit"]["current"], "n1")
+        self.assertEqual(r["auto_exit"]["actual"], "other")
         self.assertIs(r["auto_exit"]["manual_tag_updated"], False)
+        self.assertEqual(r["runtime"]["current"], "n1")
+        self.assertIs(r["runtime"]["current_known"], True)
+        self.assertIs(r["runtime"]["switched"], False)
+        self.assertIs(r["runtime"]["restored"], True)
         self.assertEqual(r["persisted"]["manual_tag"], "keep")
         saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
         self.assertEqual(saved["meta"].get("manual_tag"), "keep")
@@ -2383,6 +2683,254 @@ class TestNodesTestAndHeal(CoreTunCase):
         self.assertEqual(r["persisted"]["written"], False)
         self.assertEqual(r["persisted"]["manual_tag"], "oldtag")
         self.assertIn("disk full", r["persisted"]["error"])
+        self.assertEqual(r["meta"].get("manual_tag"), "oldtag")
+        self.assertIs(r["auto_exit"].get("manual_tag_updated"), False)
+        self.assertIs(r["auto_exit"].get("manual_tag_update_failed"), True)
         self.assertEqual(state["cur"], "n2")
         sm.assert_not_called()
         self.assertEqual(self.nodes_json.read_bytes(), before)
+
+    def test_heal_exit_put_timeout_but_target_effective_reports_changed(self):
+        nodes = [self._node("old", last_ok=False, delay=100),
+                 self._node("fast", last_ok=True, delay=120)]
+        state = {"cur": "old"}
+        calls = []
+        def api(path, method="GET", body=None, timeout=3.0):
+            calls.append(method)
+            if method == "GET":
+                return {"now": state["cur"]}
+            state["cur"] = body.get("name")
+            raise RuntimeError("timeout after apply")
+        with mock.patch.object(N, "_api", side_effect=api), \
+                mock.patch.object(N, "set_manual") as sm:
+            r = N.heal_exit(nodes=nodes)
+        self.assertIs(r["ok"], True, r)
+        self.assertIs(r["changed"], True)
+        self.assertIs(r["verified"], True)
+        self.assertIs(r["restored"], False)
+        self.assertEqual(r["status"], "changed")
+        self.assertEqual(r["from"], "old")
+        self.assertEqual(r["to"], "fast")
+        self.assertEqual(r["current"], "fast")
+        self.assertIs(r["current_known"], True)
+        self.assertEqual(state["cur"], "fast")
+        self.assertIn("timeout", r.get("put_error", ""))
+        self.assertEqual(calls, ["GET", "PUT", "GET"])
+        sm.assert_not_called()
+
+    def test_heal_exit_put_exception_get_unreadable_is_partial_unknown(self):
+        nodes = [self._node("old", last_ok=False, delay=100),
+                 self._node("fast", last_ok=True, delay=120)]
+        state = {"put_done": False}
+        calls = []
+        def api(path, method="GET", body=None, timeout=3.0):
+            calls.append(method)
+            if method == "GET":
+                if state["put_done"]:
+                    raise RuntimeError("runtime unreadable")
+                return {"now": "old"}
+            state["put_done"] = True
+            raise RuntimeError("put timeout")
+        with mock.patch.object(N, "_api", side_effect=api):
+            r = N.heal_exit(nodes=nodes)
+        self.assertIs(r["ok"], False)
+        self.assertIs(r["changed"], False)
+        self.assertIs(r["verified"], False)
+        self.assertIs(r["restored"], False)
+        self.assertIs(r["partial_failure"], True)
+        self.assertEqual(r["status"], "partial_failure")
+        self.assertIsNone(r["current"])
+        self.assertIs(r["current_known"], False)
+        self.assertEqual(r["state"], "unknown")
+        self.assertEqual(r["from"], "old")
+        self.assertEqual(r["to"], "fast")
+        self.assertEqual(calls, ["GET", "PUT", "GET", "GET"])
+
+    def test_heal_exit_put_ok_get_fails_retry_confirms_target(self):
+        nodes = [self._node("old", last_ok=False, delay=100),
+                 self._node("fast", last_ok=True, delay=120)]
+        state = {"cur": "old", "put_done": False, "failed_once": False}
+        calls = []
+        def api(path, method="GET", body=None, timeout=3.0):
+            calls.append(method)
+            if method == "GET":
+                if state["put_done"] and not state["failed_once"]:
+                    state["failed_once"] = True
+                    raise RuntimeError("transient readback")
+                return {"now": state["cur"]}
+            state["put_done"] = True
+            state["cur"] = body.get("name")
+            return {}
+        with mock.patch.object(N, "_api", side_effect=api):
+            r = N.heal_exit(nodes=nodes)
+        self.assertIs(r["ok"], True, r)
+        self.assertIs(r["changed"], True)
+        self.assertIs(r["verified"], True)
+        self.assertIs(r["restored"], False)
+        self.assertEqual(r["status"], "changed")
+        self.assertEqual(r["current"], "fast")
+        self.assertIs(r["current_known"], True)
+        self.assertEqual(calls, ["GET", "PUT", "GET", "GET"])
+
+    def test_heal_exit_unexpected_readback_restore_fails_reports_final_current(self):
+        nodes = [self._node("old", last_ok=False, delay=100),
+                 self._node("fast", last_ok=True, delay=120)]
+        state = {"cur": "old", "gets": 0, "puts": 0}
+        def api(path, method="GET", body=None, timeout=3.0):
+            if method == "GET":
+                state["gets"] += 1
+                if state["gets"] == 1:
+                    return {"now": "old"}
+                if state["gets"] == 2:
+                    state["cur"] = "other"
+                    return {"now": "other"}
+                return {"now": state["cur"]}
+            state["puts"] += 1
+            if state["puts"] == 1:
+                return {}
+            raise RuntimeError("restore refused")
+        with mock.patch.object(N, "_api", side_effect=api):
+            r = N.heal_exit(nodes=nodes)
+        self.assertIs(r["ok"], False)
+        self.assertIs(r["changed"], False)
+        self.assertIs(r["verified"], False)
+        self.assertIs(r["restored"], False)
+        self.assertIs(r["partial_failure"], True)
+        self.assertEqual(r["status"], "partial_failure")
+        self.assertEqual(r["actual"], "other")
+        self.assertEqual(r["current"], "other")
+        self.assertIs(r["current_known"], True)
+        self.assertEqual(r["state"], "known")
+        self.assertIn("restore refused", r.get("restore_error", ""))
+
+    def test_heal_exit_restore_verification_get_fails_reports_unknown(self):
+        nodes = [self._node("old", last_ok=False, delay=100),
+                 self._node("fast", last_ok=True, delay=120)]
+        state = {"cur": "old", "phase": "initial"}
+        def api(path, method="GET", body=None, timeout=3.0):
+            if method == "GET":
+                if state["phase"] == "initial":
+                    return {"now": "old"}
+                raise RuntimeError("get dead")
+            if state["phase"] == "initial":
+                state["cur"] = body.get("name")
+                state["phase"] = "afterput"
+                return {}
+            return {}
+        with mock.patch.object(N, "_api", side_effect=api):
+            r = N.heal_exit(nodes=nodes)
+        self.assertIs(r["ok"], False)
+        self.assertIs(r["changed"], False)
+        self.assertIs(r["verified"], False)
+        self.assertIs(r["restored"], False)
+        self.assertIs(r["partial_failure"], True)
+        self.assertEqual(r["status"], "partial_failure")
+        self.assertIsNone(r["current"])
+        self.assertIs(r["current_known"], False)
+        self.assertEqual(r["state"], "unknown")
+        self.assertIn("读回失败", r.get("error", ""))
+
+    def test_nodes_test_put_timeout_target_effective_persists_manual_tag(self):
+        c = self.make()
+        self._write_library([self._node("n1", last_ok=False, delay=None),
+                             self._node("n2", last_ok=False, delay=None)],
+                            {"manual_tag": "oldtag"})
+        state = {"cur": "n1"}
+        def api(path, method="GET", body=None, timeout=3.0):
+            if method == "GET":
+                return {"now": state["cur"]}
+            state["cur"] = body.get("name")
+            raise RuntimeError("timeout after apply")
+        with mock.patch.object(core.Core, "port_open",
+                               staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(N, "clash_delay",
+                                  side_effect=self._delay({"n1": None, "n2": 80})), \
+                mock.patch.object(N, "_api", side_effect=api), \
+                mock.patch.object(N, "save_nodes", wraps=N.save_nodes) as sv:
+            r = c.nodes_test(workers=1)
+        self.assertIs(r["ok"], True, r)
+        self.assertEqual(sv.call_count, 1)
+        self.assertIs(r["auto_exit"]["changed"], True)
+        self.assertIs(r["auto_exit"]["verified"], True)
+        self.assertEqual(r["auto_exit"]["current"], "n2")
+        self.assertIs(r["auto_exit"]["manual_tag_updated"], True)
+        self.assertEqual(r["runtime"]["current"], "n2")
+        self.assertIs(r["runtime"]["switched"], True)
+        self.assertEqual(r["persisted"]["manual_tag"], "n2")
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "n2")
+
+    def test_nodes_test_restore_failure_runtime_current_matches_actual(self):
+        c = self.make()
+        self._write_library([self._node("n1", last_ok=False, delay=None),
+                             self._node("n2", last_ok=False, delay=None)],
+                            {"manual_tag": "keep"})
+        state = {"cur": "n1", "gets": 0}
+        def api(path, method="GET", body=None, timeout=3.0):
+            if method == "GET":
+                state["gets"] += 1
+                if state["gets"] == 1:
+                    return {"now": "n1"}
+                if state["gets"] == 2:
+                    state["cur"] = "other"
+                    return {"now": "other"}
+                return {"now": state["cur"]}
+            if body.get("name") == "n1":
+                raise RuntimeError("restore refused")
+            return {}
+        with mock.patch.object(core.Core, "port_open",
+                               staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(N, "clash_delay",
+                                  side_effect=self._delay({"n1": None, "n2": 80})), \
+                mock.patch.object(N, "_api", side_effect=api), \
+                mock.patch.object(N, "save_nodes", wraps=N.save_nodes):
+            r = c.nodes_test(workers=1)
+        self.assertIs(r["ok"], True, r)
+        self.assertEqual(r["auto_exit"]["status"], "partial_failure")
+        self.assertEqual(r["auto_exit"]["current"], "other")
+        self.assertIs(r["auto_exit"]["current_known"], True)
+        self.assertEqual(r["auto_exit"]["actual"], "other")
+        self.assertEqual(r["runtime"]["current"], "other")
+        self.assertIs(r["runtime"]["current_known"], True)
+        self.assertEqual(r["runtime"]["state"], "known")
+        self.assertIs(r["runtime"]["switched"], False)
+        self.assertIs(r["runtime"]["restored"], False)
+        self.assertIs(r["auto_exit"]["manual_tag_updated"], False)
+        self.assertEqual(r["persisted"]["manual_tag"], "keep")
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "keep")
+
+    def test_nodes_test_unknown_runtime_returns_null_not_from(self):
+        c = self.make()
+        self._write_library([self._node("n1", last_ok=False, delay=None),
+                             self._node("n2", last_ok=False, delay=None)],
+                            {"manual_tag": "keep"})
+        state = {"put_done": False}
+        def api(path, method="GET", body=None, timeout=3.0):
+            if method == "GET":
+                if state["put_done"]:
+                    raise RuntimeError("runtime unreadable")
+                return {"now": "n1"}
+            state["put_done"] = True
+            return {}
+        with mock.patch.object(core.Core, "port_open",
+                               staticmethod(lambda port, timeout=0.5: True)), \
+                mock.patch.object(N, "clash_delay",
+                                  side_effect=self._delay({"n1": None, "n2": 80})), \
+                mock.patch.object(N, "_api", side_effect=api), \
+                mock.patch.object(N, "save_nodes", wraps=N.save_nodes):
+            r = c.nodes_test(workers=1)
+        self.assertIs(r["ok"], True, r)
+        self.assertEqual(r["auto_exit"]["status"], "partial_failure")
+        self.assertIsNone(r["auto_exit"]["current"])
+        self.assertIs(r["auto_exit"]["current_known"], False)
+        self.assertEqual(r["auto_exit"]["state"], "unknown")
+        self.assertIsNone(r["runtime"]["current"])
+        self.assertIs(r["runtime"]["current_known"], False)
+        self.assertEqual(r["runtime"]["state"], "unknown")
+        self.assertIs(r["runtime"]["switched"], False)
+        self.assertIs(r["runtime"]["restored"], False)
+        self.assertEqual(r["runtime"]["before"], "n1")
+        self.assertIs(r["auto_exit"]["manual_tag_updated"], False)
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "keep")

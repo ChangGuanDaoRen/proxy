@@ -756,15 +756,20 @@ class Core:
                 self._clear_active_objects("上次未正常退出且内核已停止")
                 self.log(f"检测到上次异常退出且内核已停止，已还原系统代理并把代理对象切回「关闭」（自动起回失败：{why}）")
             # TUN层的恢复判定：只判定与记录，不擅自删网卡 / 改路由
-        if self.tun is not None and self.tun_cfg().get("recover_on_start", True):
-            try:
-                rec = self.tun.recover()
-                if rec.get("problems"):
-                    self.log("TUN上次未完整退出：" + "；".join(rec["problems"]))
-                elif rec.get("adopted"):
-                    self.log(f"发现上次会话留下的TUN引擎pid={rec.get('pid')}，已接管其运行状态")
-            except Exception as e:  # noqa: BLE001
-                self.log(f"TUN状态恢复失败：{type(e).__name__}: {e}")
+        if self.tun is not None:
+            recover_flag = self.tun_cfg().get("recover_on_start", True)
+            if type(recover_flag) is not bool:
+                self.log("tun.recover_on_start 非布尔值（实际 %s），已跳过 TUN 状态恢复（不按真值猜测）"
+                         % type(recover_flag).__name__)
+            elif recover_flag:
+                try:
+                    rec = self.tun.recover()
+                    if rec.get("problems"):
+                        self.log("TUN上次未完整退出：" + "；".join(rec["problems"]))
+                    elif rec.get("adopted"):
+                        self.log(f"发现上次会话留下的TUN引擎pid={rec.get('pid')}，已接管其运行状态")
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"TUN状态恢复失败：{type(e).__name__}: {e}")
             # 这里刻意不做「enabled=true 但引擎没跑就复位成 false」：
             # tun.enabled 记的是用户意图（含旧字段迁移过来的），本项目又从不自动启用 TUN，
             # 复位只会把意图吃掉。真实状态由 tun_status() 的 desired 与 state 一起如实呈现。
@@ -934,9 +939,12 @@ class Core:
         if not isinstance(tun.get("rules"), list):
             tun["rules"] = []
             changed = True
-        if ("tun_enabled" not in cfg) or bool(cfg.get("tun_enabled")) != bool(tun.get("enabled")):
-            cfg["tun_enabled"] = bool(tun.get("enabled"))
-            changed = True
+        actual_enabled = tun.get("enabled")
+        if isinstance(actual_enabled, bool):
+            if (("tun_enabled" not in cfg) or not isinstance(cfg.get("tun_enabled"), bool)
+                    or cfg.get("tun_enabled") != actual_enabled):
+                cfg["tun_enabled"] = actual_enabled
+                changed = True
         cfg["tun"] = tun
         if changed and save:
             try:
@@ -4201,18 +4209,29 @@ class Core:
             })
             return base
         cur, mode_s = None, None
-        manual = meta.get("manual_tag")
+        manual_stored = meta.get("manual_tag")
+        manual_rec = (next((n for n in all_nodes if n.get("tag") == manual_stored), None)
+                      if manual_stored else None)
+        manual_valid = bool(isinstance(manual_stored, str) and manual_stored
+                            and manual_rec is not None and manual_rec.get("enabled") is True)
+        manual_stale_reason = ""
+        if manual_stored and not manual_valid:
+            manual_stale_reason = "节点已不存在" if manual_rec is None else "被用户禁用"
+        manual = manual_stored if manual_valid else None
         if (self.st.get("kernel_preset") or "") == "pool" and pid and klive:
             try:
                 cur = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
             except Exception:
                 cur = None
-            mode_s = "manual" if manual else "auto"
+            mode_s = "manual" if manual_valid else "auto"
         rec = dict(getattr(self, "_nodes_recovery", {}) or {})
         rec_ok = bool(rec.get("ok"))
         out = {"ok": True, "status": "ok", "meta": meta, "gen": gen,
                "clash_api": mod.CLASH_API, "current": cur, "mode": mode_s,
-               "manual_tag": manual, "kernel": kern,
+               "manual_tag": manual, "manual_tag_stored": manual_stored,
+               "manual_tag_valid": manual_valid,
+               "manual_tag_stale_reason": manual_stale_reason,
+               "kernel": kern,
                "nodes": [self._node_public(n) for n in all_nodes],
                "empty": len(all_nodes) == 0,
                "recovery": rec, "recovery_ok": rec_ok,
@@ -4309,9 +4328,20 @@ class Core:
         if node_pool is None:
             return {"ok": False, "error": "节点池模块nodes.py不可用：" + _NODES_IMPORT_ERROR}
         mod = node_pool
-        tag = (tag or "").strip() or None
-        if tag and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", tag):
-            return {"ok": False, "error": "节点tag格式不合法"}
+        if tag is None:
+            tag = None
+        elif not isinstance(tag, str):
+            return {"ok": False, "status": "invalid_input",
+                    "error": "节点tag必须是字符串或null"}
+        else:
+            stripped = tag.strip()
+            if not stripped:
+                tag = None
+            elif not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", stripped):
+                return {"ok": False, "status": "invalid_input",
+                        "error": "节点tag格式不合法"}
+            else:
+                tag = stripped
         try:
             with mod.nodes_lock(timeout=5.0):
                 rerr = self._nodes_recovery_error_locked(mod)
@@ -4547,9 +4577,21 @@ class Core:
             heal = mod.heal_exit(nodes=all_nodes)
         except Exception as exc:
             heal = {"ok": False, "status": "error", "changed": False, "verified": False,
+                    "restored": False, "from": None, "to": None, "current": None,
+                    "current_known": False, "state": "unknown",
+                    "partial_failure": True,
                     "error": "%s: %s" % (type(exc).__name__, exc)}
-        switched = bool(heal.get("changed") is True and heal.get("verified") is not False
-                        and heal.get("to"))
+        # 只能使用 heal_exit 明确返回且经 GET 确认的状态，不从 from 推断 current。
+        current_value = heal.get("current")
+        current_known = bool(heal.get("current_known") is True
+                             and isinstance(current_value, str) and current_value)
+        current = current_value if current_known else None
+        switched = bool(heal.get("changed") is True and heal.get("verified") is True
+                        and heal.get("current_known") is True
+                        and heal.get("to") and current_known
+                        and current == heal.get("to"))
+        restored = bool(heal.get("restored") is True and current_known
+                        and current == heal.get("from"))
         if switched:
             meta["manual_tag"] = heal.get("to")
         heal["manual_tag_updated"] = switched
@@ -4557,11 +4599,11 @@ class Core:
         runtime = {
             "before": heal.get("from"),
             "target": heal.get("to"),
-            "current": (heal.get("to") if switched else
-                        (heal.get("current") if heal.get("current") else heal.get("from"))),
+            "current": current,
+            "current_known": current_known,
+            "state": "known" if current_known else "unknown",
             "switched": switched,
-            "restored": False,
-            "current_known": bool(switched or heal.get("current") or heal.get("from")),
+            "restored": restored,
         }
         try:
             mod.save_nodes(all_nodes, None, meta)
@@ -4569,7 +4611,11 @@ class Core:
             persist_err = "%s: %s" % (type(exc).__name__, exc)
             msg = "节点库保存失败，测速/纠偏结果未持久化：" + persist_err
             self.log(msg[:300])
-            runtime["state"] = "known" if runtime["current_known"] else "unknown"
+            if switched:
+                # 保存失败时不得让返回值看起来像 manual_tag 已可靠更新。
+                meta["manual_tag"] = old_manual
+                heal["manual_tag_updated"] = False
+                heal["manual_tag_update_failed"] = True
             out = {
                 "ok": False,
                 "status": "partial_failure" if switched else "persist_failed",
@@ -4584,10 +4630,9 @@ class Core:
             }
             if switched:
                 out["runtime_switched"] = True
-                out["runtime_now"] = heal.get("to")
+                out["runtime_now"] = current
                 out["manual_tag"] = old_manual
             return out
-        runtime["state"] = "known" if runtime["current_known"] else "unknown"
         self.log(f"节点池测速完成ok={ok_n} fail={len(targets) - ok_n} 耗时={meta['elapsed_s']}s")
         if heal.get("log"):
             self.log(heal["log"])
@@ -4653,7 +4698,15 @@ class Core:
                 if len(keep) == len(all_nodes):
                     return {"ok": False, "status": "not_found",
                             "error": f"没有tag={tag} 的节点"}
-                mod.save_nodes(keep, meta=meta)
+                if meta.get("manual_tag") == tag:
+                    mod._clear_manual_tag(meta, "节点已不存在")
+                try:
+                    mod.save_nodes(keep, meta=meta)
+                except Exception as exc:
+                    msg = "写入节点库失败，未删除：" + "%s: %s" % (
+                        type(exc).__name__, exc)
+                    self.log(msg[:300])
+                    return {"ok": False, "status": "persist_failed", "error": msg}
         except mod.LockError as exc:
             return {"ok": False, "status": "locked",
                     "error": "节点库被占用，未删除：" + str(exc)}
@@ -4713,6 +4766,8 @@ class Core:
                             "error": f"没有tag={tag} 的节点"}
                 for k in keys:
                     hit[k] = patch[k]
+                if hit.get("enabled") is False and meta.get("manual_tag") == tag:
+                    mod._clear_manual_tag(meta, "被用户禁用")
                 try:
                     mod.save_nodes(all_nodes, meta=meta)
                 except Exception as exc:
@@ -5427,7 +5482,8 @@ class Core:
         elif udp is False:
             warns.append("出口内核不支持 UDP：启用时会自动把 tun.udp 设为 block（显式拒绝）")
         return {"ok": not failed, "checks": checks, "failed": failed,
-                "tun_enabled": bool(tun.get("enabled")),
+                "tun_enabled": (tun.get("enabled")
+                                if isinstance(tun.get("enabled"), bool) else None),
                 "outlet": {"type": (listening and "auto") or "socks", "host": "127.0.0.1",
                            "port": (listening or [port])[0]},
                 "outlet_label": adapter.preset.get("label") or adapter.id,
@@ -5719,7 +5775,8 @@ class Core:
         tun = self.tun_cfg()
         st = dict(self.tun.status())
         st["available"] = True
-        st["desired"] = bool(tun.get("enabled"))
+        desired_flag = tun.get("enabled")
+        st["desired"] = desired_flag if isinstance(desired_flag, bool) else None
         # 出口健康：TUN 在跑但出口内核死了/端口不通 = 流量会进黑洞，必须立刻处理
         outlet = st.get("outlet") or {}
         kpid = self.st.get("kernel_pid")

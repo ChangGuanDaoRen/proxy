@@ -48,6 +48,20 @@ def _list(v):
     return [v]
 
 
+def _bool_field(cfg, key, default):
+    """布尔字段：缺失 -> 默认值；存在必须是 JSON bool true/false。
+
+    拒绝字符串 "true"/"false"、0/1、其它数字、null、列表和对象；
+    不做 bool(v) 宽松转换，也不把非法值静默替换成默认值。
+    """
+    if key not in cfg:
+        return default
+    v = cfg.get(key)
+    if type(v) is not bool:
+        raise ConfigError(f"tun.{key} 必须是布尔值 true/false（实际 {type(v).__name__}）")
+    return v
+
+
 def _int_field(cfg, key, default):
     """整数字段：缺失/空 -> 默认值；给了就必须是真正整数。
 
@@ -80,17 +94,17 @@ def _tun_defaults(tun_cfg):
     if iface.network.prefixlen > 30:
         raise ConfigError("tun.address前缀不能大于 /30（TUN需要至少两个可用地址）")
     tun = {
-        "enabled": bool(cfg.get("enabled", False)),
+        "enabled": _bool_field(cfg, "enabled", False),
         "engine": str(cfg.get("engine") or "sing-box"),
         "address": str(iface),
         "interface_name": str(cfg.get("interface_name") or DEFAULT_IFACE),
         "mtu": _int_field(cfg, "mtu", DEFAULT_MTU),
         "stack": stack,
-        "auto_route": bool(cfg.get("auto_route", True)),
-        "strict_route": bool(cfg.get("strict_route", False)),
-        "dns_hijack": bool(cfg.get("dns_hijack", True)),
-        "ipv6": bool(cfg.get("ipv6", True)),
-        "exclude_private_networks": bool(cfg.get("exclude_private_networks", True)),
+        "auto_route": _bool_field(cfg, "auto_route", True),
+        "strict_route": _bool_field(cfg, "strict_route", False),
+        "dns_hijack": _bool_field(cfg, "dns_hijack", True),
+        "ipv6": _bool_field(cfg, "ipv6", True),
+        "exclude_private_networks": _bool_field(cfg, "exclude_private_networks", True),
         "udp": str(cfg.get("udp") or "auto").lower(),
         "dns_local": str(cfg.get("dns_local") or "223.5.5.5"),
         "dns_remote": str(cfg.get("dns_remote") or "8.8.8.8"),
@@ -101,11 +115,13 @@ def _tun_defaults(tun_cfg):
         # 应用连假地址时 sing-box 用「真实域名」去匹配规则、并把域名交给出口内核，
         # 由节点侧解析。实测必要性：TUN 若按本地解析出的 IP 拨号，节点连这些 IP
         # 会被断（google SSL EOF），而把域名交给节点就正常。
-        "fakeip": bool(cfg.get("fakeip", True)),
+        "fakeip": _bool_field(cfg, "fakeip", True),
         "fakeip_v4": str(cfg.get("fakeip_v4") or "198.18.0.0/15"),
         "fakeip_v6": str(cfg.get("fakeip_v6") or "2001:2::/48"),
         "api_port": _int_field(cfg, "api_port", 9091),
         "default_policy": str(cfg.get("default_policy") or "proxy").lower(),
+        "use_builtin_rules": _bool_field(cfg, "use_builtin_rules", True),
+        "recover_on_start": _bool_field(cfg, "recover_on_start", True),
     }
     if not (1 <= tun["api_port"] <= 65535):
         raise ConfigError("tun.api_port必须在1-65535")
@@ -171,8 +187,15 @@ def validate(tun_cfg):
     for key in ("dns_local", "dns_remote"):
         if not str(tun[key]).strip():
             raise ConfigError(f"tun.{key} 不能为空")
-    if not isinstance((tun_cfg or {}).get("rules", []), list):
+    raw_rules = raw.get("rules", [])
+    if not isinstance(raw_rules, list):
         raise ConfigError("tun.rules必须是数组")
+    for idx, rule in enumerate(raw_rules):
+        if isinstance(rule, dict) and "enabled" in rule:
+            ev = rule.get("enabled")
+            if type(ev) is not bool:
+                raise ConfigError(
+                    f"tun.rules[{idx}].enabled 必须是布尔值 true/false（实际 {type(ev).__name__}）")
     return tun
 
 

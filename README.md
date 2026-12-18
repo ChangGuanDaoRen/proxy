@@ -64,7 +64,9 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
   宽松 `load_nodes/load_meta` 仅保留兼容只读用途，写路径与 `pick_exit/heal_exit/build_pool/save_nodes/commit_library` 均使用严格读取。
   `pool_select` 全程在锁内完成恢复检查、最新库校验、clash_api 切换与读回核对、manual_tag 持久化；PUT/GET 异常或读回不一致时重新读取实际状态并尝试恢复原节点，
   只有 GET 验证恢复才报告 `restored=true`，无法读取时明确 `state=unknown` 而不是伪造 `switched=false`；回滚/持久化失败返回 `partial_failure` 并分别说明运行时与持久化状态。
-  测速后的 `heal_exit` 只做切换与 GET 读回验证、不写盘，`meta.manual_tag/auto_exit` 由持锁的 `nodes_test` 单次统一保存；
+  测速后的 `heal_exit` 只做切换与 GET 读回验证、不写盘：PUT 前先 GET 确认原节点，PUT 异常后重新 GET（确认目标已生效可判成功、仍在原节点报告失败、读到意外节点或 PUT 后 GET 失败/重试失败时恢复原节点并 GET 验证），无法确认时返回 `partial_failure` / `current=null`、`current_known=false`，不拿 `from` 推断 `current`；
+  `meta.manual_tag/auto_exit` 由持锁的 `nodes_test` 在确认切换成功且保存成功后单次统一更新（保存失败保持旧 `manual_tag` 并返回运行时/持久化状态）；
+  删除或禁用当前 `manual_tag` 指向的节点时在同一把节点库锁内单次保存并清理 `manual_tag`（记录 `manual_tag_cleared` 原因）；`build_pool`/`commit_library` 会清理失效手动选择；`nodes_state` 只在节点存在且启用时才报告 manual 模式，页面区分节点库状态与仍运行的旧节点；
   `nodes_patch` 对 patch/tag/enabled/remark/note 做严格类型与长度校验，非法输入在加锁/写盘前拒绝。
 - **面板单实例**：`server.py` 在导入阶段只读配置/状态（`Core(defer_startup=True)`），启动时先拿 `runtime/.panel.lock`
   并成功 bind 后才执行配置迁移/孤儿自愈/TUN 恢复；端口被占或第二实例启动失败不会调用 `shutdown`、不会停掉正在运行的面板/内核/TUN。
@@ -154,7 +156,9 @@ GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上覆盖 Pyt
 - `allow_lan=false` 时 `service.bind` 必须为回环地址；`allow_lan=true` 必须同时启用 `auth_enabled` 与非空 `auth_token`，
   否则保存配置直接拒绝。面板按真实 socket 对端地址判断本机/远端，伪造 `Host: localhost` 无法绕过。
   `tun.interface_name` 只允许字母数字下划线点短横线，并会对 PowerShell 探针参数做单引号转义，防止配置值注入命令。
-  `tun.mtu`/`tun.api_port`/出口端口/规则 port 等整数配置拒绝 bool、数字字符串和浮点数，不做 `int(v)` 静默转换。
+  `tun.mtu`/`tun.api_port`/出口端口/规则 port 等整数配置拒绝 bool、数字字符串和浮点数，不做 `int(v)` 静默转换；
+  `tun.enabled/auto_route/strict_route/dns_hijack/ipv6/exclude_private_networks/fakeip/use_builtin_rules/recover_on_start`
+  以及用户规则 `rules[].enabled` 缺失时采用既有默认值，存在时必须是严格 JSON 布尔 true/false，拒绝字符串/数字/null/列表/对象，非法配置在保存前拒绝且不改内存/磁盘/运行状态。
 - 端口被占用时只报错，**不杀任何进程**；进程回收先核对映像与创建时间，身份不符绝不 taskkill。
 - 节点池自动维护的临时测速内核固定用 `17999` / `127.0.0.1:9099`：启动前查占用，就绪要求监听 PID 与本次进程一致，
   不会把其他服务的 Clash API 误认为临时内核；结束时确认临时进程退出，否则保留诊断目录并记日志。

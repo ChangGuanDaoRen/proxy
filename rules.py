@@ -199,9 +199,16 @@ def normalize_rule(rule, tier="user", index=0):
     action = str(rule.get("action") or "").strip().lower()
     if action not in ACTIONS:
         raise RuleError(f"第 {index + 1} 条规则action必须是 {'/'.join(ACTIONS)}，实际 {action or '(空)'}")
+    if "enabled" in rule:
+        enabled = rule.get("enabled")
+        if type(enabled) is not bool:
+            raise RuleError(
+                f"第 {index + 1} 条规则enabled必须是布尔值 true/false（实际 {type(enabled).__name__}）")
+    else:
+        enabled = True
     out = {
         "id": str(rule.get("id") or f"{tier}-{index + 1}"),
-        "enabled": bool(rule.get("enabled", True)),
+        "enabled": enabled,
         "tier": tier,
         "action": action,
         "note": str(rule.get("note") or ""),
@@ -447,21 +454,37 @@ def match(rules, conn, default_policy="proxy"):
 
 # ------------------------------------------------------------------ 汇总
 
+def _strict_tun_bool(tun_cfg, key, default):
+    if key not in tun_cfg:
+        return default
+    v = tun_cfg.get(key)
+    if type(v) is not bool:
+        raise RuleError(
+            f"tun.{key} 必须是布尔值 true/false（实际 {type(v).__name__}）")
+    return v
+
+
 def build_rule_set(tun_cfg, outlet_procs=()):
     """拼出完整规则集：exclude层 + 用户层 + 内置域名层 + 内置网段层。
 
     返回 {"rules": [...], "warnings": [...], "default_policy": "proxy"}。
-    用户规则不合法只报警告、不中断（否则一个手误就让TUN起不来）。
+    用户规则不合法只报警告、不中断（否则一个手误就让TUN起不来）；
+    tun.use_builtin_rules / tun.exclude_private_networks 必须严格为布尔值。
     """
-    tun_cfg = tun_cfg or {}
+    if tun_cfg is None:
+        tun_cfg = {}
+    if not isinstance(tun_cfg, dict):
+        raise RuleError("TUN规则配置必须是对象")
+    exclude_private = _strict_tun_bool(tun_cfg, "exclude_private_networks", True)
+    use_builtin = _strict_tun_bool(tun_cfg, "use_builtin_rules", True)
     # exclude_private_networks=false 时不再强塞私有网段规则（这个开关以前是摆设）
     rules = list(builtin_exclude_rules(
-        outlet_procs, exclude_private=bool(tun_cfg.get("exclude_private_networks", True))))
+        outlet_procs, exclude_private=exclude_private))
     warns = []
     user_rules, w = normalize_rules(tun_cfg.get("rules") or [], tier="user")
     warns += w
     rules += user_rules
-    if tun_cfg.get("use_builtin_rules", True):
+    if use_builtin:
         rules += builtin_rules()
     policy = str(tun_cfg.get("default_policy") or "proxy").lower()
     if policy not in ACTIONS:

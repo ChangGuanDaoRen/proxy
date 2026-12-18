@@ -1545,9 +1545,24 @@ function renderNodesMeta(r) {
   const got = all.filter(n => n.delay_ms != null && n.delay_ms !== "").length;
   const cur = (r && r.current) || "";
   const curRec = all.find(n => n.tag === cur) || null;
+  const manual = (r && r.manual_tag) || "";
+  const stale = (r && r.manual_tag_stale_reason) || "";
   let curTxt = "当前：—";
-  if (r && r.mode === "auto") curTxt = "当前：自动（最快）" + (curRec ? "·" + (curRec.remark || cur) : "");
-  else if (r && r.mode === "manual" && cur) curTxt = "当前：" + ((curRec && curRec.remark) || cur);
+  if (cur && r && r.mode === "manual") {
+    curTxt = "当前：" + (curRec ? (curRec.remark || cur) : cur);
+    if (manual && cur !== manual) curTxt += "（手动选择：" + manual + "）";
+  } else if (cur && r && r.mode === "auto") {
+    if (curRec && curRec.enabled === false) {
+      curTxt = "运行中：" + (curRec.remark || cur) + "（节点库已禁用，重建配置后生效）";
+    } else if (!curRec) {
+      curTxt = "运行中：" + cur + "（不在节点库，重建配置后生效）";
+    } else {
+      curTxt = "当前：自动（最快）·" + (curRec.remark || cur);
+    }
+  } else if (r && r.mode === "manual" && manual) {
+    curTxt = "当前：—（已选手动：" + manual + "）";
+  }
+  if (stale) curTxt += " · 节点库手动选择已失效：" + stale;
   setText("nodes-meta", "共 " + all.length + " 个节点 · 启用 " + all.filter(n => n.enabled).length +
     " · 有延迟 " + got + " · 可用 " + (m.ok == null ? "—" : m.ok) +
     " · 失败 " + (m.fail == null ? "—" : m.fail) + " · 最近测速 " + (m.tested_at || "—") +

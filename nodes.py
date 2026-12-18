@@ -376,6 +376,97 @@ def _dead(n):
     return lv is not None and not lv
 
 
+def _clear_manual_tag(meta, reason, stamp=None):
+    """清除 meta.manual_tag 并写入结构化清理记录；调用方负责在同一把锁内保存。"""
+    if not isinstance(meta, dict):
+        return None
+    tag = meta.get("manual_tag")
+    if not tag:
+        return None
+    meta["manual_tag"] = None
+    meta["manual_tag_cleared"] = {
+        "at": stamp or _stamp(),
+        "tag": tag,
+        "reason": reason,
+    }
+    return reason
+
+
+def _invalid_manual_tag_reason(nodes, tag, require_usable=False):
+    """返回 manual_tag 对当前节点库无效的原因；有效或为空返回空串。"""
+    if not tag:
+        return ""
+    rec = next((n for n in (nodes or []) if n.get("tag") == tag), None)
+    if rec is None:
+        return "节点已不存在"
+    if not rec.get("enabled"):
+        return "被用户禁用"
+    if require_usable and (_delay(rec) is None or _dead(rec)):
+        return "测速不可用"
+    return ""
+
+
+def _runtime_read(retries=0):
+    """读取 clash_api selector 当前节点；异常/响应缺 now 时重试，返回 (now, error)。"""
+    last = ""
+    for _ in range(max(0, int(retries)) + 1):
+        try:
+            data = _api("/proxies/proxy") or {}
+            now = data.get("now") if isinstance(data, dict) else None
+            if isinstance(now, str) and now.strip():
+                return now, ""
+            last = "clash_api响应缺少有效的 now 字段"
+        except Exception as exc:
+            last = "%s: %s" % (type(exc).__name__, exc)
+    return None, last
+
+
+def _runtime_restore(prev_now):
+    """PUT 恢复 prev_now 并 GET 验证；返回 (restored, current_or_None, error)。"""
+    if not prev_now:
+        return False, None, "切换前未确认原运行时节点，无法恢复"
+    put_err = ""
+    try:
+        _api_put("/proxies/proxy", {"name": prev_now})
+    except Exception as exc:
+        put_err = "%s: %s" % (type(exc).__name__, exc)
+    after, get_err = _runtime_read(retries=1)
+    if after == prev_now:
+        return True, after, ""
+    if after is None:
+        err = "恢复后无法读取运行时节点：" + get_err
+    else:
+        err = "恢复后读回仍不一致：期望 %r，实际 %r" % (prev_now, after)
+    if put_err:
+        err = "恢复PUT调用异常 %s；%s" % (put_err, err)
+    return False, after, err
+
+
+def _heal_result(status, *, ok=False, from_node=None, to_node=None, current=None,
+                 current_known=False, changed=False, verified=False, restored=False,
+                 delay=None, error="", log="", partial_failure=False, **extra):
+    out = {
+        "ok": bool(ok),
+        "status": status,
+        "changed": bool(changed),
+        "verified": bool(verified),
+        "restored": bool(restored),
+        "partial_failure": bool(partial_failure),
+        "from": from_node,
+        "to": to_node,
+        "current": current if current_known else None,
+        "current_known": bool(current_known),
+        "state": "known" if current_known else "unknown",
+        "delay": delay,
+    }
+    if error:
+        out["error"] = error
+    if log:
+        out["log"] = log
+    out.update(extra)
+    return out
+
+
 def rank_key(n):
     """质量排序键：能用的在前（有有效 delay），延迟小的在前，其余按 tag 稳定排。
 
@@ -432,74 +523,152 @@ def _api_put(path, body):
 def heal_exit(current=None, nodes=None):
     """全量测速后的自动纠偏：当前出口不可用就换成「启用且 last_ok 里最快」的那条。
 
-    只切 clash_api selector 并 GET 读回验证，**不写 nodes.json、不调用 set_manual()、
-    不重建 pool.json、不重启内核**；meta.manual_tag 由持有节点库锁的调用方在确认
-    changed=True 且 verified=True 后统一保存。返回完整结果：
-    {"ok", "status", "changed", "verified", "from", "to", "delay", "current", "log"|"error"}。
+    只切 clash_api selector，运行时状态以 GET 实际读回为准；不写盘、不调用
+    set_manual()，由持有节点库锁的 Core 在确认切换成功后统一保存 manual_tag。
+    返回统一结构：from/to/current/current_known/changed/verified/restored/status。
+    PUT 异常后会重新 GET：若确认目标已生效按成功返回；若仍在原节点报告失败；
+    读到意外节点或 PUT 正常但 GET 失败/重试仍失败时，尝试恢复原节点并 GET 验证，
+    恢复失败或读回始终失败返回 partial_failure / state=unknown。
     """
     if nodes is None:
         try:
             nodes = load_nodes_strict()
         except NodesReadError as exc:
             msg = "读取节点库失败，跳过自动纠偏：" + str(exc)
-            return {"ok": False, "status": "read_error", "changed": False,
-                    "verified": False, "from": None, "to": None, "error": msg}
+            return _heal_result("read_error", error=msg, log=msg)
+
+    # 1) 发送 PUT 前必须通过 GET 确认原运行节点；不信任调用方传入值作为操作后状态
+    runtime_from, read_err = _runtime_read(retries=0)
+    if runtime_from is None:
+        msg = "clash_api 读不到当前出口（%s），跳过自动纠偏" % (read_err or "无有效now")
+        return _heal_result("clash_api_failed", error=msg, log=msg)
+
     by_tag = {n.get("tag"): n for n in nodes if n.get("tag")}
-    if current is None:
-        try:
-            current = (_api("/proxies/proxy") or {}).get("now")
-        except Exception as exc:
-            msg = "clash_api 读不到当前出口（%s），跳过自动纠偏" % type(exc).__name__
-            return {"ok": False, "status": "clash_api_failed", "changed": False,
-                    "verified": False, "from": None, "to": None, "error": msg,
-                    "log": msg}
-        if not isinstance(current, str) or not current.strip():
-            msg = "clash_api 读不到有效的当前出口节点，跳过自动纠偏"
-            return {"ok": False, "status": "clash_api_failed", "changed": False,
-                    "verified": False, "from": None, "to": None, "error": msg,
-                    "log": msg}
-    cur = by_tag.get(current)
+    cur = by_tag.get(runtime_from)
     if cur and cur.get("enabled") and cur.get("last_ok") and _delay(cur) is not None:
-        return {"ok": True, "status": "unchanged", "changed": False, "verified": True,
-                "from": current, "to": current, "current": current, "delay": _delay(cur)}
+        return _heal_result("unchanged", ok=True, from_node=runtime_from,
+                            to_node=runtime_from, current=runtime_from,
+                            current_known=True, verified=True, delay=_delay(cur))
+
     ok = [n for n in nodes if n.get("enabled") and n.get("last_ok") and _delay(n) is not None]
     if not ok:
-        msg = "节点池当前出口 %s 不可用，且没有可用备选" % (current or "未知")
-        return {"ok": True, "status": "no_candidate", "changed": False, "verified": True,
-                "from": current, "to": None, "current": current, "log": msg}
+        msg = "节点池当前出口 %s 不可用，且没有可用备选" % (runtime_from or "未知")
+        return _heal_result("no_candidate", ok=True, from_node=runtime_from,
+                            to_node=None, current=runtime_from, current_known=True,
+                            verified=True, log=msg)
+
     best = min(ok, key=_delay)
-    if best["tag"] == current:
-        return {"ok": True, "status": "unchanged", "changed": False, "verified": True,
-                "from": current, "to": current, "current": current, "delay": _delay(best)}
+    if best["tag"] == runtime_from:
+        return _heal_result("unchanged", ok=True, from_node=runtime_from,
+                            to_node=runtime_from, current=runtime_from,
+                            current_known=True, verified=True, delay=_delay(best))
+
     target = best["tag"]
+    step = _delay(best)
+    put_err = ""
     try:
         _api_put("/proxies/proxy", {"name": target})
     except Exception as exc:
-        msg = ("自动纠偏切换 %s -> %s 失败：%s: %s" % (
-            current or "未知", target, type(exc).__name__, exc))
-        return {"ok": False, "status": "clash_api_failed", "changed": False,
-                "verified": False, "from": current, "to": target,
-                "delay": _delay(best), "error": msg, "log": msg}
-    try:
-        got = (_api("/proxies/proxy") or {}).get("now")
-    except Exception as exc:
-        msg = ("自动纠偏切换 %s -> %s 后读回失败：%s: %s" % (
-            current or "未知", target, type(exc).__name__, exc))
-        return {"ok": False, "status": "clash_api_failed", "changed": False,
-                "verified": False, "from": current, "to": target,
-                "delay": _delay(best), "error": msg, "log": msg}
-    if got != target:
-        msg = ("自动纠偏切换后读回不一致：期望 %r，实际 %r（原 %s）" % (
-            target, got, current or "未知"))
-        return {"ok": False, "status": "readback_mismatch", "changed": False,
-                "verified": False, "from": current, "to": target, "actual": got,
-                "delay": _delay(best), "error": msg, "log": msg}
-    step = _delay(best)
-    msg = ("节点池自动换出口 %s (delay=%s)，原 %s 不可用" % (
-        target, ("%dms" % step) if step is not None else "未知", current or "未知"))
-    return {"ok": True, "status": "changed", "changed": True, "verified": True,
-            "from": current, "to": target, "current": got,
-            "delay": step, "log": msg}
+        put_err = "%s: %s" % (type(exc).__name__, exc)
+
+    if put_err:
+        # 2) PUT 异常后重新 GET 实际节点：可能已生效、仍为原节点或意外节点
+        got, get_err = _runtime_read(retries=1)
+        if got is None:
+            msg = ("自动纠偏切换 %s -> %s 失败（%s），且无法读取运行时当前节点：%s" % (
+                runtime_from or "未知", target, put_err, get_err))
+            return _heal_result("partial_failure", from_node=runtime_from,
+                                to_node=target, current=None, current_known=False,
+                                restored=False, delay=step, error=msg, log=msg,
+                                partial_failure=True, put_error=put_err)
+        if got == target:
+            msg = ("节点池自动换出口 %s (delay=%s)，原 %s 不可用（PUT响应异常但GET确认已生效）" % (
+                target, ("%dms" % step) if step is not None else "未知",
+                runtime_from or "未知"))
+            return _heal_result("changed", ok=True, from_node=runtime_from,
+                                to_node=target, current=got, current_known=True,
+                                changed=True, verified=True, restored=False,
+                                delay=step, log=msg, put_error=put_err)
+        if got == runtime_from:
+            msg = ("自动纠偏切换 %s -> %s 失败（%s），GET确认仍在原节点 %s" % (
+                runtime_from or "未知", target, put_err, runtime_from or "未知"))
+            return _heal_result("clash_api_failed", from_node=runtime_from,
+                                to_node=target, current=got, current_known=True,
+                                restored=False, delay=step, error=msg, log=msg,
+                                actual=got, put_error=put_err)
+        # 读到意外节点：尝试恢复原节点并 GET 验证
+        restored, after, restore_err = _runtime_restore(runtime_from)
+        if restored:
+            msg = ("自动纠偏切换 %s -> %s 失败（%s），读回意外节点 %r，已恢复原节点 %s" % (
+                runtime_from or "未知", target, put_err, got, runtime_from))
+            return _heal_result("clash_api_failed", from_node=runtime_from,
+                                to_node=target, current=after, current_known=True,
+                                restored=True, delay=step, error=msg, log=msg,
+                                actual=got, readback_now=got, put_error=put_err)
+        known = after is not None
+        msg = ("自动纠偏切换 %s -> %s 失败（%s），读回意外节点 %r，恢复原节点失败：%s" % (
+            runtime_from or "未知", target, put_err, got, restore_err))
+        return _heal_result("partial_failure", from_node=runtime_from,
+                            to_node=target, current=after if known else None,
+                            current_known=known, restored=False, delay=step,
+                            error=msg, log=msg, partial_failure=True,
+                            actual=got, readback_now=got,
+                            put_error=put_err, restore_error=restore_err)
+
+    # 3) PUT 正常返回：GET 读回（失败重试）；仍不一致时按实际状态补偿
+    got, get_err = _runtime_read(retries=1)
+    if got == target:
+        msg = ("节点池自动换出口 %s (delay=%s)，原 %s 不可用" % (
+            target, ("%dms" % step) if step is not None else "未知",
+            runtime_from or "未知"))
+        return _heal_result("changed", ok=True, from_node=runtime_from,
+                            to_node=target, current=got, current_known=True,
+                            changed=True, verified=True, restored=False,
+                            delay=step, log=msg)
+
+    if got is None:
+        restored, after, restore_err = _runtime_restore(runtime_from)
+        if restored:
+            msg = ("自动纠偏切换 %s -> %s 后读回失败（%s），已恢复并验证原节点 %s" % (
+                runtime_from or "未知", target, get_err, runtime_from))
+            return _heal_result("clash_api_failed", from_node=runtime_from,
+                                to_node=target, current=after, current_known=True,
+                                restored=True, delay=step, error=msg, log=msg)
+        known = after is not None
+        msg = ("自动纠偏切换 %s -> %s 后读回失败（%s），恢复原节点失败：%s" % (
+            runtime_from or "未知", target, get_err, restore_err))
+        return _heal_result("partial_failure", from_node=runtime_from,
+                            to_node=target, current=after if known else None,
+                            current_known=known, restored=False, delay=step,
+                            error=msg, log=msg, partial_failure=True,
+                            restore_error=restore_err)
+
+    if got == runtime_from:
+        msg = ("自动纠偏切换后读回仍为原节点 %r，未发生切换（期望 %r）" % (
+            runtime_from, target))
+        return _heal_result("readback_mismatch", from_node=runtime_from,
+                            to_node=target, current=got, current_known=True,
+                            restored=False, delay=step, error=msg, log=msg,
+                            actual=got)
+
+    # 读到意外节点：尝试恢复原节点并 GET 验证；最终 current 以 GET 结果为准
+    restored, after, restore_err = _runtime_restore(runtime_from)
+    if restored:
+        msg = ("自动纠偏切换后读回不一致（期望 %r，实际 %r），已恢复原节点 %s" % (
+            target, got, runtime_from))
+        return _heal_result("readback_mismatch", from_node=runtime_from,
+                            to_node=target, current=after, current_known=True,
+                            restored=True, delay=step, error=msg, log=msg,
+                            actual=got, readback_now=got)
+    known = after is not None
+    msg = ("自动纠偏切换后读回不一致（期望 %r，实际 %r），恢复原节点失败：%s" % (
+        target, got, restore_err))
+    return _heal_result("partial_failure", from_node=runtime_from,
+                        to_node=target, current=after if known else None,
+                        current_known=known, restored=False, delay=step,
+                        error=msg, log=msg, partial_failure=True,
+                        actual=got, readback_now=got,
+                        restore_error=restore_err)
 
 
 def _picked_meta(nodes, manual_tag=_NO_MANUAL):
@@ -528,8 +697,12 @@ def build_pool(nodes, port=DEFAULT_PORT, clash_api=CLASH_API, manual_tag=_NO_MAN
     meta = None
     if write_picked or manual_tag is _NO_MANUAL:
         meta = load_meta_strict(meta_path)
+        stored_manual = meta.get("manual_tag")
+        reason = _invalid_manual_tag_reason(nodes, stored_manual, require_usable=True)
+        if reason:
+            _clear_manual_tag(meta, reason)
         if manual_tag is _NO_MANUAL:
-            manual_tag = meta.get("manual_tag")
+            manual_tag = None if reason else stored_manual
     outbounds, tags = [], []
     for n in nodes:
         if not n.get("enabled"):
@@ -1146,6 +1319,10 @@ def commit_library(nodes, meta=None, *, nodes_path=None, pool_path=None, active_
     recover_library_commit(nodes_path)
     meta = dict(meta if meta is not None else load_meta_strict(nodes_path))
     manual = meta.get("manual_tag") or None
+    reason = _invalid_manual_tag_reason(nodes, manual, require_usable=True)
+    if reason:
+        _clear_manual_tag(meta, reason)
+        manual = None
     pool = build_pool(nodes, port=port, clash_api=clash_api, manual_tag=manual,
                       write_picked=False)
     meta.update(_picked_meta(nodes, manual))
@@ -1599,8 +1776,7 @@ def _apply_manual_tag_rule(meta, final_nodes, stamp):
     elif _delay(rec) is None or not rec.get("last_ok"):
         reason = "测速不可用"
     if reason:
-        meta["manual_tag"] = None
-        meta["manual_tag_cleared"] = {"at": stamp, "tag": tag, "reason": reason}
+        _clear_manual_tag(meta, reason, stamp)
         _auto_log(f"清除手动出口选择 {tag}：{reason}")
         return reason
     meta.pop("manual_tag_cleared", None)

@@ -111,6 +111,8 @@ API动作（`POST /api/action`）：
 
 未启用（`enabled=false`）时**行为与旧版完全一致**：不建网卡、不改路由、不碰系统代理。
 
+所有布尔字段（`enabled`、`auto_route`、`strict_route`、`dns_hijack`、`ipv6`、`exclude_private_networks`、`fakeip`、`use_builtin_rules`、`recover_on_start`）缺失时采用下表/示例中的既有默认值；字段存在时必须是严格 JSON 布尔 `true`/`false`，拒绝字符串 `"true"`/`"false"`、数字 `0`/`1`、`null`、列表和对象。非法值不会静默转成默认值：保存配置前校验失败并保持内存配置、`config.json` 与运行状态不变；用户规则 `rules[].enabled` 缺失默认 `true`，存在时同样必须是严格布尔。加载到手工改坏的非布尔 `recover_on_start` 时不会按真值猜测，明确记录并跳过 TUN 状态恢复。
+
 ```json
 "tun": {
   "enabled": false,
@@ -151,8 +153,9 @@ API动作（`POST /api/action`）：
 | `udp` | `auto`或`block` | 出口内核**明确不支持**UDP时（如naiveproxy），本次启用会自动改成`block`并在`warnings`里说明；「未验证」的仍按原值，只提示风险。`block` 只拒绝本来会走 proxy 出口的 UDP：每条 proxy 规则原位置插入同条件 UDP reject 并把该规则收窄为 TCP；direct/block 规则、exclude 防环层与 DNS 劫持保持原优先级，默认 `direct` 时未匹配 UDP 仍直连，默认 `proxy` 时末尾兜底拒绝 |
 | `api_port` | 引擎clash_api端口 | 默认9091；**不要设成9090**（节点池占用） |
 | `default_policy` | 都不命中时怎么办：`proxy`（白名单直连）或 `direct`（黑名单代理） | 本机 2026-12-14 起用 `direct`：默认直连，只有列出的域名走代理；改回 `proxy` 即恢复「国内直连、其余走代理」 |
-| `use_builtin_rules` | 是否用内置域名表与国内网段表 | 关掉后只剩强制排除层 + 你的规则 |
-| `rules` | 用户规则（见下） | 字段写错会**拒绝保存**，不会静默丢掉 |
+| `use_builtin_rules` | 是否用内置域名表与国内网段表（严格布尔） | 关掉后只剩强制排除层 + 你的规则 |
+| `recover_on_start` | 启动时是否执行 TUN 状态恢复（严格布尔） | 非法非布尔值不会被当 true，会记录并跳过恢复 |
+| `rules` | 用户规则（见下） | 字段写错会**拒绝保存**，不会静默丢掉；`rules[].enabled` 缺失默认 true，存在必须为严格布尔 |
 
 ### 4.1规则格式
 
@@ -292,8 +295,8 @@ python -m unittest discover -s tests -v     :: 全部单测（无 sing-box/无 k
 python smoke.py                             :: 冒烟，含「TUN 配置过官方校验」与「网卡残留」检查
 ```
 
-2026-12-18 第四轮复核：本机全量 unittest 654 项（新增 pool_select PUT/GET 异常补偿与 unknown/partial_failure、heal_exit GET 读回与单次持久化、nodes_patch 严格类型、load_library 结构校验与旧格式兼容、启动锁释放后恢复刷新、mtu/规则端口严格整数用例）通过；
-干净无 config.json 副本全量 unittest 654 项通过（8 项因无 kernels/sing-box 条件 skip）；本机运行面板 `smoke.py` 37 项通过；
+2026-12-18 第五轮复核：本机 Python 3.13.17 与隔离临时 Python 3.10.22 全量 unittest 各 679 项通过（新增 heal_exit PUT 超时/GET 重试/恢复补偿与 unknown 状态、core runtime 状态一致性、pool_select tag 类型严格拒绝、禁用/删除 manual_tag 清理与 build_pool 一致性、TUN 全布尔字段/规则 enabled 严格校验与 recover_on_start 非法跳过用例）；
+干净无 config.json 副本全量 unittest 679 项通过（8 项因无 kernels/sing-box 条件 skip）；本机运行面板 `smoke.py` 37 项通过；
 在剥离 `kernels/`、`runtime/`、`config.json` 的干净副本上按 CI 方式拉起 `server.py`（隔离端口 18801）后 `smoke.py` 30 PASS / 0 FAIL（无 kernels/runtime 的 4 项按设计 SKIP）。
 
 **仍需真机管理员会话逐条验收**：真机建网卡与路由回落、进程身份创建时间真实查询、clash_api 热切换、引擎崩溃检测的完整步骤见第7节。
