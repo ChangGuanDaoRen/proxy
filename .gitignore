@@ -9,4 +9,5 @@ kernels/
 
 # 个人资料与本地状态
 .local/
+config.json
 config.json.bak

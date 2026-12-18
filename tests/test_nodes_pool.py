@@ -1,6 +1,7 @@
 """节点池（nodes.py）的纯函数测试：源清单、flow 收敛。不联网、不启进程。"""
 import base64
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -419,6 +420,140 @@ class TestNodesLockAndCommit(PoolCase):
         self.assertEqual(list(self.pools.glob("*.tmp")), [])
         data = json.loads(self.nodes_json.read_text(encoding="utf-8"))
         self.assertEqual(data["nodes"][0]["tag"], "pd-001")
+
+
+class TestMultiFileCommitRecovery(PoolCase):
+    """多文件提交失败/回滚失败/崩溃恢复与正式库保护。"""
+
+    def _files(self):
+        return [(str(self.nodes_json), "nodes-new\n"),
+                (str(self.pool_json), "pool-new\n"),
+                (str(self.active_pool), "pool-new\n")]
+
+    def _seed_old(self):
+        for p in (self.pools / ".commit-journal.json",):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        for p in self.pools.glob(".commit-backup-*"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        for p, text in ((self.nodes_json, "nodes-old\n"),
+                        (self.pool_json, "pool-old\n"),
+                        (self.active_pool, "pool-old\n")):
+            p.write_text(text, encoding="utf-8")
+
+    def _assert_old(self):
+        self.assertEqual(self.nodes_json.read_text(encoding="utf-8"), "nodes-old\n")
+        self.assertEqual(self.pool_json.read_text(encoding="utf-8"), "pool-old\n")
+        self.assertEqual(self.active_pool.read_text(encoding="utf-8"), "pool-old\n")
+
+    def test_success_commits_three_consistent_files_and_cleans_artifacts(self):
+        self._seed_old()
+        N._write_files_atomic(self._files())
+        self.assertEqual(self.nodes_json.read_text(encoding="utf-8"), "nodes-new\n")
+        self.assertEqual(self.pool_json.read_text(encoding="utf-8"), "pool-new\n")
+        self.assertEqual(self.active_pool.read_text(encoding="utf-8"), "pool-new\n")
+        self.assertFalse((self.pools / ".commit-journal.json").exists())
+        self.assertEqual(list(self.pools.glob(".commit-backup-*")), [])
+        self.assertEqual(N.recover_library_commit(str(self.nodes_json))["action"], "none")
+
+    def test_replace_failure_at_each_position_rolls_back_all_old_files(self):
+        for label, fail_target in (("first", self.nodes_json),
+                                   ("second", self.pool_json),
+                                   ("third", self.active_pool)):
+            with self.subTest(case=label):
+                self._seed_old()
+                real_replace = N.os.replace
+                def fake_replace(src, dst, target=fail_target):
+                    if os.path.abspath(str(dst)) == os.path.abspath(str(target)):
+                        raise OSError("injected replace failure")
+                    return real_replace(src, dst)
+                with mock.patch.object(N.os, "replace", side_effect=fake_replace):
+                    with self.assertRaises(OSError):
+                        N._write_files_atomic(self._files())
+                self._assert_old()
+                self.assertFalse((self.pools / ".commit-journal.json").exists())
+                self.assertEqual(list(self.pools.glob(".commit-backup-*")), [])
+
+    def test_rollback_failure_reports_recovery_needed_then_recover_restores(self):
+        self._seed_old()
+        real_replace = N.os.replace
+        state = {"failed_once": False}
+        def fake_replace(src, dst, target=None):
+            d = os.path.abspath(str(dst))
+            # 第二次目标替换失败；之后回滚第一个目标时也失败，模拟“回滚中再次异常”
+            if not state["failed_once"] and d == os.path.abspath(str(self.pool_json)):
+                state["failed_once"] = True
+                raise OSError("commit failure")
+            if state["failed_once"] and d == os.path.abspath(str(self.nodes_json)):
+                raise OSError("rollback failure")
+            return real_replace(src, dst)
+        with mock.patch.object(N.os, "replace", side_effect=fake_replace):
+            with self.assertRaises(N.CommitRecoveryError) as cm:
+                N._write_files_atomic(self._files())
+        self.assertIn("回滚未完成", str(cm.exception))
+        self.assertIn(".commit-journal.json", str(cm.exception))
+        jp = self.pools / ".commit-journal.json"
+        self.assertTrue(jp.is_file())
+        # 恢复环境后，启动/下次提交前能识别并回滚到旧内容
+        r = N.recover_library_commit(str(self.nodes_json))
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["action"], "rolled_back")
+        self._assert_old()
+        self.assertFalse(jp.exists())
+
+    def test_crash_leaves_journal_and_startup_recovery_rolls_back(self):
+        self._seed_old()
+        real_replace = N.os.replace
+        def crash_replace(src, dst, target=None):
+            if os.path.abspath(str(dst)) == os.path.abspath(str(self.pool_json)):
+                raise KeyboardInterrupt("simulated crash")
+            return real_replace(src, dst)
+        with mock.patch.object(N.os, "replace", side_effect=crash_replace):
+            with self.assertRaises(KeyboardInterrupt):
+                N._write_files_atomic(self._files())
+        jp = self.pools / ".commit-journal.json"
+        self.assertTrue(jp.is_file())
+        # 崩溃后 nodes.json 可能已是新一代、pool 还是旧一代：启动恢复必须识别并回滚
+        self.assertEqual(self.nodes_json.read_text(encoding="utf-8"), "nodes-new\n")
+        r = N.recover_library_commit(str(self.nodes_json))
+        self.assertEqual(r["action"], "rolled_back")
+        self._assert_old()
+        self.assertFalse(jp.exists())
+
+    def test_commit_library_failure_preserves_existing_library(self):
+        old_nodes = [_mk(1, tag="pd-001")]
+        N.commit_library(old_nodes, {"x": 1}, validate=False)
+        before = (self.nodes_json.read_bytes(), self.pool_json.read_bytes(),
+                  self.active_pool.read_bytes())
+        new_nodes = [_mk(1, tag="pd-001"), _mk(2, tag="pd-002")]
+        real_replace = N.os.replace
+        def fail_pool(src, dst, target=None):
+            if os.path.abspath(str(dst)) == os.path.abspath(str(self.pool_json)):
+                raise OSError("disk full")
+            return real_replace(src, dst)
+        with mock.patch.object(N.os, "replace", side_effect=fail_pool):
+            with self.assertRaises(OSError):
+                N.commit_library(new_nodes, {"x": 2}, validate=False)
+        after = (self.nodes_json.read_bytes(), self.pool_json.read_bytes(),
+                 self.active_pool.read_bytes())
+        self.assertEqual(after, before, "正式节点库必须保持提交前内容")
+        self.assertFalse((self.pools / ".commit-journal.json").exists())
+
+    def test_success_commit_library_three_files_same_generation(self):
+        nodes = [_mk(1, tag="pd-001"), _mk(2, tag="pd-002")]
+        pool, meta = N.commit_library(nodes, {"x": 1}, validate=False)
+        self.assertEqual(self.pool_json.read_bytes(), self.active_pool.read_bytes())
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("x"), 1)
+        self.assertEqual(len(saved["nodes"]), 2)
+        self.assertEqual(json.loads(self.pool_json.read_text(encoding="utf-8")), pool)
+        self.assertFalse((self.pools / ".commit-journal.json").exists())
+        self.assertEqual(list(self.pools.glob(".commit-backup-*")), [])
 
 
 class TestSourceStatusAndStale(PoolCase):

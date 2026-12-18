@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from lib.spawn import hidden_flags  # noqa: E402
+from lib.procid import query_process, STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN  # noqa: E402
 
 def _configure_stdio():
     """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
@@ -265,14 +266,18 @@ def _proc_start_epoch(pid):
 
 
 def _pid_alive(pid):
-    """进程是否存活；查不到时保守当作还活着（避免误以为已退出）。"""
+    """精确按 PID 查询进程是否存活；状态未知时保守当作还活着。
+
+    不再用 tasklist 文本里是否包含 PID 字符串判断（PID=123 会误命中 1234）。
+    """
     try:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
-                             capture_output=True, timeout=10,
-                             creationflags=hidden_flags()).stdout.decode("gbk", "replace")
-        return str(int(pid)) in out
+        info = query_process(int(pid))
     except Exception:
         return True
+    st = info.get("status")
+    if st == STATUS_EXITED:
+        return False
+    return True  # running 或 unknown（保守）
 
 
 def _proc_cmdline(pid):
@@ -289,14 +294,59 @@ def _proc_cmdline(pid):
         return ""
 
 
-def _is_our_panel(pid):
-    """确认监听 8801 的进程确实属于本项目（命令行指向本目录的 server.py）。"""
+def _panel_identity(pid):
+    """读取并校验面板进程身份：必须 running、可读 EXE/创建时间，EXE 是 Python 解释器。
+
+    返回 (snapshot_dict, error)；snapshot 含 pid/exe/created，供 taskkill 前再次比对。
+    """
+    try:
+        pid_i = int(pid)
+    except (TypeError, ValueError):
+        return None, f"PID 非法：{pid!r}"
+    try:
+        info = query_process(pid_i)
+    except Exception as e:  # noqa: BLE001
+        return None, f"无法查询进程身份：{type(e).__name__}: {e}"
+    st = info.get("status")
+    if st == STATUS_EXITED:
+        return None, "进程已退出"
+    if st != STATUS_RUNNING:
+        return None, f"进程状态无法确认：{info.get('error') or '查询失败'}"
+    exe = info.get("exe")
+    created = info.get("created")
+    if not exe:
+        return None, "读不到进程 EXE，无法确认身份"
+    base = os.path.basename(exe).lower()
+    if not (base.startswith("python") or base in ("py.exe", "pyw.exe")):
+        return None, f"进程 EXE 不是 Python 解释器：{exe}"
+    if created is None:
+        return None, "读不到进程创建时间，无法确认身份"
+    try:
+        created_i = int(created)
+    except (TypeError, ValueError):
+        return None, "进程创建时间格式非法"
+    return {"pid": pid_i, "exe": exe, "created": created_i}, ""
+
+
+def _is_our_panel(pid, expected=None):
+    """确认监听面板端口的进程属于本项目：EXE/创建时间/命令行都指向本目录 server.py。"""
+    snap, err = _panel_identity(pid)
+    if snap is None:
+        return False, err
+    if expected is not None:
+        exp_exe = str(expected.get("exe") or "")
+        exp_created = expected.get("created")
+        same_exe = os.path.normcase(os.path.abspath(snap["exe"])) == \
+            os.path.normcase(os.path.abspath(exp_exe)) if exp_exe else False
+        if not same_exe or exp_created is None or int(snap["created"]) != int(exp_created):
+            return False, "进程 EXE 或创建时间与重启前记录不一致"
     cmd = _proc_cmdline(pid)
     if not cmd:
         return False, "读不到进程命令行，无法确认身份"
     norm = cmd.replace("/", "\\").lower()
     want = str((ROOT / "server.py").resolve()).lower()
-    if want in norm or ("server.py" in norm and str(ROOT).lower() in norm):
+    root_s = str(ROOT).lower()
+    if want in norm or ("server.py" in norm and (root_s + "\\") in norm):
         return True, "server.py"
     return False, "命令行不是本项目面板：" + cmd[:160]
 
@@ -411,6 +461,17 @@ def main():
                     f"保留旧面板 pid={pid}，不 taskkill、不启动新面板（退出码 12）")
                 return 12
             log("TUN 已确认停止（tun.stop ok=true，tun.status state=off），继续重启旧面板")
+            # taskkill 前重新核验：PID 仍监听、身份/EXE/创建时间/命令行未变
+            snap, serr = _panel_identity(pid)
+            lp_now = _panel_pid(PANEL_PORT)
+            ok2, why2 = _is_our_panel(pid, expected=snap) if snap else (False, serr)
+            started2 = _proc_start_epoch(pid) if ok2 else None
+            if (snap is None or lp_now != pid or not ok2 or started2 is None
+                    or started is None or abs(float(started2) - float(started)) > 0.05):
+                log(f"旧面板 taskkill 前身份复核失败（pid={pid}，监听者={lp_now}，"
+                    f"身份={why2 or 'ok'}，启动时间={started}->{started2}）；"
+                    f"中止重启，不 taskkill、不启动第二个实例")
+                return 13
             time.sleep(2)
             try:
                 r = subprocess.run(["taskkill", "/F", "/PID", str(pid)],

@@ -191,7 +191,8 @@ function renderTable(id, fields) {
   const rows = arr.map((o, i) => "<tr>" + fields.map(f =>
     '<td><input data-g="' + id + '" data-i="' + i + '" data-k="' + f[0] +
     '" value="' + esc(fieldValue(o, f[0])) + '"></td>').join("") +
-    '<td><button onclick="delRow(\'' + id + '\',' + i + ')">删</button></td></tr>').join("");
+    '<td><button type="button" data-action="del-row" data-group="' + esc(id) +
+    '" data-index="' + i + '">删</button></td></tr>').join("");
   document.getElementById("tbl-" + id).innerHTML = head + "<tbody>" + rows + "</tbody>";
 }
 function fillSelects() {
@@ -409,7 +410,7 @@ function renderPipeline(s) {
   const box = document.getElementById("pipeline-steps");
   const stepHtml = (p.steps || []).map((st, i) =>
     '<button class="chain-node tone-' + esc(st.tone) + (i === PIPELINE_STEP ? " is-active" : "") +
-    '" onclick="showStep(' + i + ')">' +
+    '" data-action="show-step" data-index="' + i + '">' +
     '<span class="chain-no">' + st.n + '</span>' +
     '<span class="chain-title">' + esc(st.title) + '</span>' +
     '<span class="chain-main">' + esc(st.main) + '</span>' +
@@ -713,7 +714,8 @@ function pickCard(o) {
   return '<button type="button" class="' + cls + '" data-focus-key="kernel:' + esc(o.id) + '"' +
     ' aria-pressed="' + (o.on ? "true" : "false") + '"' +
     (fn ? ' data-lock="kernel"' : "") +
-    (o.disabled ? ' data-base-disabled="1" disabled aria-disabled="true"' : (fn ? ' onclick="' + fn + "('" + pickArg(o.id) + "')\"" : "")) +
+    (o.disabled ? ' data-base-disabled="1" disabled aria-disabled="true"' :
+      (fn ? ' data-action="select-kernel" data-id="' + esc(o.id) + '"' : "")) +
     ' title="' + esc(o.tip || "") + '">' +
     '<span class="pick-top"><span class="pick-name">' + esc(o.name) + "</span>" + state + "</span>" +
     '<span class="pick-meta">' + esc(o.meta) + "</span>" +
@@ -726,9 +728,15 @@ function captureFocusKey(box) {
   return (a.getAttribute && a.getAttribute("data-focus-key")) || "";
 }
 function restoreFocusKey(box, key) {
-  if (!key || !box || !box.querySelector) return;
-  const el = box.querySelector('[data-focus-key="' + String(key).replace(/"/g, '\\"') + '"]');
-  if (el && !el.disabled && el.focus) { try { el.focus(); } catch (e) { } }
+  if (!key || !box || !box.querySelectorAll) return;
+  const list = box.querySelectorAll("[data-focus-key]");
+  for (let i = 0; i < list.length; i++) {
+    const el = list[i];
+    if (el.getAttribute && el.getAttribute("data-focus-key") === String(key)) {
+      if (!el.disabled && el.focus) { try { el.focus(); } catch (e) { } }
+      return;
+    }
+  }
 }
 function renderKernelPicks(p) {
   if (!p) return;
@@ -763,9 +771,8 @@ let SWITCHING = null;
 function markSwitching(id) {
   document.querySelectorAll("#kernel-picks-k .pick-card").forEach(function (b) {
     b.classList.add("is-disabled");
-    const on = b.getAttribute("onclick") || "";
     const foot = b.querySelector(".pick-foot");
-    if (foot && on.indexOf("'" + id + "'") >= 0) foot.textContent = "切换中…（先停掉另一条线的内核）";
+    if (foot && b.getAttribute("data-id") === id) foot.textContent = "切换中…（先停掉另一条线的内核）";
   });
   const note = document.getElementById("kernel-picks-note-k");
   if (note) note.textContent = "正在切到 " + id + "：会先停当前内核再启动，端口17890短暂断开…";
@@ -825,14 +832,16 @@ function objLabel(id) {
   const x = ((PICKS && PICKS.targets) || []).find(t => t.id === id);
   return (x && x.label) || id;
 }
-function objCellButton(inner, cls, onclick, tip, opts) {
+function objCellButton(inner, cls, action, tip, opts) {
   opts = opts || {};
   const attrs = ['data-lock="' + esc(opts.lock || "objects") + '"'];
+  if (action) attrs.push('data-action="' + esc(action) + '"');
+  if (opts.id) attrs.push('data-id="' + esc(opts.id) + '"');
   if (opts.merge) attrs.push('data-lock-merge="1"');
   if (opts.focusKey) attrs.push('data-focus-key="' + esc(opts.focusKey) + '"');
   if (opts.pressed !== undefined) attrs.push('aria-pressed="' + (opts.pressed ? "true" : "false") + '"');
-  return '<button type="button" class="' + cls + '" ' + attrs.join(" ") +
-    ' onclick="' + onclick + '" title="' + esc(tip || "") + '">' + inner + "</button>";
+  return '<button type="button" class="' + esc(cls) + '" ' + attrs.join(" ") +
+    ' title="' + esc(tip || "") + '">' + inner + "</button>";
 }
 
 function renderObjects() {
@@ -853,7 +862,7 @@ function renderObjects() {
             : '<span class="pick-state pick-state-run">运行中</span>') + "</span>" +
     '<span class="pick-meta">点此关闭代理</span>' +
     '<span class="pick-foot">停内核与 TUN，系统代理还原</span>',
-    "pick-card obj-off" + (offOn ? " is-on" : ""), "turnOffProxy()",
+    "pick-card obj-off" + (offOn ? " is-on" : ""), "turn-off-proxy",
     "关闭代理：停掉内核与 TUN，并把系统代理还原成你原来的设置",
     { merge: true, focusKey: "obj:off", pressed: offOn });
 
@@ -880,7 +889,7 @@ function renderObjects() {
         state + isPend + "</span>" +
         '<span class="pick-meta">' + esc(meta) + "</span>" +
         '<span class="pick-foot">' + esc(foot) + "</span>",
-        "pick-card obj-tun" + (on ? " is-on" : ""), "tunCardFlow()",
+        "pick-card obj-tun" + (on ? " is-on" : ""), "tun-card",
         x.desc || "TUN 全局接管：先预检并确认，再接管整台机器的流量",
         { lock: "tun objects", focusKey: "obj:tun", pressed: on });
     }
@@ -892,20 +901,20 @@ function renderObjects() {
       '<span class="pick-top"><span class="pick-name">' + esc(name) + "</span>" + state + isPend + "</span>" +
       '<span class="pick-meta">' + esc("浏览器 · " + meta) + "</span>" +
       '<span class="pick-foot">' + esc(foot) + "</span>",
-      "pick-card" + (on ? " is-on" : ""), "toggleObjectCard('" + esc(x.id) + "')",
+      "pick-card" + (on ? " is-on" : ""), "toggle-object",
       "点此代理/取消代理这个浏览器（可多选）",
-      { merge: true, focusKey: "obj:" + x.id, pressed: on }) +
+      { id: x.id, merge: true, focusKey: "obj:" + x.id, pressed: on }) +
       '<div class="obj-actions">' +
       '<button type="button" class="mini-btn" data-lock="objects" data-focus-key="obj-edit:' + esc(x.id) +
-      '" onclick="editObject(\'' + esc(x.id) + '\')">编辑</button>' +
+      '" data-action="edit-object" data-id="' + esc(x.id) + '">编辑</button>' +
       '<button type="button" class="mini-btn mini-danger" data-lock="objects" data-focus-key="obj-del:' + esc(x.id) +
-      '" onclick="deleteObject(\'' + esc(x.id) + '\')">删除</button>' +
+      '" data-action="delete-object" data-id="' + esc(x.id) + '">删除</button>' +
       "</div></div>";
   }).join("");
   const addCard = objCellButton(
     '<span class="pick-top"><span class="pick-name">＋ 新建代理对象</span></span>' +
     '<span class="pick-meta">点击开始配置</span>',
-    "pick-card obj-add", "openNewObject()", "新建一个只代理某个浏览器的对象",
+    "pick-card obj-add", "open-new-object", "新建一个只代理某个浏览器的对象",
     { focusKey: "obj:add" });
   const sig = JSON.stringify([Array.from(want).sort(), Array.from(active).sort(),
     items.map(x => [x.id, x.running, x.pid, x.tun_state, x.elevated, x.exists, x.last_error]),
@@ -1201,8 +1210,10 @@ function renderKernelUpdates() {
         "<td>" + esc(w.target_file) + "</td>" +
         '<td title="' + esc(tip) + '">' + badge(esc(st), kind) + "</td>" +
         '<td class="ops-cell">' +
-          '<button type="button" class="mini-btn" data-lock="kernel" onclick="updTest(\'' + esc(w.template_id) + '\',' + w.slot + ')">测试</button>' +
-          '<button type="button" class="mini-btn mini-primary" data-lock="kernel" onclick="updPrepare(\'' + esc(w.template_id) + '\',' + w.slot + ',\'' + esc(k.id) + '\')">拉取</button>' +
+          '<button type="button" class="mini-btn" data-lock="kernel" data-action="upd-test" data-template-id="' +
+            esc(w.template_id) + '" data-slot="' + esc(w.slot) + '">测试</button>' +
+          '<button type="button" class="mini-btn mini-primary" data-lock="kernel" data-action="upd-prepare" data-template-id="' +
+            esc(w.template_id) + '" data-slot="' + esc(w.slot) + '" data-kernel-id="' + esc(k.id) + '">拉取</button>' +
         "</td></tr>";
     }
   }
@@ -1514,9 +1525,8 @@ function nodeRow(n, cur) {
   const remark = esc(n.remark || n.tag);
   const isCur = !!(cur && n.tag === cur);
   return '<tr data-tag="' + esc(n.tag) + '">' +
-    '<td><input type="checkbox" data-lock="nodes" data-focus-key="node-en:' + esc(n.tag) + '" ' +
-      (n.enabled ? "checked" : "") +
-      ' onchange="saveNode(\'' + esc(n.tag) + '\',{enabled:this.checked},this)"></td>' +
+    '<td><input type="checkbox" data-lock="nodes" data-node-toggle="1" data-focus-key="node-en:' + esc(n.tag) + '" ' +
+      'data-tag="' + esc(n.tag) + '" ' + (n.enabled ? "checked" : "") + "></td>" +
     '<td title="' + remark + '">' + remark + "</td>" +
     "<td>" + esc(n.type) + "</td>" +
     "<td>" + esc((n.server || "") + ":" + (n.port == null ? "" : n.port)) + "</td>" +
@@ -1526,9 +1536,9 @@ function nodeRow(n, cur) {
     '<td class="cur-cell">' + (isCur ? badge("当前", "badge-ok") : "") + "</td>" +
     '<td class="ops-cell">' +
       '<button type="button" class="mini-btn" data-lock="nodes" data-focus-key="node-use:' + esc(n.tag) +
-      '" onclick="useNode(\'' + esc(n.tag) + '\')">使用</button>' +
+      '" data-action="node-use" data-tag="' + esc(n.tag) + '">使用</button>' +
       '<button type="button" class="mini-btn mini-danger" data-lock="nodes" data-focus-key="node-del:' + esc(n.tag) +
-      '" onclick="delNode(\'' + esc(n.tag) + '\')">删除</button></td></tr>';
+      '" data-action="node-del" data-tag="' + esc(n.tag) + '">删除</button></td></tr>';
 }
 function renderNodesMeta(r) {
   const m = (r && r.meta) || {}, all = (r && r.nodes) || [];
@@ -1636,8 +1646,13 @@ async function refreshNodesLight() {
   renderNodesRaw(r);
   const t = document.getElementById("tbl-nodes");
   if (!t) return;
+  const rows = t.querySelectorAll("tr[data-tag]");
   (r.nodes || []).forEach(n => {
-    const tr = t.querySelector('tr[data-tag="' + String(n.tag || "").replace(/"/g, "") + '"]');
+    const tag = String(n.tag || "");
+    let tr = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute && rows[i].getAttribute("data-tag") === tag) { tr = rows[i]; break; }
+    }
     if (!tr) return;
     const cell = tr.querySelector(".delay-cell");
     if (cell) cell.innerHTML = nodeDelayCell(n.delay_ms);
@@ -1797,6 +1812,47 @@ function onViewChange(view) {
     NODES_OPEN = false;
   }
   if (view === "logs") logAutoOn(); else logAutoOff();
+}
+/* 动态生成的按钮/行/节点统一走 data-* + 事件委托，不把对象 ID、节点 tag 等拼进内联 JS。 */
+function delegatedAction(target) {
+  let el = target;
+  while (el && el !== document) {
+    if (el.getAttribute && el.getAttribute("data-action")) return el;
+    el = el.parentElement;
+  }
+  return null;
+}
+function handleDelegatedClick(ev) {
+  const el = delegatedAction(ev && ev.target);
+  if (!el || el.disabled) return;
+  const act = el.getAttribute("data-action") || "";
+  const id = el.getAttribute("data-id") || "";
+  const tag = el.getAttribute("data-tag") || "";
+  if (act === "select-kernel") return selectKernel(id);
+  if (act === "toggle-object") return toggleObjectCard(id);
+  if (act === "edit-object") return editObject(id);
+  if (act === "delete-object") return deleteObject(id);
+  if (act === "turn-off-proxy") return turnOffProxy();
+  if (act === "tun-card") return tunCardFlow();
+  if (act === "open-new-object") return openNewObject();
+  if (act === "del-row") return delRow(el.getAttribute("data-group") || "", Number(el.getAttribute("data-index")) || 0);
+  if (act === "show-step") return showStep(Number(el.getAttribute("data-index")) || 0);
+  if (act === "upd-test") return updTest(el.getAttribute("data-template-id") || "",
+                                         Number(el.getAttribute("data-slot")) || 0);
+  if (act === "upd-prepare") return updPrepare(el.getAttribute("data-template-id") || "",
+                                                Number(el.getAttribute("data-slot")) || 0,
+                                                el.getAttribute("data-kernel-id") || "");
+  if (act === "node-use") return useNode(tag);
+  if (act === "node-del") return delNode(tag);
+}
+function handleDelegatedChange(ev) {
+  const el = ev && ev.target;
+  if (!el || !el.getAttribute || el.getAttribute("data-node-toggle") !== "1") return;
+  saveNode(el.getAttribute("data-tag") || "", { enabled: !!el.checked }, el);
+}
+if (document.addEventListener) {
+  document.addEventListener("click", handleDelegatedClick);
+  document.addEventListener("change", handleDelegatedChange);
 }
 document.addEventListener("viewchange", function (e) { onViewChange((e.detail || {}).view); });
 window.addEventListener("popstate", function () {

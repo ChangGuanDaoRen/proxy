@@ -9,6 +9,7 @@ core.py 与 tun/manager.py 都通过这里查询进程，保证「存活/已退�
 from __future__ import annotations
 
 import ctypes
+import os
 from ctypes import wintypes
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -23,6 +24,8 @@ ERROR_INVALID_PARAMETER = 87
 STATUS_RUNNING = "running"
 STATUS_EXITED = "exited"
 STATUS_UNKNOWN = "unknown"
+STATUS_IDENTITY_MISMATCH = "identity_mismatch"
+STATUS_UNVERIFIED = "unverified"
 
 
 def _get_last_error():
@@ -61,6 +64,82 @@ def _k32():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _configure_prototypes(k32)
     return k32
+
+
+def _same_path(a, b):
+    try:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    except Exception:
+        return False
+
+
+def verify_identity(info, expect_exe=None, expect_created=None, *, require_exe=True,
+                    require_created=True, path_equal=None):
+    """把 query_process() 的结果与启动记录里的 EXE / 创建时间核对。
+
+    返回 dict：
+      status: running / exited / unknown / identity_mismatch / unverified
+      alive: 仅当 status == running 且身份完整匹配时为 True
+      matches: 身份是否确认匹配（exited 时为 True，表示原进程已退出）
+      identity: exited / ok / unknown / unverified / identity_mismatch
+      detail / error: 可读说明
+    """
+    info = info if isinstance(info, dict) else {}
+    st = info.get("status") or STATUS_UNKNOWN
+    out = {"status": st, "alive": False, "matches": False,
+           "identity": st, "detail": "", "error": info.get("error") or ""}
+    if st == STATUS_EXITED:
+        out.update(status=STATUS_EXITED, alive=False, matches=True, identity="exited")
+        return out
+    if st != STATUS_RUNNING:
+        out.update(status=STATUS_UNKNOWN, alive=False, identity="unknown",
+                   error=info.get("error") or "无法确认进程状态")
+        return out
+    if require_exe:
+        cur_exe = info.get("exe")
+        if not expect_exe:
+            out.update(status=STATUS_UNVERIFIED, alive=False, identity="unverified",
+                       detail="启动记录缺少 EXE 路径，无法确认进程身份")
+            return out
+        if not cur_exe:
+            detail = "读不到进程 EXE 路径"
+            if info.get("exe_error"):
+                detail += f"：{info.get('exe_error')}"
+            out.update(status=STATUS_UNVERIFIED, alive=False, identity="unverified",
+                       detail=detail)
+            return out
+        eq = path_equal(cur_exe, expect_exe) if path_equal else _same_path(cur_exe, expect_exe)
+        if not eq:
+            out.update(status=STATUS_IDENTITY_MISMATCH, alive=False, matches=False,
+                       identity="identity_mismatch",
+                       detail=f"PID 已属于其他程序（实际 {cur_exe}，启动记录 {expect_exe}；PID 可能已被复用）")
+            return out
+    if require_created:
+        cur_created = info.get("created")
+        if expect_created is None:
+            out.update(status=STATUS_UNVERIFIED, alive=False, identity="unverified",
+                       detail="启动记录缺少进程创建时间，无法确认身份（旧状态请人工核对）")
+            return out
+        if cur_created is None:
+            detail = "读不到进程创建时间"
+            if info.get("created_error"):
+                detail += f"：{info.get('created_error')}"
+            out.update(status=STATUS_UNVERIFIED, alive=False, identity="unverified",
+                       detail=detail)
+            return out
+        try:
+            same_created = int(cur_created) == int(expect_created)
+        except (TypeError, ValueError):
+            out.update(status=STATUS_UNVERIFIED, alive=False, identity="unverified",
+                       detail="进程创建时间格式非法，无法确认身份")
+            return out
+        if not same_created:
+            out.update(status=STATUS_IDENTITY_MISMATCH, alive=False, matches=False,
+                       identity="identity_mismatch",
+                       detail="进程创建时间与启动记录不符（PID 已被同 EXE 或其他进程复用）")
+            return out
+    out.update(status=STATUS_RUNNING, alive=True, matches=True, identity="ok")
+    return out
 
 
 def query_process(pid):

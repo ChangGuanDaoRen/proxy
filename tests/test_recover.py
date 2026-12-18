@@ -153,6 +153,9 @@ class TestRestartLogic(RecoverCase):
         with mock.patch.object(recover, "port_open", return_value=True), \
                 mock.patch.object(recover, "_panel_pid", return_value=4321), \
                 mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                mock.patch.object(recover, "_panel_identity",
+                                  return_value=({"pid": 4321, "exe": sys.executable,
+                                                 "created": 111}, "")), \
                 mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
                 mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
                 mock.patch.object(recover, "action", side_effect=fake_action), \
@@ -182,18 +185,58 @@ class TestRestartLogic(RecoverCase):
             ok2, detail2 = recover._wait_new_panel(1234, timeout=1.0)
         self.assertTrue(ok2, detail2)
 
-    def test_is_our_panel_requires_matching_commandline(self):
-        with mock.patch.object(recover, "_proc_cmdline",
-                               return_value=f'"{sys.executable}" "{self.tmp / "server.py"}"'):
+    def _panel_ident(self, exe=None, created=111, status="running"):
+        return {"status": status, "alive": status == "running",
+                "exe": exe if exe is not None else sys.executable,
+                "created": created, "winerror": 0, "error": ""}
+
+    def test_is_our_panel_requires_identity_exe_created_and_commandline(self):
+        ident = self._panel_ident()
+        with mock.patch.object(recover, "query_process", return_value=ident), \
+                mock.patch.object(recover, "_proc_cmdline",
+                                  return_value=f'"{sys.executable}" "{self.tmp / "server.py"}"'):
             ok, _ = recover._is_our_panel(1234)
         self.assertTrue(ok)
-        with mock.patch.object(recover, "_proc_cmdline",
-                               return_value='"C:\\other\\server.py"'):
+        with mock.patch.object(recover, "query_process", return_value=ident), \
+                mock.patch.object(recover, "_proc_cmdline",
+                                  return_value='"C:\\other\\server.py"'):
             ok2, why = recover._is_our_panel(1234)
         self.assertFalse(ok2)
         self.assertIn("不是本项目", why)
-        with mock.patch.object(recover, "_proc_cmdline", return_value=""):
+        with mock.patch.object(recover, "query_process", return_value=ident), \
+                mock.patch.object(recover, "_proc_cmdline", return_value=""):
             self.assertFalse(recover._is_our_panel(1234)[0])
+        # PID 被非 Python 进程复用 / 创建时间不可读 / 状态未知都不得认成面板
+        for bad in (
+            self._panel_ident(exe=r"C:\Windows\System32\notepad.exe"),
+            self._panel_ident(created=None),
+            self._panel_ident(status="unknown"),
+            self._panel_ident(status="exited"),
+        ):
+            with mock.patch.object(recover, "query_process", return_value=bad), \
+                    mock.patch.object(recover, "_proc_cmdline",
+                                      return_value=f'"{sys.executable}" "{self.tmp / "server.py"}"'):
+                self.assertFalse(recover._is_our_panel(1234)[0], bad)
+        # expected 快照不一致（EXE 或创建时间变化）必须拒绝
+        with mock.patch.object(recover, "query_process", return_value=ident), \
+                mock.patch.object(recover, "_proc_cmdline",
+                                  return_value=f'"{sys.executable}" "{self.tmp / "server.py"}"'):
+            self.assertFalse(recover._is_our_panel(
+                1234, expected={"exe": sys.executable, "created": 222})[0])
+            self.assertFalse(recover._is_our_panel(
+                1234, expected={"exe": r"C:\other\pythonw.exe", "created": 111})[0])
+
+    def test_pid_alive_uses_exact_proc_identity(self):
+        with mock.patch.object(recover, "query_process",
+                               return_value={"status": "exited"}) as q:
+            self.assertFalse(recover._pid_alive(123))
+        q.assert_called_once_with(123)
+        with mock.patch.object(recover, "query_process",
+                               return_value={"status": "running"}):
+            self.assertTrue(recover._pid_alive(1234))
+        with mock.patch.object(recover, "query_process",
+                               return_value={"status": "unknown", "error": "ACCESS_DENIED"}):
+            self.assertTrue(recover._pid_alive(1234), "状态未知保守当作存活")
 
 
 class TestSourceMtime(RecoverCase):
@@ -698,7 +741,8 @@ class TestOldPanelRestartSafety(RecoverCase):
         self.assertIn("状态确认失败", txt)
         self.assertIn("状态接口超时", txt)
 
-    def _normal_restart(self, new_listener_pid=5555, health=(True, "ok"), wait_timeout=40):
+    def _normal_restart(self, new_listener_pid=5555, health=(True, "ok"), wait_timeout=40,
+                        recheck_fail=False):
         self.write_full_config(tun_enabled=True)
         orig_wait_new_panel = recover._wait_new_panel
         state = {"old_alive": True, "old_listening": True, "new_ready": False}
@@ -760,11 +804,20 @@ class TestOldPanelRestartSafety(RecoverCase):
             return 4321
 
         import nodes as nodes_mod
+        panel_checks = {"n": 0}
+        def fake_is_our_panel(pid, expected=None):
+            panel_checks["n"] += 1
+            if recheck_fail and panel_checks["n"] >= 2:
+                return False, "命令行已变（模拟 PID 被复用）"
+            return True, "server.py"
         with mock.patch.object(recover, "port_open", side_effect=fake_port_open), \
                 mock.patch.object(recover, "_wait_new_panel",
                                   side_effect=lambda pid, timeout=40: orig_wait_new_panel(pid, wait_timeout)), \
                 mock.patch.object(recover, "_panel_pid", side_effect=fake_panel_pid), \
-                mock.patch.object(recover, "_is_our_panel", return_value=(True, "server.py")), \
+                mock.patch.object(recover, "_is_our_panel", side_effect=fake_is_our_panel), \
+                mock.patch.object(recover, "_panel_identity",
+                                  return_value=({"pid": 4321, "exe": sys.executable,
+                                                 "created": 111}, "")), \
                 mock.patch.object(recover, "_proc_start_epoch", return_value=1.0), \
                 mock.patch.object(recover, "_newest_source_mtime", return_value=999999.0), \
                 mock.patch.object(recover, "panel_health", return_value=health), \
@@ -799,6 +852,15 @@ class TestOldPanelRestartSafety(RecoverCase):
         self.assertIn("阶段2 代理内核恢复", txt)
         self.assertIn("阶段3 TUN恢复", txt)
         self.assertIn("阶段5 节点池维护", txt)
+
+    def test_taskkill_rechecks_panel_identity_before_kill(self):
+        rc, actions, _calls, spawns, taskkills, txt, _kw = self._normal_restart(
+            recheck_fail=True)
+        self.assertEqual(rc, 13)
+        self.assertEqual(taskkills, [], "taskkill 前身份复核失败不得杀进程")
+        self.assertEqual(spawns, [], "不得启动第二个面板")
+        self.assertIn("身份复核失败", txt)
+        self.assertIn("命令行已变", txt)
 
     def test_restart_new_panel_pid_mismatch_aborts_before_phase2(self):
         rc, actions, _calls, spawns, taskkills, txt, _kw = self._normal_restart(

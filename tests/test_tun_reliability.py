@@ -696,6 +696,32 @@ class TestStopGuard(CoreHarness):
         self.assertTrue(ts.called)                                 # 看门狗触发 → 关 TUN
 
 
+    def test_outlet_guard_treats_reused_kernel_pid_as_dead(self):
+        c = self.make()
+        c.tun = mock.Mock()
+        c.tun.status.return_value = {"state": "running", "pid": 4242,
+                                     "outlet": {"type": "socks", "port": 17890},
+                                     "warnings": []}
+        c.tun.st = {"state": "running", "pid": 4242}
+        c.st.update({"kernel_pid": 4321, "kernel_exe": r"C:\fake\sing-box.exe",
+                     "kernel_created": 111, "kernel_preset": "singbox"})
+        ident = {"status": "running", "alive": True,
+                 "exe": r"C:\Windows\System32\notepad.exe", "created": 111,
+                 "winerror": 0, "error": ""}
+        c._adapter = lambda *a, **k: None
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.Core, "port_open", staticmethod(lambda port, timeout=0.5: False)), \
+                mock.patch.object(core.Core, "tun_stop", return_value={"ok": True}) as ts, \
+                mock.patch.object(core.Core, "tun_rule_set", return_value={"rules": [], "warnings": []}):
+            st = c.tun_status(force=True)
+            self.assertFalse(st["outlet_health"]["kernel_alive"])
+            self.assertEqual(st["state"], "degraded")
+            c.tun_outlet_guard()
+            import time as _t
+            _t.sleep(0.2)
+        self.assertTrue(ts.called)
+
+
 class TestCoreStopTransactions(CoreHarness):
     """Core.stop 事务：任何关键步骤失败都不能继续破坏后续依赖，也不能谎报已停止。"""
 
@@ -829,6 +855,77 @@ class TestCoreStopTransactions(CoreHarness):
         self.assertEqual(r["stage"], "kernel")
         self.assertEqual(c.st.get("kernel_pid"), 4321)
         self.assertFalse(c.st.get("clean_exit"))
+
+    def test_stop_success_closes_log_handle_and_failure_keeps_it(self):
+        class Handle:
+            closed = False
+            def close(self):
+                self.closed = True
+        c = self.make()
+        self._prep(c)
+        h = Handle()
+        c._log_handle = h
+        with mock.patch.object(core, "proc_identity",
+                               return_value=self._ident(self.KEXE, "running", 111)), \
+                mock.patch.object(core.subprocess, "run",
+                                  return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")), \
+                mock.patch.object(core.time, "sleep", return_value=None):
+            r = self._real_stop(c)
+        self.assertFalse(r["ok"])
+        self.assertFalse(h.closed, "内核仍未确认退出时不能提前关闭它的日志句柄")
+
+        c2 = self.make()
+        self._prep(c2)
+        h2 = Handle()
+        c2._log_handle = h2
+        alive = {"kernel": True}
+        def ident(pid):
+            return self._ident(self.KEXE, "running" if alive["kernel"] else "exited", 111)
+        def fake_run(cmd, **kw):
+            alive["kernel"] = False
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        with mock.patch.object(core, "proc_identity", side_effect=ident), \
+                mock.patch.object(core.subprocess, "run", side_effect=fake_run):
+            r2 = self._real_stop(c2)
+        self.assertTrue(r2["ok"], r2.get("error"))
+        self.assertTrue(h2.closed, "内核正常停止后必须关闭日志句柄")
+
+    def test_start_popen_failure_and_immediate_exit_close_log_handle(self):
+        import builtins
+        real_open = builtins.open
+        handles = []
+
+        def tracking_open(file, mode="r", *a, **kw):
+            h = real_open(file, mode, *a, **kw)
+            if str(file) == str(core.KERNEL_LOG):
+                handles.append(h)
+            return h
+
+        c = self.make()
+        c._make_port_copy = lambda preset, port: (str(core.RUN / "run-log.json"), [], "")
+        (core.RUN / "run-log.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(builtins, "open", side_effect=tracking_open), \
+                mock.patch.object(core.Core, "port_open", staticmethod(lambda *a, **k: False)), \
+                mock.patch.object(core.subprocess, "Popen", side_effect=OSError("boom")):
+            r = self._real_start(c, "singbox", apply_scope=False)
+        self.assertFalse(r["ok"])
+        self.assertTrue(handles and handles[-1].closed, "Popen 失败必须关闭日志句柄")
+        self.assertIsNone(c._log_handle)
+
+        handles.clear()
+        class _P:
+            pid = 8802
+        with mock.patch.object(builtins, "open", side_effect=tracking_open), \
+                mock.patch.object(core.Core, "port_open", staticmethod(lambda *a, **k: False)), \
+                mock.patch.object(core.subprocess, "Popen", return_value=_P()), \
+                mock.patch.object(core, "proc_identity",
+                                  return_value=self._ident("", "exited", None)), \
+                mock.patch.object(core, "_job_assign", return_value=False):
+            r2 = self._real_start(c, "singbox", apply_scope=False)
+        self.assertFalse(r2["ok"])
+        self.assertIn("立即退出", r2.get("error", ""))
+        self.assertTrue(handles and handles[-1].closed, "进程启动后立即退出必须关闭日志句柄")
+        self.assertIsNone(c._log_handle)
 
     def test_stop_success_clears_records_and_deletes_copy(self):
         c = self.make()

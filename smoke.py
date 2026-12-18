@@ -22,7 +22,7 @@ import sys
 import urllib.request
 from pathlib import Path
 from lib.spawn import hidden_flags  # noqa: E402
-from lib.procid import query_process, STATUS_RUNNING  # noqa: E402
+from lib.procid import query_process, verify_identity, STATUS_RUNNING  # noqa: E402
 
 def _configure_stdio():
     """控制台编码可能不是 UTF-8（如英文 Windows cp1252）：不要因为打印中文而崩。"""
@@ -173,9 +173,16 @@ def main() -> int:
             pid = st.get("kernel_pid")
             if pid:
                 info = query_process(pid)
-                alive = info.get("status") == STATUS_RUNNING
-                ok(alive, f"state.kernel_pid={pid} 对应进程存活",
-                   f"status={info.get('status')} error={info.get('error') or ''}")
+                exe, created = st.get("kernel_exe"), st.get("kernel_created")
+                if exe and created is not None:
+                    res = verify_identity(info, exe, created)
+                    alive = res.get("status") == STATUS_RUNNING
+                    detail = res.get("detail") or res.get("error") or ""
+                else:
+                    alive = info.get("status") == STATUS_RUNNING
+                    detail = "历史 state 缺少 kernel_exe/kernel_created，无法核对身份"
+                ok(alive, f"state.kernel_pid={pid} 对应进程存活且身份匹配",
+                   f"status={info.get('status')} error={info.get('error') or ''} {detail}".strip())
             else:
                 ok(True, "state.kernel_pid为空（内核未启动，正常）")
             if "system_proxy_modified" not in st:

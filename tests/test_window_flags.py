@@ -158,8 +158,11 @@ class TestRecoverHiddenFlags(unittest.TestCase):
         self._assert_run_hidden(lambda: recover._proc_start_epoch(1234),
                                 stdout="116444736000000000\n")
 
-    def test_pid_alive_tasklist_hides_window(self):
-        self._assert_run_hidden(lambda: recover._pid_alive(1234), out_bytes=b"")
+    def test_pid_alive_uses_exact_proc_identity(self):
+        with mock.patch.object(recover, "query_process",
+                               return_value={"status": "exited"}) as q:
+            self.assertFalse(recover._pid_alive(1234))
+        q.assert_called_once_with(1234)
 
     def test_proc_cmdline_powershell_hides_window(self):
         self._assert_run_hidden(lambda: recover._proc_cmdline(1234), stdout="")

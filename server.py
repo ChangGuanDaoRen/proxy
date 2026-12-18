@@ -9,6 +9,8 @@ import hmac
 import ipaddress
 import json
 import mimetypes
+import os
+import re
 import socket
 import sys
 import threading
@@ -17,17 +19,81 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - 非 Windows
+    msvcrt = None
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - 非 POSIX
+    fcntl = None
+
 import core
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
 MAX_BODY = 2 * 1024 * 1024
-C = core.Core()
-# 默认全部使用go自带配置：缺生效副本时自动从kernels\ 原件补齐，不需要用户填路径模板。
-try:
-    C.local_ensure()
-except Exception:
-    pass
+# 导入阶段只读配置/状态，不在端口绑定前迁移配置、拉起内核或恢复 TUN；
+# main() 拿到单实例锁并成功 bind 后再调用 C.startup()。
+C = core.Core(defer_startup=True)
+
+
+class PanelHTTPServer(ThreadingHTTPServer):
+    """禁用地址复用，避免 Windows 上同端口重复绑定；daemon 线程随进程退出。"""
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+def _instance_lock_path():
+    return Path(getattr(core, "RUNTIME", HERE / "runtime")) / ".panel.lock"
+
+
+class _InstanceLock:
+    """轻量单实例文件锁：拿不到锁说明已有面板在控制同一份 runtime。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.fh = None
+
+    def acquire(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.fh = open(self.path, "a+b")
+            if msvcrt is not None:
+                self.fh.seek(0)
+                if os.fstat(self.fh.fileno()).st_size == 0:
+                    self.fh.write(b"0")
+                    self.fh.flush()
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:  # pragma: no cover - 非 Windows
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except Exception:
+            try:
+                if self.fh is not None:
+                    self.fh.close()
+            except Exception:
+                pass
+            self.fh = None
+            return False
+
+    def release(self):
+        fh, self.fh = self.fh, None
+        if fh is None:
+            return
+        try:
+            if msvcrt is not None:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:  # pragma: no cover
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            fh.close()
+        except Exception:
+            pass
 
 
 def public_config(cfg):
@@ -129,21 +195,128 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _host_ok(self):
-        """按真实 socket 对端地址判断来源，不信任客户端提供的 Host 头。"""
-        svc = C.config.get("service") or {}
-        if svc.get("allow_lan"):
+    def _header_values(self, name):
+        """取某个请求头的全部值（兼容测试里用普通 dict 充当 headers 的情况）。"""
+        h = self.headers
+        try:
+            if hasattr(h, "get_all"):
+                vals = h.get_all(name)
+                return [str(x) for x in (vals or [])]
+        except Exception:
+            pass
+        try:
+            keys = [name] if name in h else []
+            if not keys:
+                keys = [k for k in h.keys() if str(k).lower() == name.lower()]
+            return [str(h[k]) for k in keys]
+        except Exception:
+            return []
+
+    def _listen_port(self):
+        """当前服务实际监听的端口：优先真实 socket，其次配置值。"""
+        srv = getattr(self, "server", None)
+        try:
+            addr = getattr(srv, "server_address", None)
+            if addr and len(addr) >= 2:
+                p = int(addr[1])
+                if 1 <= p <= 65535:
+                    return p
+        except Exception:
+            pass
+        try:
+            return int((C.config.get("service") or {}).get("port") or 0)
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _parse_host_port(raw, default_port=None):
+        """严格解析 Host / Origin 的 host[:port]；非法格式返回 None。"""
+        s = str(raw or "").strip()
+        if not s or len(s) > 255:
+            return None
+        if any(ch in s for ch in "\r\n\t /\\@?#"):
+            return None
+        if s.startswith("["):
+            end = s.find("]")
+            if end <= 1:
+                return None
+            host = s[1:end].lower()
+            rest = s[end + 1:]
+            if rest == "":
+                port = default_port
+            elif rest.startswith(":") and rest[1:].isdigit():
+                port = int(rest[1:])
+            else:
+                return None
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                return None
+            if ip.version != 6:
+                return None
+        else:
+            if s.count(":") > 1:
+                return None
+            if ":" in s:
+                host, p = s.rsplit(":", 1)
+                if not p.isdigit():
+                    return None
+                port = int(p)
+            else:
+                host, port = s, default_port
+            host = host.lower().rstrip(".")
+            if not host or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host):
+                return None
+            if ".." in host or ".-" in host or "-." in host:
+                return None
+        if port is None or not (1 <= int(port) <= 65535):
+            return None
+        return host, int(port)
+
+    @staticmethod
+    def _is_loopback_host(host):
+        if str(host).lower() == "localhost":
             return True
         try:
-            peer = str(self.client_address[0])
-        except Exception:
-            return False
-        if peer.startswith("::ffff:"):
-            peer = peer[7:]
-        try:
-            return ipaddress.ip_address(peer).is_loopback
+            ip = ipaddress.ip_address(str(host))
+            if ip.version == 6 and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            return bool(ip.is_loopback)
         except ValueError:
             return False
+
+    def _host_ok(self):
+        """校验 TCP 对端 + HTTP Host/端口。
+
+        本机模式必须同时满足：对端是回环、Host 是 localhost/回环 IP、端口等于实际监听端口。
+        allow_lan 模式保留局域网访问，但仍校验 Host 格式与端口，认证由 _auth_ok 强制。
+        """
+        svc = C.config.get("service") or {}
+        allow_lan = bool(svc.get("allow_lan"))
+        if not allow_lan:
+            try:
+                peer = str(self.client_address[0])
+            except Exception:
+                return False
+            if peer.startswith("::ffff:"):
+                peer = peer[7:]
+            try:
+                if not ipaddress.ip_address(peer).is_loopback:
+                    return False
+            except ValueError:
+                return False
+        hosts = self._header_values("Host")
+        if len(hosts) != 1:
+            return False
+        parsed = self._parse_host_port(hosts[0])
+        if parsed is None:
+            return False
+        host, port = parsed
+        if port != self._listen_port():
+            return False
+        if allow_lan:
+            return True
+        return self._is_loopback_host(host)
 
     def _auth_ok(self):
         svc = C.config.get("service") or {}
@@ -155,16 +328,82 @@ class Handler(BaseHTTPRequestHandler):
         got = str(self.headers.get("Authorization", ""))
         return hmac.compare_digest(got, "Bearer " + token)
 
-    def _guard(self):
+    def _origin_ok(self):
+        """校验状态修改请求的 Origin；没有 Origin 的本地非浏览器客户端放行。
+
+        浏览器跨站 POST/PUT 会带 Origin（或 Sec-Fetch-Site），必须与当前 Host/端口同源；
+        recover.py 等本地 Python 客户端不带 Origin，继续允许，但 Host/端口/认证仍然严格校验。
+        """
+        origins = self._header_values("Origin")
+        if not origins:
+            return True
+        if len(origins) != 1:
+            return False
+        raw = origins[0].strip()
+        if not raw or raw.lower() == "null":
+            return False
+        try:
+            u = urllib.parse.urlsplit(raw)
+        except Exception:
+            return False
+        if u.scheme not in ("http", "https") or not u.netloc:
+            return False
+        if u.username is not None or u.password is not None:
+            return False
+        if u.path not in ("", "/") or u.query or u.fragment:
+            return False
+        try:
+            host = (u.hostname or "").lower().rstrip(".")
+            port = int(u.port) if u.port is not None else (443 if u.scheme == "https" else 80)
+        except ValueError:
+            return False
+        hosts = self._header_values("Host")
+        if len(hosts) != 1:
+            return False
+        req = self._parse_host_port(hosts[0])
+        if req is None:
+            return False
+        req_host, req_port = req
+        if port != req_port or host != req_host:
+            return False
+        if not bool((C.config.get("service") or {}).get("allow_lan")):
+            return self._is_loopback_host(host)
+        return True
+
+    def _sec_fetch_ok(self):
+        vals = self._header_values("Sec-Fetch-Site")
+        if not vals:
+            return True
+        if len(vals) != 1:
+            return False
+        return vals[0].strip().lower() == "same-origin"
+
+    def _json_content_type_ok(self):
+        vals = self._header_values("Content-Type")
+        if len(vals) != 1:
+            return False
+        media = vals[0].split(";", 1)[0].strip().lower()
+        return media == "application/json"
+
+    def _guard(self, state_changing=False):
         if not self._host_ok():
-            self._send(403, {"ok": False, "error": "Host不在允许范围（默认仅本机访问）"})
+            self._send(403, {"ok": False, "error": "Host/端口不在允许范围（默认仅本机访问）"})
             return False
         if not self._auth_ok():
             self._send(401, {"ok": False, "error": "需要面板认证令牌"})
             return False
+        if state_changing:
+            if not self._origin_ok():
+                self._send(403, {"ok": False, "error": "Origin 与当前面板来源不一致"})
+                return False
+            if not self._sec_fetch_ok():
+                self._send(403, {"ok": False, "error": "拒绝跨站状态修改请求"})
+                return False
         return True
 
     def _body(self):
+        if not self._json_content_type_ok():
+            return None
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -244,22 +483,26 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
-        if not self._guard():
+        if not self._guard(state_changing=True):
             return
         path = urllib.parse.urlparse(self.path).path
         if path != "/api/action":
             return self._send(404, {"ok": False, "error": "not found"})
+        if not self._json_content_type_ok():
+            return self._send(415, {"ok": False, "error": "Content-Type 必须是 application/json"})
         body = self._body()
         if not isinstance(body, dict):
             return self._send(400, {"ok": False, "error": "请求体必须是JSON对象且不超过2 MB"})
         return self._send(200, dispatch(str(body.get("action", "")), body.get("params")))
 
     def do_PUT(self):
-        if not self._guard():
+        if not self._guard(state_changing=True):
             return
         path = urllib.parse.urlparse(self.path).path
         if path != "/api/config":
             return self._send(404, {"ok": False, "error": "not found"})
+        if not self._json_content_type_ok():
+            return self._send(415, {"ok": False, "error": "Content-Type 必须是 application/json"})
         body = self._body()
         if not isinstance(body, dict):
             return self._send(400, {"ok": False, "error": "请求体必须是JSON对象"})
@@ -286,6 +529,15 @@ def _start_watchdog(core_obj):
     return t
 
 
+def _make_server(bind, port):
+    cls = PanelHTTPServer
+    if ":" in str(bind):
+        class _V6Server(PanelHTTPServer):
+            address_family = socket.AF_INET6
+        cls = _V6Server
+    return cls((bind, port), Handler)
+
+
 def main():
     svc = C.config["service"]
     if svc.get("allow_lan"):
@@ -296,12 +548,9 @@ def main():
             print("allow_lan=false 但 service.bind 不是回环地址，已强制绑定 127.0.0.1",
                   file=sys.stderr)
             bind = "127.0.0.1"
+    if bind == "localhost":
+        bind = "127.0.0.1"
     port = int(svc["port"])
-    # fail-closed：监听0.0.0.0却不开令牌，等于把面板暴露给整个局域网。
-    if svc.get("allow_lan"):
-        token, created = C.ensure_lan_auth()
-        print(f"open LAN: token auth {'enabled (new token)' if created else 'active'}; "
-              f"requests need Authorization: Bearer {token}")
     # 可选 --port N：只覆盖本次绑定的端口（验收时在8802起临时实例，不动config.json）
     argv = sys.argv[1:]
     if "--port" in argv:
@@ -314,36 +563,56 @@ def main():
         except ValueError:
             print("--port需要整数端口号", file=sys.stderr)
             return 2
-    # 防重复启动：HTTPServer默认allow_reuse_address，Windows上能在同一端口绑定两次，
-    # 结果就是两个面板各持一份状态、互相覆盖state.json。
-    probe = socket.socket()
-    probe.settimeout(0.6)
-    try:
-        probe.connect(("127.0.0.1" if bind in ("0.0.0.0", "127.0.0.1") else bind, port))
-        print(f"端口 {port} 已被占用，可能已有一个面板在跑；不重复启动。", file=sys.stderr)
+    # 先拿单实例锁：拿不到就直接退出，不初始化 Core 副作用、不改 state/配置、不碰另一个面板的代理链路。
+    lock = _InstanceLock(_instance_lock_path())
+    if not lock.acquire():
+        print("已有另一个面板实例在运行（单实例锁被占用）；不重复启动，也不改动现有代理。",
+              file=sys.stderr)
         return 1
-    except OSError:
-        pass
-    finally:
-        probe.close()
-
-    atexit.register(C.shutdown)
-    _start_watchdog(C)
+    srv = None
     try:
-        srv = ThreadingHTTPServer((bind, port), Handler)
-    except OSError as e:
-        print(f"端口 {port} 无法绑定：{e}", file=sys.stderr)
-        return 1
-    srv.daemon_threads = True
-    print(f"go panel: http://{bind}:{port}  (Ctrl+C停止：还原系统代理 + 代理对象自动切回「关闭」)")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        # 直接 bind（allow_reuse_address=False），消除 probe 与 bind 之间的竞争窗口。
+        try:
+            srv = _make_server(bind, port)
+        except OSError as e:
+            print(f"端口 {port} 无法绑定：{e}", file=sys.stderr)
+            return 1
+        srv.daemon_threads = True
+        startup_attempted = False
+        try:
+            # fail-closed：监听0.0.0.0却不开令牌，等于把面板暴露给整个局域网。
+            if svc.get("allow_lan"):
+                token, created = C.ensure_lan_auth()
+                print(f"open LAN: token auth {'enabled (new token)' if created else 'active'}; "
+                      f"requests need Authorization: Bearer {token}")
+            # 成功绑定后才执行启动副作用，避免第二个实例或绑定失败实例误停现有内核/TUN。
+            startup_attempted = True
+            C.startup()
+            try:
+                # 默认全部使用go自带配置：缺生效副本时自动从kernels\ 原件补齐，不需要用户填路径模板。
+                C.local_ensure()
+            except Exception:
+                pass
+            atexit.register(C.shutdown)
+            _start_watchdog(C)
+            print(f"go panel: http://{bind}:{port}  (Ctrl+C停止：还原系统代理 + 代理对象自动切回「关闭」)")
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        finally:
+            if startup_attempted:
+                C.shutdown()
+            srv.server_close()
+            srv = None
+        return 0
     finally:
-        C.shutdown()
-        srv.server_close()
-    return 0
+        if srv is not None:
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        lock.release()
 
 
 if __name__ == "__main__":

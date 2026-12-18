@@ -246,8 +246,15 @@ class TestFinalPanelStructure(unittest.TestCase):
 
     def test_dynamic_controls_carry_lock_and_aria_state(self):
         node_row = js_function("nodeRow")
-        for token in ('data-lock="nodes"', 'saveNode(', 'delNode(', 'useNode('):
+        for token in ('data-lock="nodes"', 'data-node-toggle="1"',
+                      'data-action="node-use"', 'data-action="node-del"', 'data-tag='):
             self.assertIn(token, node_row, token)
+        self.assertNotIn("onclick=", node_row)
+        self.assertNotIn("onchange=", node_row)
+        # 动态事件统一走 data-* + 事件委托
+        self.assertIn('act === "node-use"', APP)
+        self.assertIn('act === "node-del"', APP)
+        self.assertIn('handleDelegatedChange', APP)
         self.assertIn('aria-pressed="', APP)
         self.assertIn('data-lock="objects"', APP)
         self.assertIn('data-lock-merge="1"', APP)

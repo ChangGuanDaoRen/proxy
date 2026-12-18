@@ -148,7 +148,7 @@ API动作（`POST /api/action`）：
 | `fakeip` | **默认开启**：被代理的域名在DNS层返回假地址（`198.18.0.0/15`，IPv6用`2001:2::/48`），应用连假地址时按真实域名出网，由出口节点解析 | 实测必要性：按本地解析出的IP拨号时，节点会断开（google报SSL EOF），把域名交给节点就正常；关掉后此问题会重现 |
 | `dns_remote_type` | 远端DNS的传输：`tls`（默认，DoT853）、`udp`、`https` | 纯UDP经socks中继时AAAA查询会超时（A正常），DoT两种都正常 |
 | `ipv6` | 是否接管IPv6（**2026-12-14起默认开启**） | 开着时TUN同时挂`172.19.0.1/30`与`fdfe:dcba:9876::1/126`，v6流量也进规则；宿主没有v6出口时，被代理的v6连接会失败，v4不受影响 |
-| `udp` | `auto`或`block` | 出口内核**明确不支持**UDP时（如naiveproxy），本次启用会自动改成`block`并在`warnings`里说明；「未验证」的仍按原值，只提示风险 |
+| `udp` | `auto`或`block` | 出口内核**明确不支持**UDP时（如naiveproxy），本次启用会自动改成`block`并在`warnings`里说明；「未验证」的仍按原值，只提示风险。`block` 只拒绝本来会走 proxy 出口的 UDP：每条 proxy 规则原位置插入同条件 UDP reject 并把该规则收窄为 TCP；direct/block 规则、exclude 防环层与 DNS 劫持保持原优先级，默认 `direct` 时未匹配 UDP 仍直连，默认 `proxy` 时末尾兜底拒绝 |
 | `api_port` | 引擎clash_api端口 | 默认9091；**不要设成9090**（节点池占用） |
 | `default_policy` | 都不命中时怎么办：`proxy`（白名单直连）或 `direct`（黑名单代理） | 本机 2026-12-14 起用 `direct`：默认直连，只有列出的域名走代理；改回 `proxy` 即恢复「国内直连、其余走代理」 |
 | `use_builtin_rules` | 是否用内置域名表与国内网段表 | 关掉后只剩强制排除层 + 你的规则 |
@@ -292,7 +292,7 @@ python -m unittest discover -s tests -v     :: 全部单测（无 sing-box/无 k
 python smoke.py                             :: 冒烟，含「TUN 配置过官方校验」与「网卡残留」检查
 ```
 
-2026-12-18 复核：本机全量 unittest 500 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
+2026-12-18 复核：本机全量 unittest 550 项（含新增的进程身份/复位标准/停止事务/节点池合并与锁/LAN 来源校验/recover 用例）通过，
 `smoke.py` 37 项通过；在剥离 `kernels/`、`runtime/` 的干净工作树上 unittest 亦通过（8 项明确 skip）。
 
 **仍需真机管理员会话逐条验收**：真机建网卡与路由回落、进程身份创建时间真实查询、clash_api 热切换、引擎崩溃检测的完整步骤见第7节。

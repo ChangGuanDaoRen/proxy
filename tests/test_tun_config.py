@@ -234,6 +234,142 @@ class TestStructure(unittest.TestCase):
         self.assertNotIn({"network": ["udp"], "action": "reject"},
                          build({"udp": "auto"})["route"]["rules"])
 
+
+class TestUdpPolicyOrdering(unittest.TestCase):
+    """udp=block 必须在 proxy 规则原位置拒绝 UDP，不能把 UDP 先交给出口。"""
+
+    def setUp(self):
+        self.cfg = build()
+
+    def _cfg(self, default_policy="proxy", udp="block", user_rules=None, udp_capable=None):
+        rs = rules.build_rule_set({
+            "use_builtin_rules": True,
+            "default_policy": default_policy,
+            "rules": user_rules or [],
+        }, outlet_procs=["sing-box.exe"])
+        return rs, cb.build(rs, {"udp": udp, "dns_hijack": True}, OUTLET,
+                            udp_capable=udp_capable)
+
+    @staticmethod
+    def _first(route_rules, pred):
+        for i, r in enumerate(route_rules):
+            if pred(r):
+                return i, r
+        return None, None
+
+    def test_sniff_and_dns_hijack_remain_first(self):
+        _rs, cfg = self._cfg()
+        rr = cfg["route"]["rules"]
+        self.assertEqual(rr[0], {"action": "sniff"})
+        self.assertEqual(rr[1], {"protocol": "dns", "action": "hijack-dns"})
+        self.assertLess(1, self._first(rr, lambda r: r.get("network") == ["udp"]
+                                      and r.get("action") == "reject")[0])
+
+    def test_builtin_force_proxy_domain_udp_is_rejected_before_proxy(self):
+        _rs, cfg = self._cfg()
+        rr = cfg["route"]["rules"]
+        i_rej, rej = self._first(rr, lambda r: r.get("network") == ["udp"]
+                                 and r.get("action") == "reject"
+                                 and "google.com" in (r.get("domain_suffix") or []))
+        i_prox, prox = self._first(rr, lambda r: r.get("action") == "route"
+                                   and r.get("outbound") == "outlet"
+                                   and "google.com" in (r.get("domain_suffix") or []))
+        self.assertIsNotNone(rej)
+        self.assertIsNotNone(prox)
+        self.assertLess(i_rej, i_prox, "UDP reject 必须在同位置 proxy 规则之前")
+        self.assertEqual(prox.get("network"), ["tcp"])
+
+    def test_user_proxy_rule_udp_is_rejected_before_proxy(self):
+        _rs, cfg = self._cfg(user_rules=[{
+            "id": "u-proxy", "action": "proxy", "domain_suffix": ["proxy.example"],
+        }])
+        rr = cfg["route"]["rules"]
+        i_rej, rej = self._first(rr, lambda r: r.get("network") == ["udp"]
+                                 and r.get("action") == "reject"
+                                 and "proxy.example" in (r.get("domain_suffix") or []))
+        i_prox, prox = self._first(rr, lambda r: r.get("action") == "route"
+                                   and r.get("outbound") == "outlet"
+                                   and "proxy.example" in (r.get("domain_suffix") or []))
+        self.assertIsNotNone(rej)
+        self.assertIsNotNone(prox)
+        self.assertLess(i_rej, i_prox)
+        self.assertEqual(prox.get("network"), ["tcp"])
+
+    def test_user_direct_udp_rule_is_not_rejected(self):
+        _rs, cfg = self._cfg(user_rules=[{
+            "id": "u-direct-udp", "action": "direct", "network": ["udp"],
+            "domain_suffix": ["direct-udp.example"],
+        }])
+        rr = cfg["route"]["rules"]
+        i_dir, direct = self._first(rr, lambda r: r.get("outbound") == "direct"
+                                    and "direct-udp.example" in (r.get("domain_suffix") or []))
+        self.assertIsNotNone(direct)
+        self.assertEqual(direct.get("network"), ["udp"])
+        i_rej, _ = self._first(rr, lambda r: r.get("network") == ["udp"]
+                               and r.get("action") == "reject"
+                               and "direct-udp.example" in (r.get("domain_suffix") or []))
+        self.assertIsNone(i_rej, "direct UDP 规则不能被插入 UDP reject")
+        self.assertLess(i_dir, len(rr) - 1, "direct 规则应位于默认兜底 reject 之前")
+
+    def test_user_block_rule_stays_blocking(self):
+        _rs, cfg = self._cfg(user_rules=[{
+            "id": "u-block", "action": "block", "domain_suffix": ["ads.example"],
+        }])
+        rr = cfg["route"]["rules"]
+        _i, blk = self._first(rr, lambda r: r.get("action") == "reject"
+                              and "ads.example" in (r.get("domain_suffix") or []))
+        self.assertIsNotNone(blk)
+        self.assertNotIn("network", blk, "原 block 规则保持原样")
+
+    def test_outlet_process_exclude_remains_direct(self):
+        _rs, cfg = self._cfg()
+        rr = cfg["route"]["rules"]
+        i_ex, ex = self._first(rr, lambda r: r.get("outbound") == "direct"
+                               and "sing-box.exe" in (r.get("process_name") or []))
+        self.assertIsNotNone(ex)
+        self.assertEqual(ex.get("network"), None, "防环排除规则不应被收窄成 TCP-only")
+        i_rej, _ = self._first(rr, lambda r: r.get("network") == ["udp"]
+                               and r.get("action") == "reject")
+        self.assertLess(i_ex, i_rej, "出口进程排除必须先于 UDP reject")
+
+    def test_default_policy_direct_keeps_unmatched_udp_direct(self):
+        _rs, cfg = self._cfg(default_policy="direct")
+        rr = cfg["route"]["rules"]
+        self.assertEqual(cfg["route"]["final"], "direct")
+        self.assertNotEqual(rr[-1], {"network": ["udp"], "action": "reject"},
+                            "默认 direct 时未匹配 UDP 仍走直连，不应全局拒绝")
+        # 但 proxy 域名规则下的 UDP 仍被拒绝
+        self.assertTrue(any(r.get("network") == ["udp"] and r.get("action") == "reject"
+                            and "google.com" in (r.get("domain_suffix") or []) for r in rr))
+
+    def test_default_policy_proxy_rejects_unmatched_udp_at_end(self):
+        _rs, cfg = self._cfg(default_policy="proxy")
+        rr = cfg["route"]["rules"]
+        self.assertEqual(cfg["route"]["final"], "outlet")
+        self.assertEqual(rr[-1], {"network": ["udp"], "action": "reject"})
+
+    def test_auto_does_not_split_or_reject(self):
+        rs, cfg = self._cfg(udp="auto", default_policy="proxy")
+        rr = cfg["route"]["rules"]
+        self.assertFalse(any(r.get("network") == ["udp"] and r.get("action") == "reject"
+                             for r in rr))
+        _i, prox = self._first(rr, lambda r: r.get("action") == "route"
+                               and r.get("outbound") == "outlet"
+                               and "google.com" in (r.get("domain_suffix") or []))
+        self.assertIsNotNone(prox)
+        self.assertIsNone(prox.get("network"), "udp=auto 保持原规则字段不变")
+
+    def test_unsupported_outlet_auto_downgrades_to_block(self):
+        _rs, cfg = self._cfg(udp="auto", default_policy="proxy", udp_capable=False)
+        rr = cfg["route"]["rules"]
+        self.assertEqual(rr[-1], {"network": ["udp"], "action": "reject"})
+        self.assertTrue(any(r.get("network") == ["udp"] and r.get("action") == "reject"
+                            and "google.com" in (r.get("domain_suffix") or []) for r in rr))
+        # 能力未知时保持 auto 原行为
+        _rs2, cfg2 = self._cfg(udp="auto", default_policy="proxy", udp_capable=None)
+        self.assertNotEqual(cfg2["route"]["rules"][-1],
+                            {"network": ["udp"], "action": "reject"})
+
     def test_dns_hijack_can_be_disabled(self):
         r = build({"dns_hijack": False})["route"]["rules"]
         self.assertNotIn({"action": "sniff"}, r)

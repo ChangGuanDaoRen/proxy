@@ -27,7 +27,8 @@ from pathlib import Path
 
 from . import config_builder as cb
 from . import windows
-from lib.procid import query_process, STATUS_RUNNING, STATUS_EXITED, STATUS_UNKNOWN
+from lib.procid import (query_process, verify_identity, STATUS_RUNNING, STATUS_EXITED,
+                         STATUS_UNKNOWN, STATUS_IDENTITY_MISMATCH, STATUS_UNVERIFIED)
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
@@ -61,14 +62,14 @@ def _json_atomic(path, obj):
 
 
 def _proc_alive(pid):
+    """精确 PID 存活判断（兼容旧调用）；仅 running 算存活，unknown 不算。"""
     if not pid:
         return False
     try:
-        r = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
-                           capture_output=True, timeout=8, creationflags=CREATE_NO_WINDOW)
+        info = query_process(int(pid))
     except Exception:
         return False
-    return str(int(pid)) in r.stdout.decode("gbk", errors="replace")
+    return info.get("status") == STATUS_RUNNING
 
 
 def _proc_identity(pid):
@@ -228,10 +229,11 @@ class TunManager:
         # TUN 正在跑时，9091 与 proxy-tun 本来就是它自己在用：那不是「残留/冲突」，
         # 预检不能把自家运行中的占用报成失败（否则面板一开着TUN就满屏红）。
         pid_now = self.st.get("pid")
-        pstat = _identity_status(_proc_identity(pid_now)) if pid_now else STATUS_EXITED
+        ident_now = self._state_identity(pid_now) if pid_now else {"status": STATUS_EXITED}
+        pstat = ident_now.get("status") or STATUS_UNKNOWN
         running = (str(self.st.get("state") or "") == "running"
                    and pstat == STATUS_RUNNING)
-        if str(self.st.get("state") or "") == "running" and pstat == STATUS_UNKNOWN:
+        if str(self.st.get("state") or "") == "running" and pstat in (STATUS_UNKNOWN, STATUS_UNVERIFIED):
             running = True   # 无法确认时不能当作残留去清理；后续启动会被拒绝
         port_busy = self.probe.port_listening(api_port)
         add("api_port", (not port_busy) or running,
@@ -289,9 +291,16 @@ class TunManager:
 
     def _spawn_default(self, cmd, cwd):
         log_fp = open(self.engine_log, "ab")
-        proc = subprocess.Popen(cmd, cwd=cwd, stdout=log_fp, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL,
-                                creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, stdout=log_fp, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL,
+                                    creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        except Exception:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
+            raise
         proc._log_fp = log_fp  # 关进程时一起关，避免句柄泄漏
         return proc
 
@@ -304,13 +313,24 @@ class TunManager:
         """启动TUN接管引擎。失败时先确认进程终止与现场清理，不能把未知包装成 off。"""
         pid0 = self.st.get("pid")
         state0 = self.st.get("state")
-        info0 = _proc_identity(pid0) if pid0 else None
-        st0 = _identity_status(info0) if pid0 else STATUS_EXITED
+        ident0 = self._state_identity(pid0) if pid0 else {
+            "status": STATUS_EXITED, "alive": False, "detail": "", "error": "", "info": None}
+        st0 = ident0.get("status") or STATUS_UNKNOWN
         old_err = str(self.st.get("last_error") or "")
-        # 只要状态记录里存在 PID，就必须先按真实进程状态判断，与 state 字段无关。
-        if st0 == STATUS_UNKNOWN:
-            detail = (info0 or {}).get("error") or "查询失败"
-            msg = (f"记录中的TUN引擎进程 pid={pid0} 状态无法确认（{detail}）："
+        # 只要状态记录里存在 PID，就必须先按真实进程状态+身份判断，与 state 字段无关。
+        if st0 == STATUS_IDENTITY_MISMATCH:
+            msg = (f"记录中的TUN引擎 pid={pid0} 已被其他进程复用（{ident0.get('detail') or '身份不符'}）："
+                   f"不把它当作本项目引擎，也不终止新进程；请先人工核对残留网卡/路由")
+            if old_err and old_err not in msg:
+                msg += f"；此前错误：{old_err}"
+            self.st.update({"state": "degraded", "clean_exit": False, "last_error": msg})
+            self._save()
+            self.log(msg)
+            return {"ok": False, "error": msg, "state": "degraded",
+                    "process_status": STATUS_IDENTITY_MISMATCH, "pid": pid0, "retryable": False}
+        if st0 in (STATUS_UNKNOWN, STATUS_UNVERIFIED):
+            detail = ident0.get("detail") or (ident0.get("info") or {}).get("error") or "查询失败"
+            msg = (f"记录中的TUN引擎进程 pid={pid0} 状态无法确认（身份核对：{detail}）："
                    f"拒绝启动第二个TUN引擎；请先确认并处理该进程")
             if old_err and old_err not in msg:
                 msg += f"；此前错误：{old_err}"
@@ -601,6 +621,22 @@ class TunManager:
                 "config_sha256": sha, "steps": self.st["steps"],
                 "warnings": self.st["warnings"],
                 "routes_before": routes_before, "routes_after": routes_after}
+
+    def _state_identity(self, pid=None):
+        """按 state 记录的 engine_exe + pid_created 核对当前 PID 的真实身份。"""
+        pid = pid if pid is not None else self.st.get("pid")
+        if not pid:
+            return {"status": STATUS_EXITED, "alive": False, "matches": True,
+                    "identity": "exited", "detail": "", "error": "", "info": None}
+        info = _proc_identity(pid)
+        if not isinstance(info, dict):
+            info = {"status": STATUS_UNKNOWN, "alive": False, "error": "进程查询返回非法值"}
+        if "status" not in info:
+            info = dict(info, status=_identity_status(info))
+        res = verify_identity(info, self.st.get("engine_exe"), self.st.get("pid_created"))
+        out = dict(res)
+        out["info"] = info
+        return out
 
     def _record_engine_identity(self, pid, target_exe=None, info=None):
         """记录本次引擎进程的映像与创建时间，供之后终止前核对身份（防 PID 复用误杀）。
@@ -1053,11 +1089,12 @@ class TunManager:
         # 状态说 running 还不够：进程可能已经没了（或被别的实例顶掉），
         # 这时去 9091 改 selector 会改到别人的引擎上（单测里真踩到过）。
         pid_chk = self.st.get("pid")
-        pstat = _identity_status(_proc_identity(pid_chk)) if pid_chk else STATUS_EXITED
-        if pstat == STATUS_UNKNOWN:
-            return {"ok": False, "error": "TUN引擎进程状态无法确认，先重新启用或处理该进程再切换出口"}
-        if pstat == STATUS_EXITED:
-            return {"ok": False, "error": "TUN引擎进程已不存在，先重新启用再切换出口"}
+        ident_chk = self._state_identity(pid_chk) if pid_chk else {"status": STATUS_EXITED}
+        pstat = ident_chk.get("status") or STATUS_UNKNOWN
+        if pstat in (STATUS_UNKNOWN, STATUS_UNVERIFIED):
+            return {"ok": False, "error": "TUN引擎进程状态/身份无法确认，先重新启用或处理该进程再切换出口"}
+        if pstat != STATUS_RUNNING:
+            return {"ok": False, "error": "TUN引擎进程已不存在或 PID 已被复用，先重新启用再切换出口"}
         tag = cb.selector_tag(kind)
         cur = (self.st.get("outlet") or {}).get("type")
         if cur == ("socks" if tag == cb.SOCKS_TAG else "http"):
@@ -1121,9 +1158,18 @@ class TunManager:
     def status(self, ctx=None):
         """面板用状态：把「状态文件」「进程事实」「网卡事实」三者摆在一起。"""
         pid = self.st.get("pid")
-        info = _proc_identity(pid) if pid else {"status": STATUS_EXITED}
-        pstat = _identity_status(info)
-        alive = pstat == STATUS_RUNNING
+        ident = self._state_identity(pid) if pid else {
+            "status": STATUS_EXITED, "alive": False, "detail": "", "error": "", "info": None}
+        info = ident.get("info") or {}
+        pstat = ident.get("status") or STATUS_UNKNOWN
+        ident_err = ident.get("detail") or ident.get("error") or info.get("error") or ""
+        mismatch = pstat == STATUS_IDENTITY_MISMATCH
+        unverified = pstat == STATUS_UNVERIFIED
+        if mismatch:
+            pstat = STATUS_EXITED
+        elif unverified:
+            pstat = STATUS_UNKNOWN
+        alive = bool(ident.get("alive")) and pstat == STATUS_RUNNING
         iface = self.st.get("interface") or ""
         ainfo = self._adapter_snapshot(iface) if iface else {"status": "absent", "detail": ""}
         astate = ainfo["status"]
@@ -1131,12 +1177,14 @@ class TunManager:
         routes_now = self.probe.default_v4_routes()
         st = self.st.get("state")
         warnings = list(self.st.get("warnings") or [])
+        if mismatch:
+            warnings.append("记录中的TUN引擎 PID 已被其他进程复用：" + (ident_err or "身份不符"))
         if st in ("running", "stopping") and pstat == STATUS_EXITED:
             # 引擎进程已经不在，接管事实上结束了：如实报 off 并在后台收拾残留。
-            self._schedule_reset("引擎进程已退出")
+            self._schedule_reset("引擎进程已退出" if not mismatch else "引擎 PID 已被复用")
             st = "off"
         elif st in ("starting", "running", "stopping") and pstat == STATUS_UNKNOWN:
-            warnings.append("引擎进程状态无法确认：" + (info.get("error") or "查询失败"))
+            warnings.append("引擎进程状态/身份无法确认：" + (ident_err or "查询失败"))
         if st == "degraded":
             warnings.append("上次未正常退出：" + (self.st.get("last_error") or "引擎进程已不存在"))
         if astate == "enabled" and st in ("off", "error"):
@@ -1147,7 +1195,7 @@ class TunManager:
             "state": st, "running": bool(alive and st == "running"),
             "pid": pid if (alive or pstat == STATUS_UNKNOWN) else None,
             "process_status": pstat,
-            "process_error": info.get("error") or "",
+            "process_error": ident_err,
             "interface": iface,
             "address": self.st.get("address") or "",
             "adapter_present": adapter,
@@ -1278,23 +1326,30 @@ class TunManager:
         with self._lifecycle_lock:
             st = self.st.get("state")
             pid = self.st.get("pid")
-            info = _proc_identity(pid) if pid else {"status": STATUS_EXITED}
-            pstat = _identity_status(info)
-            if pstat == STATUS_UNKNOWN:
-                msg = (f"上次TUN引擎进程 pid={pid} 状态无法确认：{info.get('error') or '查询失败'}；"
+            ident = self._state_identity(pid) if pid else {
+                "status": STATUS_EXITED, "alive": False, "detail": "", "error": "", "info": None}
+            pstat = ident.get("status") or STATUS_UNKNOWN
+            info = ident.get("info") or {}
+            ident_err = ident.get("detail") or ident.get("error") or info.get("error") or "查询失败"
+            mismatch = pstat == STATUS_IDENTITY_MISMATCH
+            if pstat in (STATUS_UNKNOWN, STATUS_UNVERIFIED):
+                msg = (f"上次TUN引擎进程 pid={pid} 状态/身份无法确认：{ident_err}；"
                        f"保留现场，不自动清理，请人工确认该进程")
                 self.log(msg)
                 return {"state": st, "adopted": False, "problems": [msg], "detail": msg}
+            if mismatch:
+                pstat = STATUS_EXITED
+                self.log(f"上次TUN引擎记录 pid={pid} 已被其他进程复用（{ident_err}），按已退出处理，不杀新进程")
             if st in ("starting", "running", "stopping") and pstat == STATUS_RUNNING:
                 self.log(f"上次会话留下仍在运行的TUN引擎pid={pid}，面板接管其状态")
                 return {"state": st, "adopted": True, "pid": pid}
             if st in ("starting", "running", "stopping") and pstat == STATUS_EXITED:
-                r = self.reset_state("上次未完整退出")
+                r = self.reset_state("上次未完整退出" if not mismatch else "上次引擎 PID 已被复用")
                 return {"state": r["state"], "adopted": False, "problems": r["problems"],
                         "detail": "；".join(r["problems"]) if r["problems"] else "已自动复位为 off",
                         "reset": r}
             if st in ("degraded", "error") and pstat == STATUS_EXITED:
-                r = self.reset_state("上次失败或残留")
+                r = self.reset_state("上次失败或残留" if not mismatch else "上次引擎 PID 已被复用")
                 return {"state": r["state"], "adopted": False, "problems": r["problems"],
                         "detail": "；".join(r["problems"]) if r["problems"] else "已自动复位为 off",
                         "reset": r}

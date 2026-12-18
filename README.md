@@ -49,16 +49,22 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
 - **节点池自动维护不覆盖用户设置**：`nodes.py auto` 与 `build()` 按稳定身份（`raw_uri/id`）合并旧库，
   保留 `tag`、`enabled`（已禁用不会自动重新启用）、`remark`、`note`、测速结果与 `meta.manual_tag`；
   `source=manual` 的手动节点即使不在订阅里也会保留，`manual_tag` 仅在对应节点不存在/被禁用/测速不可用时清除并记 `manual_tag_cleared` 原因。
-  自动维护在临时目录测速，通过校验后才在跨进程锁内一次性原子提交 `nodes.json` / `pools/pool.json` / `active/pool.json`；
-  失败不改正式文件（不再用旧备份回写，不会覆盖期间面板的合法修改）。
+  自动维护在临时目录测速，通过校验后才在跨进程锁内提交 `nodes.json` / `pools/pool.json` / `active/pool.json`：
+  进程内失败会按备份回滚旧内容；回滚也失败或进程中途崩溃时保留 `.commit-journal.json` + 备份，
+  由启动/下次提交调用 `recover_library_commit()` 识别并恢复或明确报错。**这不是跨崩溃的真正多文件事务**，
+  不能宣称任意时刻三个独立文件都原子一致。
   逐源记录 `fetch_status`（`ok`/`empty`/`failed`）、`fetched_at`、`error_type`、`raw_count`（不记 URL/凭据/链接）：
   成功空源按明确清理策略移除旧节点，失败源的历史节点保留并标 `stale`（重新测速，超过 `STALE_TTL_DAYS=7` 不再保留）；
   所有源都失败时拒绝覆盖正式节点库。
 - **节点库跨进程锁**：节点操作与自动维护共用 `runtime/pools/.nodes.lock`（Windows `msvcrt.locking`）与单实例 `.auto.lock`；
-  拿不到锁会返回明确的「节点库被占用」/`busy` 状态，不静默并发写；每次原子写入用唯一临时文件名。
-- **LAN 安全边界**：`allow_lan=false` 时只能绑定回环地址，且按真实 socket 对端地址校验请求（不使用客户端可伪造的 `Host` 头）；
-  `allow_lan=true` 时必须同时开启令牌认证并有非空 `auth_token`（保存配置时强校验，空令牌 fail-closed）；
-  修改绑定/端口等监听设置会返回 `restart_required`，需重启面板后生效。
+  拿不到锁会返回明确的「节点库被占用」/`busy` 状态，不静默并发写；每次单文件原子写入用唯一临时文件名。
+- **面板单实例**：`server.py` 在导入阶段只读配置/状态（`Core(defer_startup=True)`），启动时先拿 `runtime/.panel.lock`
+  并成功 bind 后才执行配置迁移/孤儿自愈/TUN 恢复；端口被占或第二实例启动失败不会调用 `shutdown`、不会停掉正在运行的面板/内核/TUN。
+- **HTTP 安全边界**：本机模式同时校验真实 socket 对端为回环、`Host` 只能是 localhost/回环 IP 且端口等于实际监听端口；
+  POST/PUT 等状态修改还校验 `Origin`（与当前 Host/端口同源）和 `Sec-Fetch-Site`（拒绝跨站），JSON 接口要求
+  `Content-Type: application/json`（`text/plain` 等直接 415）；无 Origin 的本地 Python 客户端仍可正常访问。
+  `allow_lan=true` 时保留 LAN 访问，但必须同时开启令牌认证并有非空 `auth_token`（保存配置时强校验，空令牌 fail-closed），
+  继续用 `hmac.compare_digest` 比较 Bearer Token；修改绑定/端口等监听设置会返回 `restart_required`，需重启面板后生效。
 - **长操作有常驻进度条**（测速、更新订阅、重建配置、切换内核…）：显示阶段与已过秒数，期间冲突按钮
   变灰、重复点击被拒绝，结束后自动恢复。没有真实进度就不显示百分比。
 - **诊断信息默认折叠**：首屏只有「在不在接管、出口是谁、出口通不通」，注册表值、PID、配置 hash、
@@ -86,6 +92,9 @@ python server.py
 - 用普通权限启动器 `启动面板-普通权限.cmd` 时不会请求 UAC：系统代理、浏览器对象照常可用；只有 TUN 需要管理员令牌，普通权限下面板会明确显示未提权并给出权限提示，不会误报成其它故障。
 - 面板只监听回环地址，`allow_lan`默认关闭。
 - 内核二进制放`kernels/<id>/`，配置放`kernels/<id>/config.*`；`config.json`里的路径一律相对本目录。
+- 仓库只跟踪通用模板 `config.example.json`（无本机路径/浏览器对象/自定义规则，`tun.enabled=false`）；
+  实际运行配置 `config.json` 属于本地文件（已加入 `.gitignore`，不入库）。新安装首次启动会由模板初始化本地配置；
+  已有 `config.json` 永不自动覆盖，旧配置迁移前先写快照备份。
 - 系统代理只写固定端口（`127.0.0.1:17890`），不再写 `AutoConfigURL`；分流一律由 TUN 负责。
 - 浏览器对象用 `--proxy-server` + `--proxy-bypass-list`（内置国内域名表）实现同样的分流，不依赖 PAC 服务。
 - TUN引擎默认是`kernels\singbox\sing-box.exe`（≥1.12），额外需要同目录的`wintun.dll`；

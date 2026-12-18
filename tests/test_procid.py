@@ -64,6 +64,48 @@ class FakeK32:
         return 1
 
 
+class TestVerifyIdentity(unittest.TestCase):
+    def _info(self, status="running", exe=r"C:\fake\engine.exe", created=123):
+        return {"status": status, "alive": status == "running", "exe": exe,
+                "created": created, "error": ""}
+
+    def test_running_with_complete_matching_identity(self):
+        r = procid.verify_identity(self._info(), r"c:\fake\engine.exe", 123)
+        self.assertEqual(r["status"], procid.STATUS_RUNNING)
+        self.assertTrue(r["alive"])
+        self.assertTrue(r["matches"])
+
+    def test_pid_reuse_by_other_exe_or_created_is_mismatch(self):
+        r = procid.verify_identity(self._info(exe=r"C:\Windows\notepad.exe"),
+                                   r"C:\fake\engine.exe", 123)
+        self.assertEqual(r["status"], procid.STATUS_IDENTITY_MISMATCH)
+        self.assertFalse(r["alive"])
+        self.assertIn("notepad.exe", r["detail"])
+        r2 = procid.verify_identity(self._info(created=456), r"C:\fake\engine.exe", 123)
+        self.assertEqual(r2["status"], procid.STATUS_IDENTITY_MISMATCH)
+        self.assertFalse(r2["alive"])
+
+    def test_legacy_missing_record_or_unreadable_is_unverified(self):
+        r = procid.verify_identity(self._info(created=None), r"C:\fake\engine.exe", 123)
+        self.assertEqual(r["status"], procid.STATUS_UNVERIFIED)
+        self.assertFalse(r["alive"])
+        r2 = procid.verify_identity(self._info(), r"C:\fake\engine.exe", None)
+        self.assertEqual(r2["status"], procid.STATUS_UNVERIFIED)
+        self.assertIn("创建时间", r2["detail"])
+        r3 = procid.verify_identity(self._info(), "", 123)
+        self.assertEqual(r3["status"], procid.STATUS_UNVERIFIED)
+
+    def test_exited_and_unknown_preserve_three_state_semantics(self):
+        ex = procid.verify_identity(self._info(status="exited"), r"C:\x.exe", 1)
+        self.assertEqual(ex["status"], procid.STATUS_EXITED)
+        self.assertFalse(ex["alive"])
+        self.assertTrue(ex["matches"])
+        un = procid.verify_identity(self._info(status="unknown", exe=None, created=None),
+                                    r"C:\x.exe", 1)
+        self.assertEqual(un["status"], procid.STATUS_UNKNOWN)
+        self.assertFalse(un["alive"])
+
+
 class TestQueryProcess(unittest.TestCase):
     def _query(self, k32, last_error=0):
         with mock.patch.object(procid, "_k32", return_value=k32), \

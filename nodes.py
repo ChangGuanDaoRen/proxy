@@ -557,6 +557,10 @@ class LockError(RuntimeError):
     """跨进程节点库锁获取失败（另一个进程正在写/正在维护）。"""
 
 
+class CommitRecoveryError(RuntimeError):
+    """多文件提交失败且回滚未完成：正式文件可能处于不同代次，需要恢复。"""
+
+
 def _lock_fh(fh):
     if msvcrt is not None:
         fh.seek(0)
@@ -641,41 +645,223 @@ def save_nodes(nodes, path=None, meta=None):
     _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
 
 
-def _write_files_atomic(files):
-    """批量替换多个文件；中途失败时回滚已替换的文件（调用方需持有节点库锁）。"""
-    old, tmps = {}, []
+def _commit_journal_path(nodes_path=None):
+    base = os.path.dirname(os.path.abspath(str(nodes_path or NODES_JSON)))
+    return os.path.join(base, ".commit-journal.json")
+
+
+def _atomic_write_bytes(path, data):
+    path = str(path)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
     try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _write_commit_journal(path, journal):
+    _atomic_write_text(path, json.dumps(journal, ensure_ascii=False, indent=1) + "\n")
+
+
+def _cleanup_commit_artifacts(journal_path, entries):
+    for e in entries or []:
+        for key in ("backup", "tmp"):
+            p = e.get(key)
+            if p:
+                try:
+                    if os.path.exists(p):
+                        os.unlink(p)
+                except OSError:
+                    pass
+    try:
+        if journal_path and os.path.exists(journal_path):
+            os.unlink(journal_path)
+    except OSError:
+        pass
+
+
+def _read_commit_journal(journal_path):
+    try:
+        with open(journal_path, "r", encoding="utf-8") as fh:
+            j = json.load(fh)
+    except Exception as exc:
+        raise CommitRecoveryError(
+            f"提交记录 {journal_path} 无法读取/解析（{type(exc).__name__}: {exc}）；"
+            f"请人工核对 nodes.json / pool.json / active/pool.json 是否同一代次") from exc
+    if not isinstance(j, dict) or j.get("version") != 1 or not isinstance(j.get("files"), list):
+        raise CommitRecoveryError(
+            f"提交记录 {journal_path} 结构非法；请人工核对节点库三个文件")
+    for e in j["files"]:
+        if not isinstance(e, dict) or not e.get("path"):
+            raise CommitRecoveryError(f"提交记录 {journal_path} 缺文件条目；请人工核对节点库")
+    return j
+
+
+def recover_library_commit(nodes_path=None, *, quiet=False):
+    """检查并恢复上次异常中断的多文件提交（幂等，只动节点库三个文件与提交记录）。
+
+    - 所有目标文件都已是新内容（hash 匹配）→ 视为提交已完成，清理记录/备份；
+    - 否则按备份原子回滚到提交前旧内容；
+    - 备份缺失/校验失败/回滚再次失败 → 保留提交记录并抛 CommitRecoveryError，
+      明确告知哪些文件需要人工恢复，不假装成功。
+    """
+    journal_path = _commit_journal_path(nodes_path)
+    if not os.path.isfile(journal_path):
+        return {"ok": True, "recovered": False, "action": "none"}
+    j = _read_commit_journal(journal_path)
+    entries = j["files"]
+    all_new = True
+    for e in entries:
+        path = e.get("path")
+        want = e.get("new_sha256")
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+            got = hashlib.sha256(data).hexdigest()
+        except Exception:
+            all_new = False
+            break
+        if not want or got != want:
+            all_new = False
+            break
+    if all_new:
+        _cleanup_commit_artifacts(journal_path, entries)
+        if not quiet:
+            _auto_log("检测到上次多文件提交已完成但记录未清理：已确认三文件一致并清理提交记录")
+        return {"ok": True, "recovered": True, "action": "completed",
+                "detail": "上次提交实际已完成，已清理提交记录"}
+    errors = []
+    for e in reversed(entries):
+        path = e.get("path")
+        try:
+            if e.get("old_exists"):
+                backup = e.get("backup")
+                if not backup or not os.path.isfile(backup):
+                    raise RuntimeError("缺少旧文件备份")
+                with open(backup, "rb") as fh:
+                    old_data = fh.read()
+                want_old = e.get("old_sha256")
+                if want_old and hashlib.sha256(old_data).hexdigest() != want_old:
+                    raise RuntimeError("旧文件备份校验失败")
+                _atomic_write_bytes(path, old_data)
+            else:
+                if os.path.exists(path):
+                    os.unlink(path)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{path}: {type(exc).__name__}: {exc}")
+    if errors:
+        j["state"] = "rollback_failed"
+        j["errors"] = errors
+        try:
+            _write_commit_journal(journal_path, j)
+        except Exception:
+            pass
+        raise CommitRecoveryError(
+            "节点库多文件提交异常中断且自动恢复失败：" + "；".join(errors) +
+            f"。请人工核对 nodes.json / pool.json / active/pool.json（提交记录：{journal_path}）")
+    _cleanup_commit_artifacts(journal_path, entries)
+    if not quiet:
+        _auto_log("检测到上次异常中断的多文件提交：已从备份回滚到提交前状态")
+    return {"ok": True, "recovered": True, "action": "rolled_back",
+            "detail": "已回滚到提交前状态"}
+
+
+def _write_files_atomic(files):
+    """批量提交多个文件（调用方需持有节点库锁）。
+
+    保证范围：进程内失败会原子回滚旧内容；极端情况下（回滚也失败/进程崩溃）
+    会留下 .commit-journal.json + 备份，由 recover_library_commit() 在启动/下次提交时
+    识别并恢复或明确报错。不是跨崩溃的真正多文件事务，不能宣称任何时刻三文件原子一致。
+    """
+    files = [(str(path), str(text)) for path, text in files]
+    if not files:
+        return
+    journal_path = _commit_journal_path(files[0][0])
+    # 先处理上次崩溃留下的记录；无法恢复时 fail-closed，不覆盖任何正式文件
+    recover_library_commit(files[0][0])
+    txn = f"{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+    entries, tmps, replaced = [], [], []
+    journal = {"version": 1, "txn": txn, "at": _stamp(), "state": "prepared", "files": entries}
+    try:
+        os.makedirs(os.path.dirname(journal_path) or ".", exist_ok=True)
         for path, text in files:
-            path = str(path)
+            abs_path = os.path.abspath(path)
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            old[path] = None
-            if os.path.exists(path):
+            old_exists = os.path.exists(path)
+            old_data = None
+            if old_exists:
                 with open(path, "rb") as fh:
-                    old[path] = fh.read()
+                    old_data = fh.read()
+            backup = None
+            if old_exists:
+                backup = os.path.join(
+                    os.path.dirname(journal_path),
+                    f".commit-backup-{txn}-{len(entries)}")
+                with open(backup, "wb") as fh:
+                    fh.write(old_data)
             tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(text)
-            tmps.append((tmp, path))
-        for tmp, path in tmps:
-            os.replace(tmp, path)
-    except Exception:
-        for tmp, _path in tmps:
+            tmps.append(tmp)
+            entries.append({
+                "path": abs_path,
+                "old_exists": old_exists,
+                "old_sha256": hashlib.sha256(old_data).hexdigest() if old_data is not None else None,
+                "backup": backup,
+                "new_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "tmp": tmp,
+            })
+        _write_commit_journal(journal_path, journal)
+        for e in entries:
+            os.replace(e["tmp"], e["path"])
+            replaced.append(e)
+    except Exception as exc:
+        # 回滚：只恢复已经被替换过的文件；未替换的文件保持原样，避免对锁定/故障目标做无谓写入
+        rollback_errors = []
+        for e in reversed(replaced):
+            path = e["path"]
+            try:
+                if e.get("old_exists"):
+                    backup = e.get("backup")
+                    if not backup or not os.path.isfile(backup):
+                        raise RuntimeError("缺少回滚备份")
+                    with open(backup, "rb") as fh:
+                        old_data = fh.read()
+                    _atomic_write_bytes(path, old_data)
+                else:
+                    if os.path.exists(path):
+                        os.unlink(path)
+            except Exception as rexc:  # noqa: BLE001
+                rollback_errors.append(f"{path}: {type(rexc).__name__}: {rexc}")
+        for tmp in tmps:
             try:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
             except OSError:
                 pass
-        for path, data in old.items():
+        if rollback_errors:
+            journal["state"] = "rollback_failed"
+            journal["errors"] = rollback_errors
             try:
-                if data is None:
-                    if os.path.exists(path):
-                        os.unlink(path)
-                else:
-                    with open(path, "wb") as fh:
-                        fh.write(data)
-            except OSError:
+                _write_commit_journal(journal_path, journal)
+            except Exception:
                 pass
+            raise CommitRecoveryError(
+                f"多文件提交失败（{type(exc).__name__}: {exc}）且回滚未完成："
+                + "；".join(rollback_errors)
+                + f"。正式文件可能处于不同代次，请人工核对（提交记录：{journal_path}）") from exc
+        _cleanup_commit_artifacts(journal_path, entries)
         raise
+    else:
+        # 全部替换成功：清理备份/提交记录（失败也不回滚已成功的提交，下次启动会按 hash 收尾）
+        _cleanup_commit_artifacts(journal_path, entries)
 
 
 def _validate_pool_text(text):
@@ -706,6 +892,7 @@ def commit_library(nodes, meta=None, *, nodes_path=None, pool_path=None, active_
     nodes_path = nodes_path or NODES_JSON
     pool_path = pool_path or POOL_JSON
     active_path = active_path or ACTIVE_POOL
+    recover_library_commit(nodes_path)
     meta = dict(meta if meta is not None else load_meta(nodes_path))
     manual = meta.get("manual_tag") or None
     pool = build_pool(nodes, port=port, clash_api=clash_api, manual_tag=manual,
@@ -978,6 +1165,7 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
                            + "），保留正式节点库不变")
     now_str = _stamp()
     with nodes_lock(timeout=30.0, lock_path=lock_path):
+        recover_library_commit(nodes_path)
         prev = load_nodes(nodes_path)
         nodes = merge_prev(fresh, prev, failed_sources=failed_sources, now_str=now_str)
         _assign_tags(nodes, prev)
@@ -1206,6 +1394,7 @@ def _auto_refresh_inner(workers, timeout, keep_dead, t0):
                                + "），保留正式节点库不变")
         now_str = _stamp()
         with nodes_lock(timeout=10.0):
+            recover_library_commit(NODES_JSON)
             prev_snapshot = load_nodes(NODES_JSON)
         nodes = merge_prev(fresh, prev_snapshot, failed_sources=failed_sources, now_str=now_str)
         _assign_tags(nodes, prev_snapshot)

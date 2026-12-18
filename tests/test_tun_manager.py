@@ -298,6 +298,18 @@ class TestStartStop(TunCase):
         self.assertEqual(self.m.st["state"], "off")
         self.assertTrue(self.m.st["clean_exit"])
 
+    def test_spawn_default_closes_log_handle_when_popen_fails(self):
+        class Handle:
+            closed = False
+            def close(self):
+                self.closed = True
+        h = Handle()
+        with mock.patch("builtins.open", return_value=h), \
+                mock.patch.object(manager_mod.subprocess, "Popen", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                self.m._spawn_default(["x"], str(self.tmp))
+        self.assertTrue(h.closed, "Popen 失败后必须关闭已打开的日志句柄")
+
     def test_stop_closes_engine_log_handle(self):
         self.m.start(ctx())
         class Handle:
@@ -575,6 +587,22 @@ class TestProcessIdentity(TunCase):
         self.assertIn("创建时间", r["killed"]["detail"])
         self.assertEqual(self.taskkills, [])
         self.assertEqual(self.m.st["state"], "degraded")
+
+    def test_exited_proc_closes_engine_log_handle(self):
+        class Handle:
+            closed = False
+            def close(self):
+                self.closed = True
+        h = Handle()
+        proc = FakeProc(pid=9999)
+        proc._log_fp = h
+        with mock.patch.object(manager_mod, "_proc_identity",
+                               return_value={"status": "exited", "alive": False,
+                                             "exe": None, "created": None}):
+            r = self.m._stop_proc(proc)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["status"], "already_exited")
+        self.assertTrue(h.closed, "进程启动后立即退出也必须关闭日志句柄")
 
     def test_unreadable_identity_never_taskkills(self):
         self._running()
@@ -900,6 +928,51 @@ class TestProcessIdentityMore(TunCase):
         self.assertEqual(self.m.st["state"], "degraded")
         self.assertEqual(self.m.st["pid"], pid)
         self.assertFalse(self.m.st["clean_exit"])
+
+
+class TestStateIdentityReuse(TunCase):
+    def test_status_does_not_report_reused_pid_as_running_engine(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        reused = {"status": "running", "alive": True,
+                  "exe": r"C:\Windows\System32\notepad.exe",
+                  "created": self.m.st["pid_created"], "winerror": 0, "error": ""}
+        with mock.patch.object(manager_mod, "_proc_identity", return_value=reused), \
+                mock.patch.object(TunManager, "_schedule_reset") as sched:
+            st = self.m.status()
+        self.assertFalse(st["running"])
+        self.assertIsNone(st["pid"])
+        self.assertEqual(st["process_status"], "exited")
+        self.assertTrue(any("复用" in w for w in st["warnings"]), st["warnings"])
+        self.assertTrue(sched.called)
+
+    def test_recover_does_not_adopt_reused_pid(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        reused = {"status": "running", "alive": True,
+                  "exe": r"C:\Windows\System32\notepad.exe",
+                  "created": self.m.st["pid_created"], "winerror": 0, "error": ""}
+        with mock.patch.object(manager_mod, "_proc_identity", return_value=reused), \
+                mock.patch.object(TunManager, "reset_state",
+                                  return_value={"ok": False, "state": "degraded",
+                                                "problems": ["身份不匹配"]}) as reset:
+            r = self.m.recover()
+        self.assertFalse(r.get("adopted"))
+        self.assertEqual(r.get("pid"), None)
+        self.assertTrue(reset.called)
+        self.assertEqual(self.m.st["pid"], pid, "不杀也不覆盖被复用的 PID 记录")
+
+    def test_identity_unknown_is_fail_closed_in_status(self):
+        self.assertTrue(self.m.start(ctx())["ok"])
+        pid = self.m.st["pid"]
+        unknown = {"status": "unknown", "alive": False, "exe": None, "created": None,
+                   "winerror": 5, "error": "OpenProcess 拒绝访问"}
+        with mock.patch.object(manager_mod, "_proc_identity", return_value=unknown):
+            st = self.m.status()
+        self.assertFalse(st["running"])
+        self.assertEqual(st["process_status"], "unknown")
+        self.assertEqual(st["pid"], pid)
+        self.assertIn("拒绝访问", st["process_error"])
 
 
 class TestAdapterStates(TunCase):

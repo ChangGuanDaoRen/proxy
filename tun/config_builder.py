@@ -186,15 +186,41 @@ def _rule_fields(rule):
     return out
 
 
+def _rule_matches_udp(fields):
+    nets = fields.get("network")
+    if not nets:
+        return True
+    return any(str(x).lower() == "udp" for x in nets)
+
+
+def _rule_tcp_only(fields):
+    """把匹配所有/双栈的规则收窄为只匹配 TCP；原本只匹配 UDP 时返回 None。"""
+    nets = fields.get("network")
+    out = dict(fields)
+    if nets is None:
+        out["network"] = ["tcp"]
+        return out
+    tcp = [x for x in nets if str(x).lower() == "tcp"]
+    if not tcp:
+        return None
+    out["network"] = tcp
+    return out
+
+
 def to_route_rules(rule_set, tun):
     """规则集 -> sing-box route.rules（含嗅探与DNS劫持两条前置规则）。
 
     顺序即优先级：嗅探 -> DNS劫持 -> 规则（已按exclude/user/builtin排好）。
+    tun.udp=block 时只对“本来会去 proxy 出口”的 UDP 生效：在每条 proxy 规则原位置
+    插入同条件的 UDP reject，并把 proxy 规则收窄为 TCP；direct/block 规则、exclude
+    层与 DNS 劫持保持原优先级，不被误伤。默认策略为 proxy 时再在末尾兜底拒绝未匹配 UDP；
+    默认 direct 时未匹配 UDP 继续直连。
     """
     rules = []
     if tun.get("dns_hijack", True):
         rules.append({"action": "sniff"})
         rules.append({"protocol": "dns", "action": "hijack-dns"})
+    block_udp = str(tun.get("udp") or "auto").lower() == "block"
     for r in rule_set.get("rules", []):
         if not r.get("enabled", True):
             continue
@@ -207,9 +233,16 @@ def to_route_rules(rule_set, tun):
         elif action == "direct":
             rules.append(dict(fields, action="route", outbound=DIRECT_TAG))
         else:
-            rules.append(dict(fields, action="route", outbound=OUTLET_TAG))
-    if tun.get("udp") == "block":
-        # 出口内核UDP能力未验证时的显式降级：宁可明确reject，也不让UDP悄悄丢包。
+            if block_udp and _rule_matches_udp(fields):
+                rules.append(dict(fields, network=["udp"], action="reject"))
+                tcp_fields = _rule_tcp_only(fields)
+                if tcp_fields:
+                    rules.append(dict(tcp_fields, action="route", outbound=OUTLET_TAG))
+            else:
+                rules.append(dict(fields, action="route", outbound=OUTLET_TAG))
+    policy = str(rule_set.get("default_policy") or tun.get("default_policy") or "proxy").lower()
+    if block_udp and policy == "proxy":
+        # 默认走代理时，未命中任何规则的 UDP 也会落到 outlet；显式拒绝而不是交给不支持UDP的出口。
         rules.append({"network": ["udp"], "action": "reject"})
     return rules
 
@@ -304,6 +337,10 @@ def build(rule_set, tun_cfg, outlet, *, log_path="", api_controller=None,
     """
     tun = _tun_defaults(tun_cfg)
     entry = normalize_outlet(outlet)
+    # 出口明确不支持 UDP 时，即使配置写 auto 也在本次生成的规则里自动降级为 block；
+    # udp=auto + 能力未知/支持时保持原行为（不额外拒绝 UDP）。
+    if str(tun.get("udp") or "auto").lower() == "auto" and udp_capable is False:
+        tun = dict(tun, udp="block")
     policy = str(rule_set.get("default_policy") or tun["default_policy"] or "proxy")
     if policy not in ("direct", "proxy", "block"):
         raise ConfigError(f"默认策略 {policy} 不合法")
@@ -396,7 +433,7 @@ def describe(rule_set, tun_cfg, outlet, udp_capable=None):
     if policy == "block":
         notes.append("UDP已被显式拒绝（BLOCK）：不会把UDP交给出口，也不会悄悄丢包")
     elif udp_capable is False:
-        notes.append("出口内核不支持UDP，但tun.udp=auto：UDP会被送进出口后失败，建议改成block")
+        notes.append("出口内核不支持UDP，tun.udp=auto 已自动降级为显式拒绝（block）；TCP 不受影响")
     elif udp_capable is None:
         notes.append("出口内核的UDP能力未验证：auto会把UDP交给出口尝试，可能失败（不宣称可用）")
     else:

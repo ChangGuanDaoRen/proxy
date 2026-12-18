@@ -493,13 +493,106 @@ class TestCardSwap(CoreTunCase):
         c.pending["tok"] = {"preset_id": "singbox", "staging": str(staging),
                             "label": "src/tpl/slot1", "created": 0}
         c.st.update({"kernel_pid": 4242, "kernel_exe": "x", "kernel_created": 777})
-        with mock.patch.object(core, "proc_info", return_value=("x", True)), \
+        ident = {"status": "running", "alive": True, "exe": "x", "created": 777,
+                 "winerror": 0, "error": ""}
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
                 mock.patch.object(core.Core, "stop", return_value={"ok": False, "error": "TUN 未确认关闭"}):
             r = c.commit("tok")
         self.assertFalse(r.get("ok"))
         self.assertIn("未落盘", r.get("error", ""))
         self.assertEqual(ap.read_text(encoding="utf-8"), "old")
         self.assertIn("tok", c.pending, "停止失败后应保留一次性令牌供重试")
+
+
+class TestConfigPortability(CoreTunCase):
+    def _example_cfg(self):
+        cfg = json.loads(json.dumps(MINIMAL))
+        cfg["tun"] = json.loads(json.dumps(core.TUN_DEFAULTS))
+        cfg["tun"]["enabled"] = False
+        cfg["tun"]["rules"] = []
+        cfg["tun_enabled"] = False
+        cfg["proxy"]["objects"] = []
+        cfg["proxy"]["active_objects"] = []
+        cfg["service"]["bind"] = "127.0.0.1"
+        cfg["service"]["port"] = 8801
+        return cfg
+
+    def test_missing_config_initialized_from_example_without_auto_tun(self):
+        core.CONFIG_PATH.unlink()
+        example = core.CONFIG_PATH.with_name("config.example.json")
+        example.write_text(json.dumps(self._example_cfg(), ensure_ascii=False), encoding="utf-8")
+        c = core.Core()
+        self.assertTrue(core.CONFIG_PATH.is_file())
+        saved = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertIs(saved["tun"]["enabled"], False)
+        self.assertEqual(saved["proxy"]["objects"], [])
+        self.assertIs(c.config["tun"]["enabled"], False)
+
+    def test_existing_config_is_never_overwritten_by_example(self):
+        example = core.CONFIG_PATH.with_name("config.example.json")
+        ex = self._example_cfg()
+        ex["proxy"]["objects"] = [{"id": "from-example", "name": "模板对象", "path": "x"}]
+        example.write_text(json.dumps(ex, ensure_ascii=False), encoding="utf-8")
+        cur = self._example_cfg()
+        cur["proxy"]["objects"] = [{"id": "mine", "name": "我的对象", "path": "y"}]
+        core.CONFIG_PATH.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+        before = core.CONFIG_PATH.read_bytes()
+        c = core.Core()
+        self.assertEqual(core.CONFIG_PATH.read_bytes(), before)
+        self.assertEqual([o["id"] for o in c.config["proxy"]["objects"]], ["mine"])
+
+    def test_deferred_startup_does_not_create_config_before_startup(self):
+        core.CONFIG_PATH.unlink()
+        example = core.CONFIG_PATH.with_name("config.example.json")
+        example.write_text(json.dumps(self._example_cfg(), ensure_ascii=False), encoding="utf-8")
+        c = core.Core(defer_startup=True)
+        self.assertFalse(core.CONFIG_PATH.exists(), "绑定成功前不得写 config.json")
+        c.startup()
+        self.assertTrue(core.CONFIG_PATH.is_file())
+        self.assertIs(json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))["tun"]["enabled"], False)
+
+    def test_legacy_config_migration_backs_up_before_writing(self):
+        cfg = self._example_cfg()
+        cfg.pop("tun", None)
+        cfg.pop("tun_enabled", None)
+        core.CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        old = core.CONFIG_PATH.read_bytes()
+        c = core.Core()
+        self.assertIn("tun", c.config)
+        backups = list(core.SNAPSHOTS.glob("config-*-tun-migrate.json"))
+        self.assertTrue(backups, "迁移旧配置前必须写快照备份")
+        self.assertEqual(backups[-1].read_bytes(), old)
+
+
+class TestCoreStartupDeferred(CoreTunCase):
+    def test_startup_recovers_pending_node_library_commit(self):
+        with mock.patch.object(core.node_pool, "recover_library_commit",
+                               return_value={"ok": True, "recovered": True,
+                                             "action": "rolled_back", "detail": "已回滚"}) as rec:
+            c = core.Core()
+        self.assertTrue(c._startup_done)
+        rec.assert_called_once_with(str(core.RUNTIME / "pools" / "nodes.json"), quiet=True)
+
+    def test_defer_startup_defers_side_effects_until_startup_called_once(self):
+        with mock.patch.object(core.Core, "_cleanup_runtime") as cl, \
+                mock.patch.object(core.Core, "_migrate_proxy_objects") as mg, \
+                mock.patch.object(core.Core, "_clear_stale_fetch_errors") as clr, \
+                mock.patch.object(core.Core, "_startup_side_effects") as side:
+            c = core.Core(defer_startup=True)
+            cl.assert_not_called()
+            mg.assert_not_called()
+            clr.assert_not_called()
+            side.assert_not_called()
+            c.startup()
+            cl.assert_called_once()
+            mg.assert_called_once()
+            clr.assert_called_once()
+            side.assert_called_once()
+            c.startup()
+            cl.assert_called_once()
+            mg.assert_called_once()
+            clr.assert_called_once()
+            side.assert_called_once()
 
 
 class TestOutletPortWait(CoreTunCase):
@@ -1007,8 +1100,12 @@ class TestLegacyMigrationLifecycle(CoreTunCase):
 
     def test_idempotent_enable_when_running_clears_marker(self):
         c = self._legacy_make(True)
-        c.tun.st.update({"state": "running", "pid": 123})
-        with mock.patch.object(core, "proc_info", return_value=(str(self.tmp / "sing-box.exe"), True)):
+        exe = str(self.tmp / "sing-box.exe")
+        c.tun.st.update({"state": "running", "pid": 123, "engine_exe": exe,
+                         "pid_created": 777})
+        ident = {"status": "running", "alive": True, "exe": exe, "created": 777,
+                 "winerror": 0, "error": ""}
+        with mock.patch.object(core, "proc_identity", return_value=ident):
             r = c.tun_set_enabled(True)
         self.assertTrue(r["ok"])
         self.assertTrue(r.get("already"))
@@ -1022,9 +1119,13 @@ class TestLegacyMigrationLifecycle(CoreTunCase):
 
     def test_idempotent_enable_save_failure_reports_warning_and_keeps_marker(self):
         c = self._legacy_make(True)
-        c.tun.st.update({"state": "running", "pid": 123})
+        exe = str(self.tmp / "sing-box.exe")
+        c.tun.st.update({"state": "running", "pid": 123, "engine_exe": exe,
+                         "pid_created": 777})
         c.save_config = mock.Mock(side_effect=OSError("拒绝写入"))
-        with mock.patch.object(core, "proc_info", return_value=(str(self.tmp / "sing-box.exe"), True)):
+        ident = {"status": "running", "alive": True, "exe": exe, "created": 777,
+                 "winerror": 0, "error": ""}
+        with mock.patch.object(core, "proc_identity", return_value=ident):
             r = c.tun_set_enabled(True)
         self.assertTrue(r["ok"])
         self.assertTrue(r.get("already"))

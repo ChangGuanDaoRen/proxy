@@ -128,8 +128,11 @@ class Base(unittest.TestCase):
             try:
                 p = int(pid)
             except Exception:
-                return "", False
-            return ("fake.exe", p in alive_pids)
+                return {"status": "exited", "alive": False, "exe": None, "created": None,
+                        "winerror": 0, "error": ""}
+            alive = p in alive_pids
+            return {"status": "running" if alive else "exited", "alive": alive,
+                    "exe": "fake.exe", "created": 111, "winerror": 0, "error": ""}
         return fake
 
 
@@ -177,18 +180,19 @@ class TestStateReadOnly(Base):
         c = self.make()
         c.st["kernel_pid"] = 4242
         c.st["kernel_exe"] = "fake.exe"
+        c.st["kernel_created"] = 111
         c.st["system_proxy_modified"] = True
         c.st["proxy_original"] = {"enable": 0, "server": "", "autoconfig": "",
                                   "has_enable": True, "has_server": False, "has_autoconfig": False}
         c._save_state()
-        with mock.patch.object(core, "proc_info", self.alive_proc(set())):
+        with mock.patch.object(core, "proc_identity", self.alive_proc(set())):
             st = c.state()
         self.assertTrue(st["kernel_dead"])
         self.assertTrue(c.st.get("system_proxy_modified"), "state() 不应还原本项目代理")
         self.assertEqual(c.config["proxy"]["active_objects"], ["A"], "state() 不应清空选择")
         self.assertEqual(self.writes, [], "state() 不应写注册表")
         # 看门狗走的 reconcile_dead_kernel 才做清理
-        with mock.patch.object(core, "proc_info", self.alive_proc(set())):
+        with mock.patch.object(core, "proc_identity", self.alive_proc(set())):
             r = c.reconcile_dead_kernel()
         self.assertTrue(r["changed"])
         self.assertFalse(c.st.get("system_proxy_modified"))
@@ -234,6 +238,79 @@ class TestStateReadOnly(Base):
                     t.join(timeout=3)
         finally:
             sys.modules.pop(mod_name, None)
+
+
+class TestCoreProcessIdentity(Base):
+    def _seed(self, c, created=111, exe="fake.exe"):
+        c.st.update({"kernel_pid": 4321, "kernel_exe": exe, "kernel_created": created,
+                     "kernel_preset": "singbox", "protocol": "mixed"})
+        c._save_state()
+
+    def _ident(self, exe="fake.exe", created=111, status="running"):
+        return {"status": status, "alive": status == "running", "exe": exe,
+                "created": created, "winerror": 0, "error": ""}
+
+    def test_pid_reused_by_other_exe_is_not_kernel_alive_and_reconciles_without_kill(self):
+        c = self.make()
+        self._seed(c)
+        ident = self._ident(exe=r"C:\Windows\System32\notepad.exe")
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.subprocess, "run",
+                                  side_effect=AssertionError("不得杀被复用的 PID")):
+            st = c.state()
+            mode = c.mode()
+            r = c.reconcile_dead_kernel()
+        self.assertIsNone(st["pid"])
+        self.assertTrue(st["kernel_dead"])
+        self.assertEqual(st["kernel_process_status"], "exited")
+        self.assertIn("复用", st["kernel_process_error"])
+        self.assertEqual(mode["mode"], "off")
+        self.assertTrue(r.get("changed"))
+        self.assertIsNone(c.st.get("kernel_pid"))
+
+    def test_pid_reused_by_same_exe_new_created_is_not_alive(self):
+        c = self.make()
+        self._seed(c, created=111)
+        ident = self._ident(created=999)
+        with mock.patch.object(core, "proc_identity", return_value=ident):
+            st = c.state()
+            mode = c.mode()
+        self.assertIsNone(st["pid"])
+        self.assertTrue(st["kernel_dead"], "身份不匹配按原进程已退出处理")
+        self.assertEqual(mode["mode"], "off")
+        self.assertIn("创建时间", st["kernel_process_error"])
+
+    def test_legacy_missing_created_is_unknown_and_preserved(self):
+        c = self.make()
+        self._seed(c, created=None)
+        ident = self._ident(created=111)
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.subprocess, "run",
+                                  side_effect=AssertionError("身份不完整不得杀")):
+            st = c.state()
+            r = c.reconcile_dead_kernel()
+        self.assertEqual(st["kernel_process_status"], "unknown")
+        self.assertIsNone(st["pid"])
+        self.assertFalse(st["kernel_dead"])
+        self.assertIn("创建时间", st["kernel_process_error"])
+        self.assertTrue(r.get("unknown"))
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
+
+    def test_identity_query_unknown_is_fail_closed(self):
+        c = self.make()
+        self._seed(c)
+        ident = {"status": "unknown", "alive": False, "exe": None, "created": None,
+                 "winerror": 5, "error": "OpenProcess 拒绝访问（ERROR_ACCESS_DENIED）"}
+        with mock.patch.object(core, "proc_identity", return_value=ident), \
+                mock.patch.object(core.subprocess, "run",
+                                  side_effect=AssertionError("状态未知不得杀")):
+            st = c.state()
+            r = c.reconcile_dead_kernel()
+        self.assertEqual(st["kernel_process_status"], "unknown")
+        self.assertIsNone(st["pid"])
+        self.assertIn("ACCESS_DENIED", st["kernel_process_error"])
+        self.assertTrue(r.get("unknown"))
+        self.assertEqual(c.st.get("kernel_pid"), 4321)
 
 
 class TestProxyRepair(Base):
@@ -456,7 +533,8 @@ class TestSetActiveRealState(Base):
     def _fake_start(self, c):
         def fake(preset_id, *a, **k):
             c.st.update({"kernel_pid": 4242, "kernel_exe": "fake.exe",
-                         "kernel_preset": preset_id, "protocol": "mixed"})
+                         "kernel_created": 111, "kernel_preset": preset_id,
+                         "protocol": "mixed"})
             c._save_state()
             return {"ok": True, "pid": 4242, "port": 17890}
         return fake
@@ -464,7 +542,7 @@ class TestSetActiveRealState(Base):
     def test_no_kernel_rolls_back_selection(self):
         c = self.make()
         with mock.patch.object(core.Core, "_selected_kernel_id", return_value=""), \
-                mock.patch.object(core, "proc_info", self.alive_proc(set())), \
+                mock.patch.object(core, "proc_identity", self.alive_proc(set())), \
                 mock.patch.object(core.Core, "start") as start:
             r = c.set_active_objects(["A"])
         self.assertFalse(r["ok"])
@@ -481,7 +559,7 @@ class TestSetActiveRealState(Base):
         self.write_config(cfg)
         c = self.make()
         with mock.patch.object(core.Core, "start", return_value={"ok": False, "error": "boom"}), \
-                mock.patch.object(core, "proc_info", self.alive_proc(set())):
+                mock.patch.object(core, "proc_identity", self.alive_proc(set())):
             r = c.set_active_objects(["A", "B"])
         self.assertFalse(r["ok"])
         self.assertTrue(r["rolled_back"])
@@ -495,7 +573,7 @@ class TestSetActiveRealState(Base):
     def test_kernel_runs_but_browser_apply_fails_is_partial_not_applied(self):
         c = self.make()
         c.start = self._fake_start(c)
-        with mock.patch.object(core, "proc_info", self.alive_proc({4242})):
+        with mock.patch.object(core, "proc_identity", self.alive_proc({4242})):
             r = c.set_active_objects(["A"])
         self.assertTrue(r["ok"])
         self.assertTrue(r["saved"])
@@ -513,11 +591,12 @@ class TestSetActiveRealState(Base):
         self.write_config(cfg)
         c = self.make()
         c.st.update({"kernel_pid": 4242, "kernel_exe": "fake.exe",
-                     "kernel_preset": "singbox", "protocol": "mixed"})
+                     "kernel_created": 111, "kernel_preset": "singbox",
+                     "protocol": "mixed"})
         c._save_state()
         with mock.patch.object(core.Core, "_selected_kernel_id", return_value="xray"), \
                 mock.patch.object(core.Core, "switch_kernel", return_value={"ok": False, "error": "切不过去"}), \
-                mock.patch.object(core, "proc_info", self.alive_proc({4242})):
+                mock.patch.object(core, "proc_identity", self.alive_proc({4242})):
             r = c.set_active_objects(["A"])
         self.assertTrue(r["ok"])
         self.assertEqual(r["status"], "partial")
@@ -532,11 +611,12 @@ class TestSetActiveRealState(Base):
             entered.set()
             release.wait(3)
             c.st.update({"kernel_pid": 4242, "kernel_exe": "fake.exe",
-                         "kernel_preset": preset_id, "protocol": "mixed"})
+                         "kernel_created": 111, "kernel_preset": preset_id,
+                         "protocol": "mixed"})
             return {"ok": True, "pid": 4242, "port": 17890}
         c.start = slow_start
         out = {}
-        with mock.patch.object(core, "proc_info", self.alive_proc({4242})):
+        with mock.patch.object(core, "proc_identity", self.alive_proc({4242})):
             t1 = threading.Thread(target=lambda: out.__setitem__("r1", c.set_active_objects(["A"])))
             t1.start()
             self.assertTrue(entered.wait(2), "第一个操作应进入 start")
@@ -550,6 +630,29 @@ class TestSetActiveRealState(Base):
         self.assertTrue(out["r1"]["ok"])
         self.assertTrue(out["r2"]["ok"])
         self.assertEqual(c.config["proxy"]["active_objects"], [])
+
+
+class TestObjectIdValidation(Base):
+    def test_object_add_rejects_unsafe_id_and_accepts_safe_id(self):
+        c = self.make()
+        exe = self.tmp / "browser.exe"
+        exe.write_text("stub", encoding="utf-8")
+        bad = c.object_add({"id": "x');alert(1);//", "name": "测试", "path": str(exe)})
+        self.assertFalse(bad.get("ok"))
+        self.assertIn("ID", bad.get("error", ""))
+        good = c.object_add({"id": "obj-safe_1:a", "name": "测试", "path": str(exe)})
+        self.assertTrue(good.get("ok"), good.get("error"))
+        self.assertEqual(good.get("id"), "obj-safe_1:a")
+        self.assertFalse(c.object_add({"id": "obj-2", "name": "bad\nname", "path": str(exe)}).get("ok"))
+        self.assertFalse(c.object_update("obj-safe_1:a", "not-a-dict").get("ok"))
+
+    def test_nodes_api_rejects_unsafe_tag(self):
+        c = self.make()
+        bad = c.nodes_patch("t');alert(1)//", {"enabled": True})
+        self.assertFalse(bad.get("ok"))
+        self.assertIn("tag", bad.get("error", ""))
+        self.assertFalse(c.nodes_delete("bad tag").get("ok"))
+        self.assertFalse(c.pool_select("bad tag").get("ok"))
 
 
 class TestServiceSecurity(Base):
@@ -586,6 +689,17 @@ class TestServiceSecurity(Base):
         cfg3["service"]["auth_token"] = ""
         self.assertFalse(c.save_config(cfg3).get("ok"))
 
+    def test_auth_enabled_requires_token_even_when_lan_disabled(self):
+        c = self.make()
+        cfg = self._cfg(c)
+        cfg["service"].update({"allow_lan": False, "auth_enabled": True, "auth_token": ""})
+        r = c.save_config(cfg)
+        self.assertFalse(r.get("ok"))
+        self.assertIn("auth_token", r.get("error", ""))
+        cfg["service"]["auth_token"] = "local-token"
+        r2 = c.save_config(cfg)
+        self.assertTrue(r2.get("ok"), r2.get("error"))
+
     def test_bind_must_be_loopback_when_lan_disabled(self):
         c = self.make()
         for bad in ("0.0.0.0", "192.168.1.5"):
@@ -602,7 +716,7 @@ class TestServiceSecurity(Base):
 
 
 class TestServerOriginSecurity(Base):
-    """来源校验按真实 socket peer 地址，不信任 Host 头；认证 fail-closed。"""
+    """Host/Origin/Content-Type/认证安全边界。"""
 
     def _load_server(self):
         self.set_reg()
@@ -617,42 +731,226 @@ class TestServerOriginSecurity(Base):
         return mod
 
     @staticmethod
-    def _handler(mod, peer, host="localhost", auth=None):
+    def _handler(mod, peer, host="127.0.0.1:8801", auth=None, **headers):
         h = object.__new__(mod.Handler)
         h.client_address = (peer, 12345)
         h.headers = {"Host": host}
         if auth is not None:
             h.headers["Authorization"] = auth
+        h.headers.update(headers)
         return h
+
+    def _service(self, **kw):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        svc.update(kw)
+        return svc
 
     def test_forged_host_from_remote_peer_rejected(self):
         mod = self._load_server()
-        mod.C.config = {"service": {"allow_lan": False, "auth_enabled": False}}
-        h = self._handler(mod, "192.168.1.50", host="localhost")
-        self.assertFalse(mod.Handler._host_ok(h), "非回环来源伪造 Host: localhost 不得绕过")
-        h2 = self._handler(mod, "10.0.0.8", host="127.0.0.1")
+        mod.C.config = {"service": self._service()}
+        h = self._handler(mod, "192.168.1.50", host="localhost:8801")
+        self.assertFalse(mod.Handler._host_ok(h), "非回环来源伪造 Host 不得绕过")
+        h2 = self._handler(mod, "10.0.0.8", host="127.0.0.1:8801")
         self.assertFalse(mod.Handler._host_ok(h2))
 
-    def test_loopback_peer_allowed_regardless_of_host_header(self):
+    def test_valid_local_hosts_allowed_and_evil_hosts_rejected(self):
         mod = self._load_server()
-        mod.C.config = {"service": {"allow_lan": False, "auth_enabled": False}}
-        for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-            h = self._handler(mod, peer, host="evil.example")
-            self.assertTrue(mod.Handler._host_ok(h), peer)
+        mod.C.config = {"service": self._service()}
+        for host in ("localhost:8801", "127.0.0.1:8801", "[::1]:8801"):
+            h = self._handler(mod, "127.0.0.1", host=host)
+            self.assertTrue(mod.Handler._host_ok(h), host)
+        for host in ("evil.example:8801", "localhost:9999", "127.0.0.1:9999",
+                     "127.0.0.1", "", "localhost:8801,evil.example"):
+            h = self._handler(mod, "127.0.0.1", host=host)
+            self.assertFalse(mod.Handler._host_ok(h), host)
 
-    def test_allow_lan_allows_remote_peer(self):
+    def test_allow_lan_allows_remote_peer_with_matching_host_port(self):
         mod = self._load_server()
-        mod.C.config = {"service": {"allow_lan": True, "auth_enabled": True, "auth_token": "t"}}
-        self.assertTrue(mod.Handler._host_ok(self._handler(mod, "192.168.1.50")))
+        mod.C.config = {"service": self._service(allow_lan=True, auth_enabled=True, auth_token="t")}
+        self.assertTrue(mod.Handler._host_ok(self._handler(mod, "192.168.1.50",
+                                                           host="192.168.1.50:8801")))
+        self.assertFalse(mod.Handler._host_ok(self._handler(mod, "192.168.1.50",
+                                                            host="192.168.1.50:9999")))
 
     def test_auth_ok_compare_and_fail_closed(self):
         mod = self._load_server()
-        mod.C.config = {"service": {"auth_enabled": True, "auth_token": "secret"}}
+        mod.C.config = {"service": self._service(auth_enabled=True, auth_token="secret")}
         self.assertTrue(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer secret")))
         self.assertFalse(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer wrong")))
-        mod.C.config = {"service": {"auth_enabled": True, "auth_token": ""}}
+        mod.C.config = {"service": self._service(auth_enabled=True, auth_token="")}
         self.assertFalse(mod.Handler._auth_ok(self._handler(mod, "127.0.0.1", auth="Bearer ")))
 
+    def test_origin_and_sec_fetch_rules(self):
+        mod = self._load_server()
+        mod.C.config = {"service": self._service()}
+        h = self._handler(mod, "127.0.0.1", **{"Origin": "http://127.0.0.1:8801"})
+        self.assertTrue(mod.Handler._origin_ok(h))
+        bad = self._handler(mod, "127.0.0.1", **{"Origin": "http://evil.example:8801"})
+        self.assertFalse(mod.Handler._origin_ok(bad))
+        bad_port = self._handler(mod, "127.0.0.1", **{"Origin": "http://127.0.0.1:9999"})
+        self.assertFalse(mod.Handler._origin_ok(bad_port))
+        no_origin = self._handler(mod, "127.0.0.1")
+        self.assertTrue(mod.Handler._origin_ok(no_origin), "本地非浏览器客户端没有 Origin 仍允许")
+        cross = self._handler(mod, "127.0.0.1", **{"Sec-Fetch-Site": "cross-site"})
+        self.assertFalse(mod.Handler._sec_fetch_ok(cross))
+        same = self._handler(mod, "127.0.0.1", **{"Sec-Fetch-Site": "same-origin"})
+        self.assertTrue(mod.Handler._sec_fetch_ok(same))
+
+    def _start_server(self, service=None):
+        mod = self._load_server()
+        svc = self._service(**(service or {}))
+        mod.C.config = {"service": svc}
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+        port = srv.server_address[1]
+        svc["port"] = port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        def stop():
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+        self.addCleanup(stop)
+        return mod, port
+
+    @staticmethod
+    def _req(port, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            data = resp.read().decode("utf-8", "replace")
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def test_http_state_changing_requests_enforce_origin_fetch_site_and_content_type(self):
+        _mod, port = self._start_server()
+        body = json.dumps({"action": "log.tail", "params": {"n": 1}})
+        # 合法本地 Python 客户端（无 Origin，application/json）仍可正常访问
+        st, data = self._req(port, "POST", "/api/action", body,
+                             {"Content-Type": "application/json"})
+        self.assertEqual(st, 200, data)
+        # Origin 不匹配
+        st, _ = self._req(port, "POST", "/api/action", body,
+                          {"Content-Type": "application/json",
+                           "Origin": "http://evil.example"})
+        self.assertEqual(st, 403)
+        # 跨站 Sec-Fetch-Site
+        st, _ = self._req(port, "POST", "/api/action", body,
+                          {"Content-Type": "application/json",
+                           "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st, 403)
+        # text/plain 里的 JSON 不得绕过
+        st, _ = self._req(port, "POST", "/api/action", body,
+                          {"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+        # PUT 同样检查 Content-Type
+        st, _ = self._req(port, "PUT", "/api/config", "{}",
+                          {"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+
+    def test_http_lan_bearer_still_works(self):
+        _mod, port = self._start_server({"allow_lan": True, "auth_enabled": True,
+                                         "auth_token": "lan-secret"})
+        body = json.dumps({"action": "log.tail", "params": {"n": 1}})
+        st, _ = self._req(port, "POST", "/api/action", body,
+                          {"Content-Type": "application/json"})
+        self.assertEqual(st, 401)
+        st, data = self._req(port, "POST", "/api/action", body,
+                             {"Content-Type": "application/json",
+                              "Authorization": "Bearer lan-secret"})
+        self.assertEqual(st, 200, data)
+
+
+
+class TestServerStartupBoundaries(Base):
+    """单实例锁/绑定失败不得误停现有面板；启动副作用延迟到 bind 成功后。"""
+
+    def _load_server(self):
+        self.set_reg()
+        c = self.make()
+        c._save_state()
+        name = "server_startup_test_mod"
+        spec = importlib.util.spec_from_file_location(name, ROOT / "server.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        self.addCleanup(lambda: sys.modules.pop(name, None))
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _svc(self, **kw):
+        svc = {"bind": "127.0.0.1", "port": 8801, "allow_lan": False,
+               "auth_enabled": False, "auth_token": ""}
+        svc.update(kw)
+        return {"service": svc}
+
+    def test_second_instance_lock_blocks_before_any_side_effect(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        held = mod._InstanceLock(lock_path)
+        self.assertTrue(held.acquire())
+        self.addCleanup(held.release)
+        mod.C = mock.Mock()
+        mod.C.config = self._svc()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", side_effect=AssertionError("不得 bind")), \
+                mock.patch.object(mod, "_start_watchdog", side_effect=AssertionError("不得起看门狗")), \
+                mock.patch.object(mod.atexit, "register", side_effect=AssertionError("不得注册退出")), \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 1)
+        mod.C.startup.assert_not_called()
+        mod.C.shutdown.assert_not_called()
+
+    def test_bind_failure_does_not_shutdown_or_start_watchdog_and_releases_lock(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        mod.C = mock.Mock()
+        mod.C.config = self._svc()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", side_effect=OSError("port in use")), \
+                mock.patch.object(mod, "_start_watchdog") as wd, \
+                mock.patch.object(mod.atexit, "register") as reg, \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 1)
+        mod.C.startup.assert_not_called()
+        mod.C.shutdown.assert_not_called()
+        wd.assert_not_called()
+        reg.assert_not_called()
+        # 失败后必须释放锁，下一次启动才能继续
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
+
+    def test_normal_startup_runs_after_bind_and_shutdown_once(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        order = []
+        mod.C = mock.Mock()
+        mod.C.config = self._svc()
+        mod.C.startup.side_effect = lambda: order.append("startup")
+        mod.C.local_ensure.side_effect = lambda: order.append("local")
+        mod.C.shutdown.side_effect = lambda: order.append("shutdown")
+        srv = mock.Mock()
+        srv.serve_forever.side_effect = KeyboardInterrupt
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(mod, "_start_watchdog",
+                                  side_effect=lambda c: order.append("watchdog")), \
+                mock.patch.object(mod.atexit, "register",
+                                  side_effect=lambda fn: order.append("atexit")), \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ["startup", "local", "atexit", "watchdog", "shutdown"])
+        mod.C.shutdown.assert_called_once()
+        srv.server_close.assert_called_once()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
 
 
 class TestStaticPathSecurity(Base):
