@@ -551,6 +551,30 @@ def _make_server(bind, port):
     return cls((bind, port), Handler)
 
 
+_STARTUP_CLEANUP_PHASES = ("side_effects", "startup_side_effects", "ready", "failed")
+
+
+def _startup_cleanup_required(core_obj, result=None, started_with_exception=False):
+    """失败退出时是否需要调用 Core.shutdown()。
+
+    优先读 Core 显式暴露的 startup_cleanup_required / startup_phase；
+    仅对兼容的 mock 对象退回 result.cleanup_required；未知异常按可能已进入副作用处理。
+    """
+    flag = getattr(core_obj, "startup_cleanup_required", None)
+    if isinstance(flag, bool):
+        return flag
+    phase = getattr(core_obj, "startup_phase", None)
+    if isinstance(phase, str):
+        return phase in _STARTUP_CLEANUP_PHASES
+    if isinstance(result, dict):
+        if isinstance(result.get("cleanup_required"), bool):
+            return result["cleanup_required"]
+        stage = result.get("stage")
+        if isinstance(stage, str) and stage in _STARTUP_CLEANUP_PHASES:
+            return True
+    return bool(started_with_exception)
+
+
 def main():
     cfg = C.config if isinstance(getattr(C, "config", None), dict) else None
     svc = cfg.get("service") if isinstance(cfg, dict) else None
@@ -596,7 +620,7 @@ def main():
             print(f"端口 {port} 无法绑定：{e}", file=sys.stderr)
             return 1
         srv.daemon_threads = True
-        startup_attempted = False
+        cleanup_required = False
         try:
             # fail-closed：监听0.0.0.0却不开令牌，等于把面板暴露给整个局域网。
             if svc.get("allow_lan") is True:
@@ -616,19 +640,23 @@ def main():
                           file=sys.stderr)
                     return 3
                 print(f"open LAN: token auth {'enabled (new token)' if created else 'active'}; "
-                      f"requests need Authorization: Bearer {token}")
+                      f"令牌只保存在本机 config.json 的 service.auth_token，启动日志不输出令牌")
             # 成功绑定后才执行启动副作用，避免第二个实例或绑定失败实例误停现有内核/TUN。
-            startup_attempted = True
             try:
                 started = C.startup()
             except Exception as e:  # noqa: BLE001
+                cleanup_required = _startup_cleanup_required(
+                    C, None, started_with_exception=True)
                 print("核心初始化失败，拒绝继续监听：" + str(e), file=sys.stderr)
                 return 4
             if not isinstance(started, dict) or started.get("ok") is not True:
+                cleanup_required = _startup_cleanup_required(
+                    C, started, started_with_exception=False)
                 why = (started.get("error") if isinstance(started, dict) else
                        f"返回值不是对象（{type(started).__name__}）")
                 print("核心初始化失败，拒绝继续监听：" + str(why or "未知错误"), file=sys.stderr)
                 return 4
+            cleanup_required = True
             try:
                 # 默认全部使用go自带配置：缺生效副本时自动从kernels\ 原件补齐，不需要用户填路径模板。
                 C.local_ensure()
@@ -642,8 +670,11 @@ def main():
             except KeyboardInterrupt:
                 pass
         finally:
-            if startup_attempted:
-                C.shutdown()
+            if cleanup_required:
+                try:
+                    C.shutdown()
+                except Exception as e:  # noqa: BLE001
+                    print("清理运行状态失败：" + str(e), file=sys.stderr)
             srv.server_close()
             srv = None
         return 0

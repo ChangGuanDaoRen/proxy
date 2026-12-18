@@ -63,6 +63,10 @@ class TestNormalize(unittest.TestCase):
             cb.normalize_outlet({"type": "quic", "host": "127.0.0.1", "port": 1})
         with self.assertRaises(cb.ConfigError):
             cb.normalize_outlet({"type": "socks", "host": "127.0.0.1", "port": 0})
+        for bad_port in (True, False, "17890", 65536):
+            with self.assertRaises(cb.ConfigError, msg=repr(bad_port)):
+                cb.normalize_outlet({"type": "socks", "host": "127.0.0.1",
+                                     "port": bad_port})
 
 
 class TestStructure(unittest.TestCase):

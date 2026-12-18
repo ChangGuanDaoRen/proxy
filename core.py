@@ -559,6 +559,10 @@ class Core:
         self.probe_result = None  # 最近一次「出口探测」结果，仅内存保存，不落state.json
         self._log_handle = None
         self._startup_done = False
+        # 显式暴露启动阶段与清理责任：server.py 据此决定失败时是否调用 shutdown，
+        # 不能仅凭「调用过 startup」就清理（配置持久化阶段失败尚未产生任何副作用）。
+        self.startup_phase = "idle"
+        self.startup_cleanup_required = False
         self._deferred_config = None
         self._deferred_partial_write = False
         self._nodes_recovery = {"ok": True, "status": "not_run", "error": "",
@@ -575,25 +579,49 @@ class Core:
         """执行启动期副作用（配置迁移、孤儿自愈、TUN 状态恢复），幂等。
 
         server.py 在拿到单实例锁并成功 bind 之后才调用；测试/直接 Core() 默认立即执行。
+        配置持久化阶段（尚未产生任何运行期副作用）失败时不承担清理责任；
+        一旦进入恢复/迁移等副作用阶段，startup_cleanup_required 置 True，
+        即使随后抛异常，调用方也应执行 shutdown 清理。
         """
         if getattr(self, "_startup_done", False):
-            return {"ok": True, "already": True}
+            return {"ok": True, "already": True,
+                    "cleanup_required": bool(getattr(self, "startup_cleanup_required", False))}
         with self.lock:
             if self._startup_done:
-                return {"ok": True, "already": True}
-            persisted = self._persist_deferred_config()
+                return {"ok": True, "already": True,
+                        "cleanup_required": bool(getattr(self, "startup_cleanup_required", False))}
+            self.startup_phase = "config"
+            self.startup_cleanup_required = False
+            try:
+                persisted = self._persist_deferred_config()
+            except Exception as e:  # noqa: BLE001
+                self.startup_phase = "config_failed"
+                self.startup_cleanup_required = False
+                return {"ok": False, "stage": "config", "cleanup_required": False,
+                        "error": f"首次配置持久化失败：{type(e).__name__}: {e}"}
             if not isinstance(persisted, dict) or persisted.get("ok") is not True:
                 err = (persisted or {}).get("error") if isinstance(persisted, dict) else "返回值非法"
-                return {"ok": False, "stage": "config",
+                self.startup_phase = "config_failed"
+                self.startup_cleanup_required = False
+                return {"ok": False, "stage": "config", "cleanup_required": False,
                         "error": str(err or "首次配置持久化失败")}
-            if node_pool is not None:
-                self._recover_nodes_at_startup()
-            self._cleanup_runtime()
-            self._migrate_proxy_objects()
-            self._clear_stale_fetch_errors()
-            self._startup_side_effects()
-            self._startup_done = True
-            return {"ok": True}
+            # 从这一步起可能改动运行现场，失败时需要调用方执行 shutdown 清理。
+            self.startup_phase = "side_effects"
+            self.startup_cleanup_required = True
+            try:
+                if node_pool is not None:
+                    self._recover_nodes_at_startup()
+                self._cleanup_runtime()
+                self._migrate_proxy_objects()
+                self._clear_stale_fetch_errors()
+                self._startup_side_effects()
+                self._startup_done = True
+                self.startup_phase = "ready"
+                return {"ok": True, "cleanup_required": True}
+            except Exception:
+                self.startup_phase = "failed"
+                self.startup_cleanup_required = True
+                raise
 
     def _recover_nodes_at_startup(self):
         """启动期节点库提交恢复：必须先取得跨进程节点库锁，锁占用时不强制恢复。"""
@@ -643,6 +671,18 @@ class Core:
     def _nodes_recovery_error_locked(self, mod, nodes_path=None):
         """在已持有节点库锁的前提下执行/确认恢复；返回空串表示可安全写入。"""
         path = str(nodes_path or (RUNTIME / "pools" / "nodes.json"))
+        if nodes_path is None:
+            try:
+                np_nodes = getattr(mod, "NODES_JSON", None)
+                if np_nodes and os.path.abspath(str(np_nodes)) != os.path.abspath(path):
+                    j_np = os.path.join(os.path.dirname(os.path.abspath(str(np_nodes))),
+                                        ".commit-journal.json")
+                    j_rt = os.path.join(os.path.dirname(os.path.abspath(path)),
+                                        ".commit-journal.json")
+                    if os.path.isfile(j_np) and not os.path.isfile(j_rt):
+                        path = str(np_nodes)
+            except Exception:
+                pass
         try:
             rec = mod.recover_library_commit(path, quiet=True)
             if not isinstance(rec, dict) or rec.get("ok") is False:
@@ -1220,8 +1260,9 @@ class Core:
         old_svc = (self.config.get("service") or {}) if isinstance(getattr(self, "config", None), dict) else {}
         px = new_cfg.get("proxy") or {}
         up = px.get("unified_port")
-        if not isinstance(up, int) or not (1 <= up <= 65535):
-            return {"ok": False, "error": "统一代理端口必须是1-65535的整数"}
+        if isinstance(up, bool) or not isinstance(up, int) or not (1 <= up <= 65535):
+            return {"ok": False,
+                    "error": "统一代理端口必须是1-65535的整数（不能是布尔值或字符串）"}
         if svc["port"] == up:
             return {"ok": False, "error": "面板端口与统一代理端口不能相同"}
         if new_cfg.get("tun_enabled") and not isinstance(new_cfg.get("tun"), dict):
@@ -4090,39 +4131,92 @@ class Core:
         return out
 
     def nodes_state(self):
-        """节点页数据：全部节点（已脱敏）+ meta + pool.json生成信息。"""
+        """节点页数据：在节点库锁内读取同一代 nodes/meta/pool 状态并脱敏返回。"""
         mod = self._pool()
-        all_nodes = mod.load_nodes()
-        meta = mod.load_meta()
-        pool_path = Path(mod.POOL_JSON)
-        try:
-            st = pool_path.stat()
-            gen = {"path": str(pool_path), "size": st.st_size,
-                   "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))}
-        except OSError:
-            gen = {"path": str(pool_path), "size": 0, "mtime": ""}
-        cur, mode_s, pid = None, None, self.st.get("kernel_pid")
-        manual = meta.get("manual_tag")
-        if (self.st.get("kernel_preset") or "") == "pool" and pid and self._kernel_alive():
-            try:
-                cur = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
-            except Exception:
-                cur = None
-            mode_s = "manual" if manual else "auto"
+        pid = self.st.get("kernel_pid")
         klive = self._kernel_alive()
         kern = {"running": bool(klive),
                 "preset": (self.st.get("kernel_preset") or "") if klive else "",
                 "pid": int(pid) if klive else None,
                 "pool": bool(klive) and (self.st.get("kernel_preset") or "") == "pool"}
+        base = {"ok": False, "status": "error", "error": "",
+                "meta": {}, "gen": {"path": str(Path(mod.POOL_JSON)), "size": 0, "mtime": ""},
+                "clash_api": mod.CLASH_API, "current": None, "mode": None,
+                "manual_tag": None, "kernel": kern, "nodes": [],
+                "recovery": dict(getattr(self, "_nodes_recovery", {}) or {}),
+                "recovery_ok": False, "recovery_error": ""}
+        try:
+            with mod.nodes_lock(timeout=0.2):
+                rec = dict(getattr(self, "_nodes_recovery", {}) or {})
+                if not rec.get("ok"):
+                    rerr = str(rec.get("error") or "节点库提交恢复未完成")
+                    base.update({
+                        "status": "recovery_error",
+                        "error": "节点库提交恢复未完成，节点库暂不可写：" + rerr,
+                        "recovery": rec, "recovery_ok": False, "recovery_error": rerr,
+                    })
+                    return base
+                journal = os.path.join(os.path.dirname(os.path.abspath(mod.NODES_JSON)),
+                                       ".commit-journal.json")
+                if os.path.isfile(journal):
+                    rerr = "节点库存在未完成的提交记录（.commit-journal.json），需先完成恢复，读取接口不自动修改文件"
+                    rec2 = dict(rec)
+                    rec2.update({"ok": False, "status": "error", "error": rerr})
+                    base.update({
+                        "status": "recovery_error",
+                        "error": "节点库提交恢复未完成，节点库暂不可写：" + rerr,
+                        "recovery": rec2, "recovery_ok": False, "recovery_error": rerr,
+                    })
+                    return base
+                all_nodes, meta = mod.load_library()
+                pool_path = Path(mod.POOL_JSON)
+                try:
+                    st = pool_path.stat()
+                    gen = {"path": str(pool_path), "size": st.st_size,
+                           "mtime": time.strftime("%Y-%m-%d %H:%M:%S",
+                                                  time.localtime(st.st_mtime))}
+                except OSError:
+                    gen = {"path": str(pool_path), "size": 0, "mtime": ""}
+        except mod.LockError as exc:
+            rec = dict(getattr(self, "_nodes_recovery", {}) or {})
+            rec_ok = bool(rec.get("ok"))
+            base.update({
+                "status": "locked", "locked": True, "busy": True,
+                "error": "节点库被占用，暂时无法读取：" + str(exc),
+                "recovery": rec, "recovery_ok": rec_ok,
+                "recovery_error": "" if rec_ok else str(rec.get("error") or ""),
+            })
+            return base
+        except mod.NodesReadError as exc:
+            rec = dict(getattr(self, "_nodes_recovery", {}) or {})
+            rec_ok = bool(rec.get("ok"))
+            base.update({
+                "status": "read_error",
+                "error": "读取节点库失败：" + str(exc),
+                "recovery": rec, "recovery_ok": rec_ok,
+                "recovery_error": "" if rec_ok else str(rec.get("error") or ""),
+            })
+            return base
+        cur, mode_s = None, None
+        manual = meta.get("manual_tag")
+        if (self.st.get("kernel_preset") or "") == "pool" and pid and klive:
+            try:
+                cur = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
+            except Exception:
+                cur = None
+            mode_s = "manual" if manual else "auto"
         rec = dict(getattr(self, "_nodes_recovery", {}) or {})
         rec_ok = bool(rec.get("ok"))
-        out = {"ok": True, "meta": meta, "gen": gen, "clash_api": mod.CLASH_API,
-               "current": cur, "mode": mode_s, "manual_tag": manual, "kernel": kern,
+        out = {"ok": True, "status": "ok", "meta": meta, "gen": gen,
+               "clash_api": mod.CLASH_API, "current": cur, "mode": mode_s,
+               "manual_tag": manual, "kernel": kern,
                "nodes": [self._node_public(n) for n in all_nodes],
+               "empty": len(all_nodes) == 0,
                "recovery": rec, "recovery_ok": rec_ok,
                "recovery_error": "" if rec_ok else str(rec.get("error") or "")}
         if not rec_ok:
             out["ok"] = False
+            out["status"] = "recovery_error"
             out["error"] = "节点库提交恢复未完成，节点库暂不可写：" + out["recovery_error"]
         return out
 
@@ -4139,40 +4233,120 @@ class Core:
 
     @_locked
     def pool_select(self, tag=None):
-        """手动指定出口：让pool.json里selector proxy指向某条节点（tag为空则回到auto）。"""
+        """手动指定出口：锁内校验/切换/读回/持久化，失败时按实际情况补偿并如实报告。"""
         if node_pool is None:
             return {"ok": False, "error": "节点池模块nodes.py不可用：" + _NODES_IMPORT_ERROR}
+        mod = node_pool
         tag = (tag or "").strip() or None
         if tag and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", tag):
             return {"ok": False, "error": "节点tag格式不合法"}
-        pid = self.st.get("kernel_pid")
-        if (self.st.get("kernel_preset") or "") != "pool" or not pid or not self._kernel_alive():
-            return {"ok": False, "error": "节点池内核没在跑，先点『一键生成并应用』"}
-        want = "auto"
-        if tag:
-            rec = next((n for n in node_pool.load_nodes() if n.get("tag") == tag), None)
-            if not rec:
-                return {"ok": False, "error": "找不到节点 " + tag}
-            if not rec.get("enabled"):
-                return {"ok": False, "error": "节点 " + tag + " 未启用，先勾选启用再选它"}
-            want = tag
         try:
-            self._clash_api("PUT", "/proxies/proxy", {"name": want})
-            now = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
-        except Exception as exc:
-            return {"ok": False, "error": "clash_api调用失败：%s: %s" % (type(exc).__name__, exc)}
-        try:
-            with node_pool.nodes_lock(timeout=5.0):
-                rerr = self._nodes_recovery_error_locked(node_pool)
+            with mod.nodes_lock(timeout=5.0):
+                rerr = self._nodes_recovery_error_locked(mod)
                 if rerr:
-                    return {"ok": False, "error": rerr}
-                node_pool.set_manual(tag)      # 记住选择，下次rebuild的selector.default跟着走
-        except node_pool.LockError as exc:
-            return {"ok": False, "error": "节点库被占用，未写入手动选择：" + str(exc)}
-        except Exception as exc:
-            self.log("写meta.manual_tag失败: %s" % exc)
-            return {"ok": False, "error": "写meta.manual_tag失败：%s" % exc}
-        return {"ok": True, "mode": "manual" if tag else "auto", "tag": tag, "now": now}
+                    return {"ok": False, "status": "recovery_error", "error": rerr}
+                pid = self.st.get("kernel_pid")
+                if ((self.st.get("kernel_preset") or "") != "pool" or not pid
+                        or not self._kernel_alive()):
+                    return {"ok": False,
+                            "error": "节点池内核没在跑，先点『一键生成并应用』"}
+                try:
+                    all_nodes, meta = mod.load_library()
+                except mod.NodesReadError as exc:
+                    return {"ok": False, "status": "read_error",
+                            "error": "读取节点库失败，未执行切换：" + str(exc)}
+                old_manual = meta.get("manual_tag")
+                want = "auto"
+                if tag:
+                    rec = next((n for n in all_nodes if n.get("tag") == tag), None)
+                    if not rec:
+                        return {"ok": False, "status": "not_found",
+                                "error": "找不到节点 " + tag}
+                    if not rec.get("enabled"):
+                        return {"ok": False, "status": "disabled",
+                                "error": "节点 " + tag + " 未启用，先勾选启用再选它"}
+                    want = tag
+                try:
+                    prev_now = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
+                except Exception as exc:
+                    return {"ok": False,
+                            "error": "clash_api读回当前节点失败：%s: %s" % (
+                                type(exc).__name__, exc)}
+                try:
+                    self._clash_api("PUT", "/proxies/proxy", {"name": want})
+                    now = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
+                except Exception as exc:
+                    return {"ok": False, "status": "clash_api_failed",
+                            "error": "clash_api调用失败：%s: %s" % (
+                                type(exc).__name__, exc),
+                            "runtime": {"before": prev_now, "target": want,
+                                        "switched": False},
+                            "persisted": {"written": False, "manual_tag": old_manual}}
+                if now != want:
+                    return {"ok": False, "status": "readback_mismatch",
+                            "error": "clash_api 切换后读回节点不一致：期望 %r，实际 %r" % (
+                                want, now),
+                            "requested": want, "now": now,
+                            "runtime": {"before": prev_now, "target": want,
+                                        "current": now, "switched": False},
+                            "persisted": {"written": False, "manual_tag": old_manual}}
+                try:
+                    mod.set_manual(tag)
+                except Exception as exc:
+                    persist_err = "%s: %s" % (type(exc).__name__, exc)
+                    restored_now = None
+                    restore_error = ""
+                    restored = False
+                    if prev_now:
+                        try:
+                            self._clash_api("PUT", "/proxies/proxy", {"name": prev_now})
+                            restored_now = (self._clash_api(
+                                "GET", "/proxies/proxy") or {}).get("now")
+                            restored = (restored_now == prev_now)
+                            if not restored:
+                                restore_error = "恢复后读回仍不一致：期望 %r，实际 %r" % (
+                                    prev_now, restored_now)
+                        except Exception as exc2:
+                            restore_error = "%s: %s" % (type(exc2).__name__, exc2)
+                    else:
+                        restore_error = "切换前读不到原运行时节点，无法恢复"
+                    if restored:
+                        return {"ok": False, "status": "persist_failed_runtime_restored",
+                                "rolled_back": True, "partial_failure": False,
+                                "persist_failed": True, "runtime_switched": True,
+                                "runtime_restored": True,
+                                "error": "写meta.manual_tag失败，已恢复原运行时选择：" + persist_err,
+                                "runtime": {"before": prev_now, "target": want,
+                                            "current": restored_now, "switched": True,
+                                            "restored": True},
+                                "persisted": {"written": False, "manual_tag": old_manual,
+                                              "error": persist_err},
+                                "runtime_now": restored_now, "manual_tag": old_manual}
+                    return {"ok": False, "status": "partial_failure",
+                            "partial_failure": True, "rolled_back": False,
+                            "persist_failed": True, "runtime_switched": True,
+                            "runtime_restored": False,
+                            "error": ("写meta.manual_tag失败且恢复原运行时选择失败：" + persist_err
+                                      + ("；" + restore_error if restore_error else "")),
+                            "runtime": {"before": prev_now, "target": want,
+                                        "current": (restored_now if restored_now is not None else now),
+                                        "switched": True, "restored": False,
+                                        "error": restore_error},
+                            "persisted": {"written": False, "manual_tag": old_manual,
+                                          "error": persist_err},
+                            "runtime_now": restored_now if restored_now is not None else now,
+                            "manual_tag": old_manual}
+                return {"ok": True, "status": "ok", "mode": "manual" if tag else "auto",
+                        "tag": tag, "now": now,
+                        "runtime": {"before": prev_now, "target": want,
+                                    "current": now, "switched": True},
+                        "persisted": {"written": True, "manual_tag": tag}}
+        except mod.LockError as exc:
+            return {"ok": False, "status": "locked", "locked": True, "busy": True,
+                    "error": "节点库被占用，未执行切换：" + str(exc)}
+        except mod.NodesReadError as exc:
+            return {"ok": False, "status": "read_error",
+                    "error": "读取节点库失败，未执行切换：" + str(exc)}
 
     @_locked
     def nodes_test(self, workers=8, timeout=5000, url=None):
@@ -4185,13 +4359,17 @@ class Core:
             with mod.nodes_lock(timeout=5.0):
                 rerr = self._nodes_recovery_error_locked(mod)
                 if rerr:
-                    return {"ok": False, "error": rerr}
+                    return {"ok": False, "status": "recovery_error", "error": rerr}
                 return self._nodes_test_locked(mod, workers, timeout, url)
         except mod.LockError as exc:
-            return {"ok": False, "error": "节点库被占用，未执行测速：" + str(exc)}
+            return {"ok": False, "status": "locked",
+                    "error": "节点库被占用，未执行测速：" + str(exc)}
+        except mod.NodesReadError as exc:
+            return {"ok": False, "status": "read_error",
+                    "error": "读取节点库失败，未执行测速：" + str(exc)}
 
     def _nodes_test_locked(self, mod, workers, timeout, url):
-        all_nodes = mod.load_nodes()
+        all_nodes, meta = mod.load_library()
         targets = [n for n in all_nodes if n.get("enabled") and n.get("tag")]
         if not targets:
             return {"ok": False, "error": "nodes.json里没有启用的节点"}
@@ -4206,7 +4384,7 @@ class Core:
                 n["delay_ms"], n["last_test"] = got[n["tag"]], now
                 if got[n["tag"]]:
                     n["last_ok"], ok_n = now, ok_n + 1
-        meta = dict(mod.load_meta() or {})
+        meta = dict(meta or {})
         meta.update({"ok": ok_n, "fail": len(targets) - ok_n, "enabled": len(targets),
                      "total_nodes": len(all_nodes),
                      "tested_at": now, "timeout_ms": int(timeout), "workers": int(workers),
@@ -4236,11 +4414,7 @@ class Core:
             return {"ok": False, "error": "无法解析该链接（协议不支持或关键字段缺失）"}
         if str(p["net"]).lower() in ("xhttp", "splithttp"):
             return {"ok": False, "error": "sing-box 1.13.13对xhttp支持不全，暂不接收xhttp节点"}
-        all_nodes = mod.load_nodes()
-        if any((n.get("raw_uri") or "") == uri for n in all_nodes):
-            return {"ok": False, "error": "该节点已存在"}
-        tag = _next_manual_tag(all_nodes)
-        item = {"id": "man-" + hashlib.sha1(uri.encode("utf-8")).hexdigest()[:10], "tag": tag,
+        item = {"id": "man-" + hashlib.sha1(uri.encode("utf-8")).hexdigest()[:10], "tag": "",
                 "remark": p["remark"] or ("%s:%d" % (p["server"], p["port"])), "type": p["type"],
                 "server": p["server"], "port": p["port"], "enabled": True, "source": "manual",
                 "delay_ms": None, "last_test": None, "last_ok": None, "raw_uri": uri, "note": ""}
@@ -4248,16 +4422,20 @@ class Core:
             with mod.nodes_lock(timeout=5.0):
                 rerr = self._nodes_recovery_error_locked(mod)
                 if rerr:
-                    return {"ok": False, "error": rerr}
-                all_nodes = mod.load_nodes()   # 锁内重新读取，避免覆盖其他进程刚写入的修改
+                    return {"ok": False, "status": "recovery_error", "error": rerr}
+                all_nodes, meta = mod.load_library()   # 锁内读取最新库，避免覆盖其他进程的修改
                 if any((n.get("raw_uri") or "") == uri for n in all_nodes):
                     return {"ok": False, "error": "该节点已存在"}
                 tag = _next_manual_tag(all_nodes)
                 item["tag"] = tag
                 all_nodes.append(item)
-                mod.save_nodes(all_nodes)
+                mod.save_nodes(all_nodes, meta=meta)
         except mod.LockError as exc:
-            return {"ok": False, "error": "节点库被占用，未新增：" + str(exc)}
+            return {"ok": False, "status": "locked",
+                    "error": "节点库被占用，未新增：" + str(exc)}
+        except mod.NodesReadError as exc:
+            return {"ok": False, "status": "read_error",
+                    "error": "读取节点库失败，未新增：" + str(exc)}
         self.log(f"节点池新增节点tag={tag} type={p['type']}")
         return {"ok": True, "tag": tag, "node": self._node_public(item)}
 
@@ -4274,14 +4452,19 @@ class Core:
             with mod.nodes_lock(timeout=5.0):
                 rerr = self._nodes_recovery_error_locked(mod)
                 if rerr:
-                    return {"ok": False, "error": rerr}
-                all_nodes = mod.load_nodes()
+                    return {"ok": False, "status": "recovery_error", "error": rerr}
+                all_nodes, meta = mod.load_library()
                 keep = [n for n in all_nodes if n.get("tag") != tag]
                 if len(keep) == len(all_nodes):
-                    return {"ok": False, "error": f"没有tag={tag} 的节点"}
-                mod.save_nodes(keep)
+                    return {"ok": False, "status": "not_found",
+                            "error": f"没有tag={tag} 的节点"}
+                mod.save_nodes(keep, meta=meta)
         except mod.LockError as exc:
-            return {"ok": False, "error": "节点库被占用，未删除：" + str(exc)}
+            return {"ok": False, "status": "locked",
+                    "error": "节点库被占用，未删除：" + str(exc)}
+        except mod.NodesReadError as exc:
+            return {"ok": False, "status": "read_error",
+                    "error": "读取节点库失败，未删除：" + str(exc)}
         self.log(f"节点池删除节点tag={tag} 剩余={len(keep)}")
         return {"ok": True, "tag": tag, "left": len(keep)}
 
@@ -4299,16 +4482,21 @@ class Core:
             with mod.nodes_lock(timeout=5.0):
                 rerr = self._nodes_recovery_error_locked(mod)
                 if rerr:
-                    return {"ok": False, "error": rerr}
-                all_nodes = mod.load_nodes()
+                    return {"ok": False, "status": "recovery_error", "error": rerr}
+                all_nodes, meta = mod.load_library()
                 hit = next((n for n in all_nodes if n.get("tag") == tag), None)
                 if not hit:
-                    return {"ok": False, "error": f"没有tag={tag} 的节点"}
+                    return {"ok": False, "status": "not_found",
+                            "error": f"没有tag={tag} 的节点"}
                 for k in keys:
                     hit[k] = bool(patch[k]) if k == "enabled" else str(patch[k])
-                mod.save_nodes(all_nodes)
+                mod.save_nodes(all_nodes, meta=meta)
         except mod.LockError as exc:
-            return {"ok": False, "error": "节点库被占用，未修改：" + str(exc)}
+            return {"ok": False, "status": "locked",
+                    "error": "节点库被占用，未修改：" + str(exc)}
+        except mod.NodesReadError as exc:
+            return {"ok": False, "status": "read_error",
+                    "error": "读取节点库失败，未修改：" + str(exc)}
         self.log(f"节点池修改节点tag={tag} 字段={'/'.join(keys)}")
         return {"ok": True, "tag": tag, "node": self._node_public(hit)}
 
@@ -4351,12 +4539,16 @@ class Core:
                                     "error": "节点库正被另一个进程操作：" + str(exc),
                                     "at": _now(), "action": "", "detail": ""}
             return {"ok": False, "error": "节点库被占用，未更新：" + str(exc)}
+        except getattr(mod, "NodesReadError", RuntimeError) as exc:
+            msg = "读取节点库失败，未更新：" + str(exc)
+            self.log(msg[:300])
+            return {"ok": False, "status": "read_error", "error": msg}
         except getattr(mod, "CommitRecoveryError", RuntimeError) as exc:
             msg = "节点库提交恢复失败，未更新：" + str(exc)
             self._nodes_recovery = {"ok": False, "status": "error", "error": msg[:1000],
                                     "at": _now(), "action": "", "detail": ""}
             self.log(msg[:300])
-            return {"ok": False, "error": msg}
+            return {"ok": False, "status": "recovery_error", "error": msg}
         by_src = {}
         for n in all_nodes:
             by_src[n.get("source", "")] = by_src.get(n.get("source", ""), 0) + 1
@@ -4374,20 +4566,24 @@ class Core:
             with mod.nodes_lock(timeout=5.0):
                 rerr = self._nodes_recovery_error_locked(mod)
                 if rerr:
-                    return {"ok": False, "error": rerr}
-                all_nodes = mod.load_nodes()
+                    return {"ok": False, "status": "recovery_error", "error": rerr}
+                all_nodes, meta = mod.load_library()
                 path = Path(mod.POOL_JSON)
                 before = path.stat().st_size if path.is_file() else 0
-                pool, _meta = mod.commit_library(all_nodes, mod.load_meta())
+                pool, _meta = mod.commit_library(all_nodes, meta)
                 st = path.stat()
         except mod.LockError as exc:
-            return {"ok": False, "error": "节点库被占用，未重建：" + str(exc)}
+            return {"ok": False, "status": "locked",
+                    "error": "节点库被占用，未重建：" + str(exc)}
+        except mod.NodesReadError as exc:
+            return {"ok": False, "status": "read_error",
+                    "error": "读取节点库失败，未重建：" + str(exc)}
         except getattr(mod, "CommitRecoveryError", RuntimeError) as exc:
             msg = "节点库提交恢复失败，未重建：" + str(exc)
             self._nodes_recovery = {"ok": False, "status": "error", "error": msg[:1000],
                                     "at": _now(), "action": "", "detail": ""}
             self.log(msg[:300])
-            return {"ok": False, "error": msg}
+            return {"ok": False, "status": "recovery_error", "error": msg}
         gen = {"path": str(path), "before": before, "after": st.st_size,
                "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))}
         enabled = sum(1 for n in all_nodes if n.get("enabled"))

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import http.client
 import importlib.util
+import io
 import json
 import shutil
 import sys
@@ -789,6 +790,7 @@ class TestServiceSecurityStrict(Base):
         self.assertIs(disk["service"].get("allow_lan"), True)
         self.assertIs(disk["service"].get("auth_enabled"), True)
         self.assertEqual(disk["service"].get("auth_token"), token)
+        self.assertNotIn(token, "\n".join(c.logs), "令牌不得进入 Core.log")
         token2, created2 = c.ensure_lan_auth()
         self.assertEqual(token2, token)
         self.assertFalse(created2)
@@ -806,6 +808,24 @@ class TestServiceSecurityStrict(Base):
         disk = json.loads(core.CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertEqual(disk["service"]["auth_token"], "keep-me")
         self.assertIs(disk["service"]["auth_enabled"], True)
+
+    def test_unified_port_rejects_bool_string_and_out_of_range_without_side_effects(self):
+        c = self.make()
+        before_disk = core.CONFIG_PATH.read_bytes()
+        before_cfg = json.loads(json.dumps(c.config))
+        for bad in (True, False, "17890", 0, -1, 65536):
+            with self.subTest(bad=bad):
+                cfg = json.loads(json.dumps(c.config))
+                cfg["proxy"]["unified_port"] = bad
+                r = c.save_config(cfg)
+                self.assertFalse(r.get("ok"), f"unified_port={bad!r} 不应被接受")
+                self.assertIn("统一代理端口", str(r.get("error") or ""))
+                self.assertEqual(core.CONFIG_PATH.read_bytes(), before_disk)
+                self.assertEqual(c.config, before_cfg)
+        cfg = json.loads(json.dumps(c.config))
+        cfg["proxy"]["unified_port"] = 17890
+        r = c.save_config(cfg)
+        self.assertTrue(r.get("ok"), r.get("error"))
 
 
 class TestServerOriginSecurity(Base):
@@ -1196,6 +1216,7 @@ class TestServerStartupBoundaries(Base):
         mod.C = mock.Mock()
         mod.C.config = self._svc()
         mod.C.startup.return_value = {"ok": False, "stage": "config",
+                                      "cleanup_required": False,
                                       "error": "首次配置写入失败"}
         srv = mock.Mock()
         with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
@@ -1207,7 +1228,7 @@ class TestServerStartupBoundaries(Base):
         self.assertEqual(rc, 4)
         srv.serve_forever.assert_not_called()
         srv.server_close.assert_called_once()
-        mod.C.shutdown.assert_called_once()
+        mod.C.shutdown.assert_not_called()
         wd.assert_not_called()
         reg.assert_not_called()
         l2 = mod._InstanceLock(lock_path)
@@ -1228,6 +1249,127 @@ class TestServerStartupBoundaries(Base):
         self.assertEqual(rc, 4)
         srv.serve_forever.assert_not_called()
         srv.server_close.assert_called_once()
+        mod.C.shutdown.assert_called_once()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
+
+    def test_core_startup_failure_after_side_effects_still_shuts_down_once(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        mod.C = mock.Mock()
+        mod.C.config = self._svc()
+        mod.C.startup.return_value = {"ok": False, "stage": "side_effects",
+                                      "cleanup_required": True,
+                                      "error": "启动期副作用失败"}
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(mod, "_start_watchdog") as wd, \
+                mock.patch.object(mod.atexit, "register") as reg, \
+                mock.patch.object(sys, "argv", ["server.py"]):
+            rc = mod.main()
+        self.assertEqual(rc, 4)
+        srv.server_close.assert_called_once()
+        mod.C.shutdown.assert_called_once()
+        wd.assert_not_called()
+        reg.assert_not_called()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
+
+    def test_real_core_config_persist_failure_does_not_touch_existing_proxy_chain(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        self.write_config(json.loads(json.dumps(MINIMAL)))
+        c = core.Core(defer_startup=True)
+        c.st.update({"kernel_pid": 4242, "kernel_exe": "fake.exe",
+                     "kernel_created": 111, "kernel_preset": "singbox"})
+        c._save_state()
+        before_state = core.STATE_PATH.read_bytes()
+        c._deferred_config = ("migrate", json.loads(json.dumps(c.config)))
+        c._persist_deferred_config = mock.Mock(
+            return_value={"ok": False, "error": "disk full"})
+        mod.C = c
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(sys, "argv", ["server.py"]), \
+                mock.patch.object(c, "shutdown") as shut, \
+                mock.patch.object(c, "stop") as stop:
+            rc = mod.main()
+        self.assertEqual(rc, 4)
+        self.assertEqual(c.startup_phase, "config_failed")
+        self.assertFalse(c.startup_cleanup_required)
+        shut.assert_not_called()
+        stop.assert_not_called()
+        self.assertIsNotNone(c._deferred_config)
+        self.assertEqual(core.STATE_PATH.read_bytes(), before_state)
+        srv.server_close.assert_called_once()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
+
+    def test_real_core_side_effect_exception_cleans_up_and_exposes_failed_phase(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        self.write_config(json.loads(json.dumps(MINIMAL)))
+        c = core.Core(defer_startup=True)
+        c._startup_side_effects = mock.Mock(side_effect=RuntimeError("boom"))
+        mod.C = c
+        srv = mock.Mock()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(sys, "argv", ["server.py"]), \
+                mock.patch.object(c, "shutdown") as shut:
+            rc = mod.main()
+        self.assertEqual(rc, 4)
+        self.assertEqual(c.startup_phase, "failed")
+        self.assertTrue(c.startup_cleanup_required)
+        shut.assert_called_once()
+        srv.server_close.assert_called_once()
+        l2 = mod._InstanceLock(lock_path)
+        self.assertTrue(l2.acquire())
+        l2.release()
+
+    def test_lan_token_not_printed_but_auth_remains_working(self):
+        mod = self._load_server()
+        lock_path = self.tmp / ".panel.lock"
+        token = "LAN-SECRET-TOKEN-DO-NOT-PRINT-9f3a"
+        mod.C = mock.Mock()
+        mod.C.config = self._svc(allow_lan=True, auth_enabled=False, auth_token="")
+
+        def _ensure():
+            mod.C.config["service"].update({"auth_enabled": True, "auth_token": token})
+            return token, True
+
+        mod.C.ensure_lan_auth.side_effect = _ensure
+        mod.C.startup.return_value = {"ok": True}
+        srv = mock.Mock()
+        srv.serve_forever.side_effect = KeyboardInterrupt
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(mod, "_instance_lock_path", return_value=lock_path), \
+                mock.patch.object(mod, "_make_server", return_value=srv), \
+                mock.patch.object(mod, "_start_watchdog"), \
+                mock.patch.object(mod.atexit, "register"), \
+                mock.patch.object(sys, "argv", ["server.py"]), \
+                mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(sys, "stderr", err):
+            rc = mod.main()
+        self.assertEqual(rc, 0)
+        self.assertNotIn(token, out.getvalue())
+        self.assertNotIn(token, err.getvalue())
+        self.assertIn("open LAN: token auth", out.getvalue())
+        self.assertIn("config.json", out.getvalue())
+        self.assertEqual(mod.public_config(mod.C.config)["service"]["auth_token"], "***")
+        h = object.__new__(mod.Handler)
+        h.client_address = ("127.0.0.1", 12345)
+        h.headers = {"Host": "127.0.0.1:8801", "Authorization": "Bearer " + token}
+        self.assertTrue(mod.Handler._auth_ok(h))
+        h2 = object.__new__(mod.Handler)
+        h2.client_address = ("127.0.0.1", 12345)
+        h2.headers = {"Host": "127.0.0.1:8801", "Authorization": "Bearer wrong"}
+        self.assertFalse(mod.Handler._auth_ok(h2))
         l2 = mod._InstanceLock(lock_path)
         self.assertTrue(l2.acquire())
         l2.release()

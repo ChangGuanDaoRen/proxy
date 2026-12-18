@@ -58,6 +58,9 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
   所有源都失败时拒绝覆盖正式节点库。
 - **节点库跨进程锁**：节点操作与自动维护共用 `runtime/pools/.nodes.lock`（Windows `msvcrt.locking`）与单实例 `.auto.lock`；
   拿不到锁会返回明确的「节点库被占用」/`busy` 状态，不静默并发写；每次单文件原子写入用唯一临时文件名。
+  `nodes_state` 在同一把锁内一次性读取 nodes/meta/pool 状态并区分 `locked` / `read_error` / `recovery_error`（不把读取失败伪装成空节点库）；
+  `pool_select` 全程在锁内完成恢复检查、最新库校验、clash_api 切换与读回核对、manual_tag 持久化，持久化失败会尝试回滚运行时，
+  回滚也失败时返回明确的 `partial_failure`（分别说明运行时与持久化状态），不会用普通 `ok=true` 掩盖。
 - **面板单实例**：`server.py` 在导入阶段只读配置/状态（`Core(defer_startup=True)`），启动时先拿 `runtime/.panel.lock`
   并成功 bind 后才执行配置迁移/孤儿自愈/TUN 恢复；端口被占或第二实例启动失败不会调用 `shutdown`、不会停掉正在运行的面板/内核/TUN。
 - **HTTP 安全边界**：本机模式同时校验真实 socket 对端为回环、`Host` 只能是 localhost/回环 IP 且端口等于实际监听端口；
@@ -65,6 +68,8 @@ Windows上用的本地代理管理器：一个面板管多个代理内核（clas
   `Content-Type: application/json`（`text/plain` 等直接 415）；无 Origin 的本地 Python 客户端仍可正常访问。
   `allow_lan=true` 时保留 LAN 访问，但必须同时开启令牌认证并有非空 `auth_token`（保存配置时强校验，空令牌 fail-closed）；
   启动时强制确认令牌已成功持久化且内存/磁盘一致，保存失败会关闭 socket/释放单实例锁并拒绝监听 LAN；
+  启动日志只显示认证状态（new/active），不打印完整令牌；查看令牌请在本机 `config.json` 的 `service.auth_token` 读取，
+  `/api/config` 等接口响应中的令牌统一脱敏为 `***`；
   `_auth_ok` 对 `allow_lan=true` 独立 fail-closed（`auth_enabled=false` 也拒绝），继续用 `hmac.compare_digest` 比较 Bearer Token；
   修改绑定/端口等监听设置会返回 `restart_required`，需重启面板后生效。
 - **长操作有常驻进度条**（测速、更新订阅、重建配置、切换内核…）：显示阶段与已过秒数，期间冲突按钮

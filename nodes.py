@@ -553,8 +553,52 @@ def load_nodes(path=None):
     return data if isinstance(data, list) else []
 
 
+def load_library(path=None):
+    """严格读取一次 nodes.json，返回同一次读取的 (nodes, meta) 快照。
+
+    读文件失败、JSON 解析失败或结构不合法时抛 NodesReadError，不返回伪装的空列表；
+    只有文件确实不存在时按首次安装/空节点库返回 ([], {})。
+    调用方（读取状态或事务）负责先持有节点库锁，保证看到的是同一代提交。
+    """
+    path = path or NODES_JSON
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return [], {}
+    except Exception as exc:
+        raise NodesReadError("读取节点库失败（%s）：%s: %s" % (
+            path, type(exc).__name__, exc)) from exc
+    if isinstance(data, dict):
+        nodes = data.get("nodes", [])
+        meta = data.get("meta") or {}
+    elif isinstance(data, list):
+        nodes, meta = data, {}
+    else:
+        raise NodesReadError("节点库结构不合法（%s）：顶层必须是对象或数组" % path)
+    if not isinstance(nodes, list):
+        raise NodesReadError("节点库结构不合法（%s）：nodes 必须是数组" % path)
+    if not isinstance(meta, dict):
+        raise NodesReadError("节点库结构不合法（%s）：meta 必须是对象" % path)
+    return list(nodes), dict(meta)
+
+
+def load_nodes_strict(path=None):
+    """严格读取节点数组（读取/解析失败抛 NodesReadError，不伪装空库）。"""
+    return load_library(path)[0]
+
+
+def load_meta_strict(path=None):
+    """严格读取 meta（读取/解析失败抛 NodesReadError，不伪装空对象）。"""
+    return load_library(path)[1]
+
+
 class LockError(RuntimeError):
     """跨进程节点库锁获取失败（另一个进程正在写/正在维护）。"""
+
+
+class NodesReadError(RuntimeError):
+    """节点库读取/解析失败；不得伪装成正常的空节点库。"""
 
 
 class CommitRecoveryError(RuntimeError):
@@ -613,7 +657,19 @@ def file_lock(path, timeout=0.0, label="节点库"):
 
 def nodes_lock(timeout=5.0, lock_path=None):
     """节点库写入锁：auto_refresh 提交 / build / nodes_* / pool_build 共用。"""
-    return file_lock(lock_path or LOCK_FILE, timeout=timeout, label="节点库")
+    if lock_path is None:
+        np_abs = os.path.abspath(NODES_JSON)
+        lf = os.path.abspath(LOCK_FILE) if LOCK_FILE else ""
+        default_lock = os.path.abspath(os.path.join(HERE, "runtime", "pools", ".nodes.lock"))
+        default_nodes = os.path.abspath(os.path.join(HERE, "runtime", "pools", "nodes.json"))
+        # 只把 NODES_JSON 移走（隔离测试/按实际路径恢复）时，锁跟实际节点库同目录；
+        # 否则沿用（可能被测试显式打桩的）LOCK_FILE。
+        if (lf == default_lock and np_abs != default_nodes) or (
+                lf and os.path.dirname(lf) != os.path.dirname(np_abs)):
+            lock_path = os.path.join(os.path.dirname(np_abs), ".nodes.lock")
+        else:
+            lock_path = lf or os.path.join(os.path.dirname(np_abs), ".nodes.lock")
+    return file_lock(lock_path, timeout=timeout, label="节点库")
 
 
 def _atomic_write_text(path, text):
@@ -995,9 +1051,9 @@ def commit_library(nodes, meta=None, *, nodes_path=None, pool_path=None, active_
 def set_manual(tag, path=None):
     """记住用户手动指定的出口节点（写 meta.manual_tag，供下次 build_pool 用）；传空则回到自动。"""
     tag = (tag or "").strip() or None
-    meta = load_meta(path)
+    nodes, meta = load_library(path)
     meta["manual_tag"] = tag
-    save_nodes(load_nodes(path), path, meta=meta)
+    save_nodes(nodes, path, meta=meta)
     return tag
 
 
@@ -1249,10 +1305,9 @@ def build(sources=None, use_probe=True, probe_timeout=2, keep_dead=False, out_di
     now_str = _stamp()
     with nodes_lock(timeout=30.0, lock_path=lock_path):
         recover_library_commit(nodes_path)
-        prev = load_nodes(nodes_path)
+        prev, meta = load_library(nodes_path)
         nodes = merge_prev(fresh, prev, failed_sources=failed_sources, now_str=now_str)
         _assign_tags(nodes, prev)
-        meta = load_meta(nodes_path)
         meta["sources"] = statuses
         meta["stale_count"] = sum(1 for n in nodes if n.get("stale"))
         pool, _meta = commit_library(nodes, meta, nodes_path=nodes_path, pool_path=pool_path,
@@ -1478,7 +1533,7 @@ def _auto_refresh_inner(workers, timeout, keep_dead, t0):
         now_str = _stamp()
         with nodes_lock(timeout=10.0):
             recover_library_commit(NODES_JSON)
-            prev_snapshot = load_nodes(NODES_JSON)
+            prev_snapshot, _prev_meta = load_library(NODES_JSON)
         nodes = merge_prev(fresh, prev_snapshot, failed_sources=failed_sources, now_str=now_str)
         _assign_tags(nodes, prev_snapshot)
         targets = [n for n in nodes
@@ -1534,8 +1589,8 @@ def _auto_refresh_inner(workers, timeout, keep_dead, t0):
             raise RuntimeError("测速后没有可用节点")
 
         with nodes_lock(timeout=10.0):
-            latest_nodes = load_nodes(NODES_JSON)
-            latest_meta = dict(load_meta(NODES_JSON) or {})
+            latest_nodes, latest_meta = load_library(NODES_JSON)
+            latest_meta = dict(latest_meta or {})
             final = _merge_auto_final(kept, latest_nodes, now_str=stamp)
             meta = latest_meta
             meta.update({

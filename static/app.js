@@ -1570,9 +1570,13 @@ async function renderNodes() {
   let r;
   try { r = await jget("/api/nodes"); } catch (e) { r = { ok: false, error: String(e) }; }
   if (!r || !r.ok) {
-    t.innerHTML = "<tbody><tr><td class='empty-row'>节点池读取失败：" +
-      esc((r && r.error) || "未知错误") + "</td></tr></tbody>";
-    setText("nodes-meta", "节点池不可用");
+    const st = (r && r.status) || "";
+    const label = st === "locked" ? "节点库正被占用（稍后重试）：" :
+      st === "recovery_error" ? "节点库提交恢复失败：" :
+      st === "read_error" ? "节点库读取失败：" : "节点池读取失败：";
+    t.innerHTML = "<tbody><tr><td class='empty-row'>" +
+      esc(label + ((r && r.error) || "未知错误")) + "</td></tr></tbody>";
+    setText("nodes-meta", st === "locked" ? "节点库被占用，稍后重试" : "节点池不可用");
     return;
   }
   NODES = r;

@@ -119,17 +119,22 @@ def normalize_outlet(outlet):
     host = str(outlet.get("host") or "127.0.0.1").strip()
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ConfigError(f"出口地址 {host} 不是回环地址")
-    try:
-        port = int(outlet.get("port") or 0)
-    except (TypeError, ValueError):
-        raise ConfigError("出口端口不是整数") from None
-    if not (1 <= port <= 65535):
-        raise ConfigError("出口端口不在1-65535")
+    raw_port = outlet.get("port")
+    if (isinstance(raw_port, bool) or not isinstance(raw_port, int)
+            or not (1 <= raw_port <= 65535)):
+        raise ConfigError("出口端口必须是1-65535的整数（不能是布尔值或字符串）")
+    port = raw_port
     return {"type": kind, "host": "127.0.0.1", "port": port}
 
 
 def validate(tun_cfg):
     """校验tun段并补齐默认值（不写盘）。不合法抛ConfigError，信息直接给人看。"""
+    raw = tun_cfg if isinstance(tun_cfg, dict) else {}
+    raw_api = raw.get("api_port")
+    if raw_api not in (None, ""):
+        if (isinstance(raw_api, bool) or not isinstance(raw_api, int)
+                or not (1 <= raw_api <= 65535)):
+            raise ConfigError("tun.api_port 必须是1-65535的整数（不能是布尔值或字符串）")
     tun = _tun_defaults(tun_cfg)
     if tun["udp"] not in ("auto", "block"):
         raise ConfigError(f"tun.udp只能是auto或block，实际 {tun['udp']}")

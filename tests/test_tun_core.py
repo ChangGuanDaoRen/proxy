@@ -11,6 +11,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import core  # noqa: E402
+import nodes as N  # noqa: E402
 import recover  # noqa: E402
 from tun import manager as manager_mod  # noqa: E402
 
@@ -234,6 +237,24 @@ class TestSaveValidation(CoreTunCase):
             r = c.save_config(cfg)
             self.assertFalse(r.get("ok"), f"{patch} 竟然被接受")
             self.assertIn("tun", str(r.get("error", "")).lower() + "tun")
+
+    def test_api_port_rejects_bool_and_string_without_side_effects(self):
+        c = self.make()
+        before_disk = core.CONFIG_PATH.read_bytes()
+        before_cfg = json.loads(json.dumps(c.config))
+        for bad in (True, False, "9091", 0, -1, 65536):
+            with self.subTest(bad=bad):
+                cfg = json.loads(json.dumps(c.config))
+                cfg["tun"]["api_port"] = bad
+                r = c.save_config(cfg)
+                self.assertFalse(r.get("ok"), f"tun.api_port={bad!r} 不应被接受")
+                self.assertIn("api_port", str(r.get("error") or ""))
+                self.assertEqual(core.CONFIG_PATH.read_bytes(), before_disk)
+                self.assertEqual(c.config, before_cfg)
+        cfg = json.loads(json.dumps(c.config))
+        cfg["tun"]["api_port"] = 9091
+        r = c.save_config(cfg)
+        self.assertTrue(r.get("ok"), r.get("error"))
 
     def test_good_tun_saved(self):
         c = self.make()
@@ -1335,3 +1356,315 @@ class TestLegacyMigrationLifecycle(CoreTunCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestNodesStateAndPoolSelect(CoreTunCase):
+    """节点库读取加锁/一致快照 + pool_select 锁内事务、读回校验与补偿。"""
+
+    def setUp(self):
+        super().setUp()
+        self.pools = core.RUNTIME / "pools"
+        self.pools.mkdir(parents=True, exist_ok=True)
+        self.active_dir = core.RUNTIME / "active"
+        self.active_dir.mkdir(parents=True, exist_ok=True)
+        self.nodes_json = self.pools / "nodes.json"
+        self.pool_json = self.pools / "pool.json"
+        self.active_pool = self.active_dir / "pool.json"
+        self.lock_file = self.pools / ".nodes.lock"
+        for name, val in (
+            ("POOL_DIR", str(self.pools)),
+            ("NODES_JSON", str(self.nodes_json)),
+            ("POOL_JSON", str(self.pool_json)),
+            ("ACTIVE_POOL", str(self.active_pool)),
+            ("LOCK_FILE", str(self.lock_file)),
+        ):
+            patcher = mock.patch.object(N, name, val)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _node(self, tag="n1", enabled=True):
+        return {"tag": tag, "remark": "R-" + tag, "enabled": enabled,
+                "type": "vless", "server": "example.com", "port": 443,
+                "source": "test", "delay_ms": 100, "raw_uri": "vless://hidden"}
+
+    def _write_library(self, nodes, meta=None):
+        self.nodes_json.write_text(json.dumps(
+            {"meta": meta if meta is not None else {}, "nodes": list(nodes)},
+            ensure_ascii=False), encoding="utf-8")
+
+    def _pool_kernel(self, c):
+        c.st.update({"kernel_preset": "pool", "kernel_pid": 4242})
+        c._kernel_alive = mock.Mock(return_value=True)
+
+    def test_nodes_state_lock_busy_returns_locked_not_empty_library(self):
+        c = self.make()
+        self._write_library([self._node()], {"manual_tag": "n1"})
+        before = self.nodes_json.read_bytes()
+        with N.nodes_lock(timeout=0.0, lock_path=str(self.lock_file)):
+            st = c.nodes_state()
+        self.assertIs(st["ok"], False)
+        self.assertEqual(st["status"], "locked")
+        self.assertIs(st.get("locked"), True)
+        self.assertIn("被占用", st.get("error", ""))
+        self.assertEqual(st.get("nodes"), [])
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+
+    def test_nodes_state_corrupt_file_is_read_error_not_normal_empty(self):
+        c = self.make()
+        self.nodes_json.write_text("{not json", encoding="utf-8")
+        before = self.nodes_json.read_bytes()
+        st = c.nodes_state()
+        self.assertIs(st["ok"], False)
+        self.assertEqual(st["status"], "read_error")
+        self.assertIn("读取节点库失败", st.get("error", ""))
+        self.assertEqual(st.get("nodes"), [])
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+
+    def test_nodes_state_missing_file_is_legitimately_empty(self):
+        c = self.make()
+        if self.nodes_json.exists():
+            self.nodes_json.unlink()
+        st = c.nodes_state()
+        self.assertIs(st["ok"], True)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["nodes"], [])
+        self.assertIs(st.get("empty"), True)
+
+    def test_nodes_state_recovery_failure_is_distinct_status(self):
+        c = self.make()
+        self._write_library([self._node()], {"manual_tag": "n1"})
+        journal = self.pools / ".commit-journal.json"
+        journal.write_text("{broken journal", encoding="utf-8")
+        before = self.nodes_json.read_bytes()
+        st = c.nodes_state()
+        self.assertIs(st["ok"], False)
+        self.assertEqual(st["status"], "recovery_error")
+        self.assertIs(st["recovery_ok"], False)
+        self.assertIn("提交记录", st.get("recovery_error", ""))
+        self.assertEqual(st.get("nodes"), [])
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+        self.assertTrue(journal.is_file())
+
+    def test_nodes_state_reader_never_mixes_generations_under_lock(self):
+        c = self.make()
+        self._write_library([self._node("n1")], {"gen": "old", "manual_tag": "n1"})
+        with N.nodes_lock(timeout=0.0, lock_path=str(self.lock_file)):
+            locked = c.nodes_state()
+            self.assertEqual(locked.get("status"), "locked")
+            # 写者持锁期间把 nodes 与 meta 一起换成新一代
+            self._write_library([self._node("n1"), self._node("n2")],
+                                {"gen": "new", "manual_tag": "n2"})
+        st = c.nodes_state()
+        self.assertIs(st["ok"], True, st)
+        self.assertEqual([n["tag"] for n in st["nodes"]], ["n1", "n2"])
+        self.assertEqual(st["meta"].get("gen"), "new")
+        self.assertEqual(st["manual_tag"], "n2")
+
+    def test_nodes_add_corrupt_library_returns_read_error_and_preserves_file(self):
+        c = self.make()
+        self.nodes_json.write_text("{broken", encoding="utf-8")
+        before = self.nodes_json.read_bytes()
+        r = c.nodes_add({"uri": "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#x"})
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r["status"], "read_error")
+        self.assertIn("读取节点库失败", r.get("error", ""))
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+
+    def test_pool_select_lock_busy_never_calls_clash_api(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1")], {"manual_tag": None})
+        c._clash_api = mock.Mock()
+
+        class Busy:
+            def __enter__(self):
+                raise N.LockError("另一个进程正在写节点库")
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch.object(N, "nodes_lock", return_value=Busy()):
+            r = c.pool_select("n1")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r.get("status"), "locked")
+        c._clash_api.assert_not_called()
+
+    def test_pool_select_recovery_failure_never_calls_clash_api(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1")], {"manual_tag": None})
+        (self.pools / ".commit-journal.json").write_text("{broken", encoding="utf-8")
+        before = self.nodes_json.read_bytes()
+        c._clash_api = mock.Mock()
+        r = c.pool_select("n1")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r.get("status"), "recovery_error")
+        c._clash_api.assert_not_called()
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+
+    def test_pool_select_node_disabled_while_waiting_for_lock_is_rejected(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1", enabled=True)], {"manual_tag": None})
+        c._clash_api = mock.Mock()
+        result = {}
+        with N.nodes_lock(timeout=0.0, lock_path=str(self.lock_file)):
+            t = threading.Thread(target=lambda: result.__setitem__("r", c.pool_select("n1")))
+            t.start()
+            time.sleep(0.15)
+            self._write_library([self._node("n1", enabled=False)], {"manual_tag": None})
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        r = result.get("r") or {}
+        self.assertIs(r.get("ok"), False)
+        self.assertEqual(r.get("status"), "disabled")
+        c._clash_api.assert_not_called()
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), None)
+
+    def test_pool_select_missing_node_rejected_without_clash_api(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("other")], {"manual_tag": None})
+        c._clash_api = mock.Mock()
+        r = c.pool_select("missing")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r.get("status"), "not_found")
+        c._clash_api.assert_not_called()
+
+    def test_pool_select_readback_mismatch_is_not_success_and_does_not_persist(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._node_rec = self._node("n1")
+        self._write_library([self._node("n1")], {"manual_tag": "old"})
+        calls = []
+        def api(method, path="/proxies/proxy", body=None, timeout=3.0):
+            calls.append((method, path, body))
+            if method == "GET":
+                return {"now": "old" if sum(1 for x in calls if x[0] == "GET") == 1 else "other"}
+            return {}
+        c._clash_api = mock.Mock(side_effect=api)
+        with mock.patch.object(N, "set_manual") as sm:
+            r = c.pool_select("n1")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r.get("status"), "readback_mismatch")
+        self.assertEqual(r.get("now"), "other")
+        self.assertIn("期望", r.get("error", ""))
+        sm.assert_not_called()
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "old")
+        self.assertEqual([x[0] for x in calls], ["GET", "PUT", "GET"])
+
+    def test_pool_select_clash_api_failure_does_not_write_manual_tag(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1")], {"manual_tag": "old"})
+        calls = []
+        def api(method, path="/proxies/proxy", body=None, timeout=3.0):
+            calls.append((method, path, body))
+            if method == "GET":
+                return {"now": "old"}
+            raise RuntimeError("PUT refused")
+        c._clash_api = mock.Mock(side_effect=api)
+        with mock.patch.object(N, "set_manual") as sm:
+            r = c.pool_select("n1")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r.get("status"), "clash_api_failed")
+        sm.assert_not_called()
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "old")
+        self.assertEqual([x[0] for x in calls], ["GET", "PUT"])
+
+    def test_pool_select_success_verifies_readback_and_persists_under_lock(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1")], {"manual_tag": None})
+        state = {"cur": "old"}
+        calls = []
+        def api(method, path="/proxies/proxy", body=None, timeout=3.0):
+            calls.append((method, path, body))
+            if method == "GET":
+                return {"now": state["cur"]}
+            if method == "PUT":
+                state["cur"] = body.get("name")
+                return {}
+            raise AssertionError(method)
+        c._clash_api = mock.Mock(side_effect=api)
+        real_set = N.set_manual
+        def set_under_lock(tag):
+            with self.assertRaises(N.LockError):
+                with N.nodes_lock(timeout=0.0, lock_path=str(self.lock_file)):
+                    pass
+            return real_set(tag)
+        with mock.patch.object(N, "set_manual", side_effect=set_under_lock):
+            r = c.pool_select("n1")
+        self.assertIs(r["ok"], True, r)
+        self.assertEqual(r.get("status"), "ok")
+        self.assertEqual(r.get("now"), "n1")
+        self.assertEqual(state["cur"], "n1")
+        self.assertEqual([x[0] for x in calls], ["GET", "PUT", "GET"])
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "n1")
+
+    def test_pool_select_persist_failure_restores_previous_runtime_selection(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1")], {"manual_tag": "oldtag"})
+        state = {"cur": "oldtag"}
+        calls = []
+        def api(method, path="/proxies/proxy", body=None, timeout=3.0):
+            calls.append((method, path, body))
+            if method == "GET":
+                return {"now": state["cur"]}
+            if method == "PUT":
+                state["cur"] = body.get("name")
+                return {}
+            raise AssertionError(method)
+        c._clash_api = mock.Mock(side_effect=api)
+        with mock.patch.object(N, "set_manual", side_effect=OSError("disk full")):
+            r = c.pool_select("n1")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r.get("status"), "persist_failed_runtime_restored")
+        self.assertIs(r.get("partial_failure"), False)
+        self.assertIs(r.get("runtime_restored"), True)
+        self.assertEqual(r.get("runtime_now"), "oldtag")
+        self.assertEqual(r.get("manual_tag"), "oldtag")
+        self.assertEqual(state["cur"], "oldtag")
+        self.assertEqual([x[0] for x in calls], ["GET", "PUT", "GET", "PUT", "GET"])
+        self.assertEqual([x[2] for x in calls if x[0] == "PUT"],
+                         [{"name": "n1"}, {"name": "oldtag"}])
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "oldtag")
+
+    def test_pool_select_persist_and_restore_both_fail_reports_partial_failure(self):
+        c = self.make()
+        self._pool_kernel(c)
+        self._write_library([self._node("n1")], {"manual_tag": "oldtag"})
+        state = {"cur": "oldtag"}
+        calls = []
+        def api(method, path="/proxies/proxy", body=None, timeout=3.0):
+            calls.append((method, path, body))
+            if method == "GET":
+                return {"now": state["cur"]}
+            if method == "PUT":
+                name = body.get("name")
+                if name == "oldtag" and state["cur"] == "n1":
+                    raise RuntimeError("restore refused")
+                state["cur"] = name
+                return {}
+            raise AssertionError(method)
+        c._clash_api = mock.Mock(side_effect=api)
+        with mock.patch.object(N, "set_manual", side_effect=OSError("disk full")):
+            r = c.pool_select("n1")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r.get("status"), "partial_failure")
+        self.assertIs(r.get("partial_failure"), True)
+        self.assertIs(r.get("runtime_switched"), True)
+        self.assertIs(r.get("runtime_restored"), False)
+        self.assertEqual(r.get("runtime_now"), "n1")
+        self.assertEqual(r.get("manual_tag"), "oldtag")
+        self.assertEqual(r["runtime"].get("target"), "n1")
+        self.assertEqual(r["runtime"].get("before"), "oldtag")
+        self.assertEqual(r["persisted"].get("manual_tag"), "oldtag")
+        self.assertIs(r["persisted"].get("written"), False)
+        self.assertIn("恢复原运行时选择失败", r.get("error", ""))
+        saved = json.loads(self.nodes_json.read_text(encoding="utf-8"))
+        self.assertEqual(saved["meta"].get("manual_tag"), "oldtag")
