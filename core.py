@@ -659,8 +659,8 @@ class Core:
                 self.log("节点库上次提交异常中断：" + str(rec.get("detail") or rec.get("action")))
         except node_pool.LockError as e:
             msg = "节点库正被另一个进程操作，启动恢复暂不执行（保留 journal/备份，稍后重试）：" + str(e)
-            self._nodes_recovery = {"ok": False, "status": "locked", "error": msg,
-                                    "at": _now(), "action": "", "detail": ""}
+            self._nodes_recovery = {"ok": False, "status": "locked", "retryable": True,
+                                    "error": msg, "at": _now(), "action": "", "detail": ""}
             self.log("节点库提交恢复暂不可用（锁被占用）：" + str(e)[:300])
         except Exception as e:  # noqa: BLE001
             msg = f"节点库提交恢复失败：{type(e).__name__}: {e}"
@@ -668,8 +668,8 @@ class Core:
                                     "at": _now(), "action": "", "detail": ""}
             self.log(msg[:300])
 
-    def _nodes_recovery_error_locked(self, mod, nodes_path=None):
-        """在已持有节点库锁的前提下执行/确认恢复；返回空串表示可安全写入。"""
+    def _nodes_recovery_path(self, mod, nodes_path=None):
+        """确定本次恢复检查/恢复使用的 nodes.json 路径（兼容测试单独打桩路径）。"""
         path = str(nodes_path or (RUNTIME / "pools" / "nodes.json"))
         if nodes_path is None:
             try:
@@ -683,6 +683,11 @@ class Core:
                         path = str(np_nodes)
             except Exception:
                 pass
+        return path
+
+    def _refresh_nodes_recovery_locked(self, mod, nodes_path=None):
+        """在已持有节点库锁时检查并恢复 journal，刷新 _nodes_recovery；返回空串表示正常。"""
+        path = self._nodes_recovery_path(mod, nodes_path)
         try:
             rec = mod.recover_library_commit(path, quiet=True)
             if not isinstance(rec, dict) or rec.get("ok") is False:
@@ -700,6 +705,10 @@ class Core:
                                     "at": _now(), "action": "", "detail": ""}
             self.log(msg[:300])
             return msg
+
+    def _nodes_recovery_error_locked(self, mod, nodes_path=None):
+        """在已持有节点库锁的前提下执行/确认恢复；返回空串表示可安全写入。"""
+        return self._refresh_nodes_recovery_locked(mod, nodes_path)
 
     def _startup_side_effects(self):
         # 上次异常退出（强杀 / 直接关窗口，finally没机会跑）且内核已不在时：
@@ -4147,25 +4156,19 @@ class Core:
                 "recovery_ok": False, "recovery_error": ""}
         try:
             with mod.nodes_lock(timeout=0.2):
+                # 已成功取得节点库锁：可以安全检查 journal 并刷新恢复状态。
+                # 启动期若只是锁被占用（temp locked），锁释放后这里会转为 ok；
+                # 若 journal 仍损坏/恢复仍失败，则保持 recovery_error，绝不绕过。
+                nodes_path = getattr(mod, "NODES_JSON", None)
+                rerr = self._refresh_nodes_recovery_locked(
+                    mod, str(nodes_path) if nodes_path else None)
                 rec = dict(getattr(self, "_nodes_recovery", {}) or {})
-                if not rec.get("ok"):
-                    rerr = str(rec.get("error") or "节点库提交恢复未完成")
+                if rerr:
+                    rerr = str(rec.get("error") or rerr or "节点库提交恢复未完成")
                     base.update({
                         "status": "recovery_error",
                         "error": "节点库提交恢复未完成，节点库暂不可写：" + rerr,
                         "recovery": rec, "recovery_ok": False, "recovery_error": rerr,
-                    })
-                    return base
-                journal = os.path.join(os.path.dirname(os.path.abspath(mod.NODES_JSON)),
-                                       ".commit-journal.json")
-                if os.path.isfile(journal):
-                    rerr = "节点库存在未完成的提交记录（.commit-journal.json），需先完成恢复，读取接口不自动修改文件"
-                    rec2 = dict(rec)
-                    rec2.update({"ok": False, "status": "error", "error": rerr})
-                    base.update({
-                        "status": "recovery_error",
-                        "error": "节点库提交恢复未完成，节点库暂不可写：" + rerr,
-                        "recovery": rec2, "recovery_ok": False, "recovery_error": rerr,
                     })
                     return base
                 all_nodes, meta = mod.load_library()
@@ -4231,9 +4234,78 @@ class Core:
             raw = resp.read().decode("utf-8", "replace")
         return json.loads(raw) if raw.strip() else {}
 
+    def _pool_runtime_read(self, retries=0):
+        """读取 selector 当前节点；异常/响应缺 now 时重试 retries 次，返回 (now, error)。"""
+        last = ""
+        for _ in range(max(0, int(retries)) + 1):
+            try:
+                data = self._clash_api("GET", "/proxies/proxy") or {}
+                now = data.get("now") if isinstance(data, dict) else None
+                if isinstance(now, str) and now.strip():
+                    return now, ""
+                last = "clash_api响应缺少有效的 now 字段"
+            except Exception as exc:
+                last = "%s: %s" % (type(exc).__name__, exc)
+        return None, last
+
+    def _pool_runtime_restore(self, prev_now):
+        """PUT 恢复 prev_now 并 GET 验证；返回 (restored, current_or_None, error)。"""
+        if not prev_now:
+            return False, None, "切换前未读到原运行时节点，无法恢复"
+        put_err = ""
+        try:
+            self._clash_api("PUT", "/proxies/proxy", {"name": prev_now})
+        except Exception as exc:
+            put_err = "%s: %s" % (type(exc).__name__, exc)
+        # PUT 可能已生效但响应异常，必须以 GET 读回为准
+        after, get_err = self._pool_runtime_read(retries=1)
+        if after == prev_now:
+            return True, after, ""
+        if after is None:
+            err = "恢复后无法读取运行时节点：" + get_err
+        else:
+            err = "恢复后读回仍不一致：期望 %r，实际 %r" % (prev_now, after)
+        if put_err:
+            err = "恢复PUT调用异常 %s；%s" % (put_err, err)
+        return False, after, err
+
+    def _pool_failure(self, status, error, *, prev_now, want, old_manual,
+                      current=None, current_known=False, switched=None,
+                      restored=False, persisted_written=False,
+                      persisted_error="", partial_failure=False, **extra):
+        runtime = {
+            "before": prev_now,
+            "target": want,
+            "current": current if current_known else None,
+            "current_known": bool(current_known),
+            "state": "known" if current_known else "unknown",
+            "switched": switched,
+            "switched_state": ("unknown" if switched is None else
+                               ("true" if switched else "false")),
+            "restored": bool(restored),
+        }
+        persisted = {"written": bool(persisted_written),
+                     "manual_tag": old_manual}
+        if persisted_error:
+            persisted["error"] = persisted_error
+        out = {
+            "ok": False, "status": status, "error": error,
+            "partial_failure": bool(partial_failure),
+            "runtime": runtime,
+            "persisted": persisted,
+            "runtime_switched": switched,
+            "runtime_restored": bool(restored),
+            "runtime_now": current if current_known else None,
+            "manual_tag": old_manual,
+        }
+        if current_known and current is not None:
+            out["now"] = current
+        out.update(extra)
+        return out
+
     @_locked
     def pool_select(self, tag=None):
-        """手动指定出口：锁内校验/切换/读回/持久化，失败时按实际情况补偿并如实报告。"""
+        """手动指定出口：锁内校验/切换/读回/持久化，失败时按实际状态补偿并如实报告。"""
         if node_pool is None:
             return {"ok": False, "error": "节点池模块nodes.py不可用：" + _NODES_IMPORT_ERROR}
         mod = node_pool
@@ -4266,81 +4338,160 @@ class Core:
                         return {"ok": False, "status": "disabled",
                                 "error": "节点 " + tag + " 未启用，先勾选启用再选它"}
                     want = tag
-                try:
-                    prev_now = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
-                except Exception as exc:
-                    return {"ok": False,
-                            "error": "clash_api读回当前节点失败：%s: %s" % (
-                                type(exc).__name__, exc)}
+
+                # 1) 初始读取失败绝不发 PUT，避免在未知原状态上切换
+                prev_now, read_err = self._pool_runtime_read(retries=0)
+                if prev_now is None:
+                    return self._pool_failure(
+                        "clash_api_failed",
+                        "clash_api读回当前节点失败，未发出切换请求：" + read_err,
+                        prev_now=None, want=want, old_manual=old_manual,
+                        current=None, current_known=False, switched=None,
+                        restored=False, partial_failure=False, stage="initial_read")
+
+                # 2) PUT 发出后即视为运行时不确定，直至 GET 读回确认
+                put_exc = None
                 try:
                     self._clash_api("PUT", "/proxies/proxy", {"name": want})
-                    now = (self._clash_api("GET", "/proxies/proxy") or {}).get("now")
                 except Exception as exc:
-                    return {"ok": False, "status": "clash_api_failed",
-                            "error": "clash_api调用失败：%s: %s" % (
-                                type(exc).__name__, exc),
-                            "runtime": {"before": prev_now, "target": want,
-                                        "switched": False},
-                            "persisted": {"written": False, "manual_tag": old_manual}}
-                if now != want:
-                    return {"ok": False, "status": "readback_mismatch",
-                            "error": "clash_api 切换后读回节点不一致：期望 %r，实际 %r" % (
-                                want, now),
-                            "requested": want, "now": now,
-                            "runtime": {"before": prev_now, "target": want,
-                                        "current": now, "switched": False},
-                            "persisted": {"written": False, "manual_tag": old_manual}}
+                    put_exc = "%s: %s" % (type(exc).__name__, exc)
+                if put_exc is not None:
+                    cur, cur_err = self._pool_runtime_read(retries=1)
+                    if cur is None:
+                        return self._pool_failure(
+                            "partial_failure",
+                            "clash_api PUT调用异常且无法读取运行时当前节点，状态未知：%s；%s" % (
+                                put_exc, cur_err),
+                            prev_now=prev_now, want=want, old_manual=old_manual,
+                            current=None, current_known=False, switched=None,
+                            restored=False, partial_failure=True,
+                            stage="put", put_error=put_exc)
+                    if cur == prev_now:
+                        return self._pool_failure(
+                            "clash_api_failed",
+                            "clash_api PUT调用异常，但读回确认仍在原节点：%s" % put_exc,
+                            prev_now=prev_now, want=want, old_manual=old_manual,
+                            current=cur, current_known=True, switched=False,
+                            restored=True, partial_failure=False,
+                            stage="put", put_error=put_exc)
+                    # 实测运行时已变化：尝试恢复 prev_now 并 GET 二次验证
+                    restored, after, restore_err = self._pool_runtime_restore(prev_now)
+                    target_seen = (cur == want)
+                    if restored:
+                        return self._pool_failure(
+                            "clash_api_failed",
+                            "clash_api PUT调用异常：%s；已恢复原运行时节点 %r" % (
+                                put_exc, prev_now),
+                            prev_now=prev_now, want=want, old_manual=old_manual,
+                            current=after, current_known=True,
+                            switched=target_seen, restored=True,
+                            partial_failure=False, stage="put",
+                            put_error=put_exc, observed=cur)
+                    known = after is not None
+                    switched = ((target_seen or after == want) if known
+                                else (True if target_seen else None))
+                    return self._pool_failure(
+                        "partial_failure",
+                        "clash_api PUT调用异常：%s；恢复原运行时节点失败：%s" % (
+                            put_exc, restore_err),
+                        prev_now=prev_now, want=want, old_manual=old_manual,
+                        current=after, current_known=known, switched=switched,
+                        restored=False, partial_failure=True, stage="put",
+                        put_error=put_exc, observed=cur, restore_error=restore_err)
+
+                # 3) PUT 正常返回后仍需 GET 严格验证；异常时重试读取，仍无法确认则补偿恢复
+                read_now, read_err = self._pool_runtime_read(retries=1)
+                if read_now == want:
+                    pass  # 已通过 GET 严格验证目标生效，允许写 manual_tag
+                elif read_now is None:
+                    restored, after, restore_err = self._pool_runtime_restore(prev_now)
+                    if restored:
+                        return self._pool_failure(
+                            "clash_api_failed",
+                            "clash_api PUT后读回失败：%s；已恢复并验证原运行时节点 %r" % (
+                                read_err, prev_now),
+                            prev_now=prev_now, want=want, old_manual=old_manual,
+                            current=after, current_known=True, switched=None,
+                            restored=True, partial_failure=False, stage="readback")
+                    known = after is not None
+                    switched = ((after == want) if known else None)
+                    return self._pool_failure(
+                        "partial_failure",
+                        "clash_api PUT后读回失败且恢复原运行时节点失败：%s；%s" % (
+                            read_err, restore_err),
+                        prev_now=prev_now, want=want, old_manual=old_manual,
+                        current=after, current_known=known, switched=switched,
+                        restored=False, partial_failure=True, stage="readback",
+                        restore_error=restore_err)
+                elif read_now == prev_now:
+                    return self._pool_failure(
+                        "clash_api_failed",
+                        "clash_api PUT后读回仍为原节点 %r，未发生切换" % prev_now,
+                        prev_now=prev_now, want=want, old_manual=old_manual,
+                        current=read_now, current_known=True, switched=False,
+                        restored=True, partial_failure=False, stage="readback")
+                else:
+                    restored, after, restore_err = self._pool_runtime_restore(prev_now)
+                    if restored:
+                        return self._pool_failure(
+                            "readback_mismatch",
+                            "clash_api 切换后读回节点不一致：期望 %r，实际 %r；已恢复原运行时节点 %r" % (
+                                want, read_now, prev_now),
+                            prev_now=prev_now, want=want, old_manual=old_manual,
+                            current=after, current_known=True, switched=False,
+                            restored=True, partial_failure=False, stage="readback",
+                            readback_now=read_now)
+                    known = after is not None
+                    switched = ((after == want) if known else None)
+                    return self._pool_failure(
+                        "partial_failure",
+                        "clash_api 切换后读回节点不一致且恢复原运行时节点失败：期望 %r，实际 %r；%s" % (
+                            want, read_now, restore_err),
+                        prev_now=prev_now, want=want, old_manual=old_manual,
+                        current=after, current_known=known, switched=switched,
+                        restored=False, partial_failure=True, stage="readback",
+                        readback_now=read_now, restore_error=restore_err)
+
+                # 4) 目标已 GET 验证生效，才允许在锁内持久化 manual_tag
                 try:
                     mod.set_manual(tag)
                 except Exception as exc:
                     persist_err = "%s: %s" % (type(exc).__name__, exc)
-                    restored_now = None
-                    restore_error = ""
-                    restored = False
-                    if prev_now:
-                        try:
-                            self._clash_api("PUT", "/proxies/proxy", {"name": prev_now})
-                            restored_now = (self._clash_api(
-                                "GET", "/proxies/proxy") or {}).get("now")
-                            restored = (restored_now == prev_now)
-                            if not restored:
-                                restore_error = "恢复后读回仍不一致：期望 %r，实际 %r" % (
-                                    prev_now, restored_now)
-                        except Exception as exc2:
-                            restore_error = "%s: %s" % (type(exc2).__name__, exc2)
-                    else:
-                        restore_error = "切换前读不到原运行时节点，无法恢复"
+                    restored, after, restore_err = self._pool_runtime_restore(prev_now)
                     if restored:
-                        return {"ok": False, "status": "persist_failed_runtime_restored",
-                                "rolled_back": True, "partial_failure": False,
-                                "persist_failed": True, "runtime_switched": True,
-                                "runtime_restored": True,
-                                "error": "写meta.manual_tag失败，已恢复原运行时选择：" + persist_err,
-                                "runtime": {"before": prev_now, "target": want,
-                                            "current": restored_now, "switched": True,
-                                            "restored": True},
-                                "persisted": {"written": False, "manual_tag": old_manual,
-                                              "error": persist_err},
-                                "runtime_now": restored_now, "manual_tag": old_manual}
-                    return {"ok": False, "status": "partial_failure",
-                            "partial_failure": True, "rolled_back": False,
-                            "persist_failed": True, "runtime_switched": True,
-                            "runtime_restored": False,
-                            "error": ("写meta.manual_tag失败且恢复原运行时选择失败：" + persist_err
-                                      + ("；" + restore_error if restore_error else "")),
-                            "runtime": {"before": prev_now, "target": want,
-                                        "current": (restored_now if restored_now is not None else now),
-                                        "switched": True, "restored": False,
-                                        "error": restore_error},
-                            "persisted": {"written": False, "manual_tag": old_manual,
-                                          "error": persist_err},
-                            "runtime_now": restored_now if restored_now is not None else now,
-                            "manual_tag": old_manual}
-                return {"ok": True, "status": "ok", "mode": "manual" if tag else "auto",
-                        "tag": tag, "now": now,
-                        "runtime": {"before": prev_now, "target": want,
-                                    "current": now, "switched": True},
-                        "persisted": {"written": True, "manual_tag": tag}}
+                        return self._pool_failure(
+                            "persist_failed_runtime_restored",
+                            "写meta.manual_tag失败，已恢复原运行时选择：" + persist_err,
+                            prev_now=prev_now, want=want, old_manual=old_manual,
+                            current=after, current_known=True, switched=True,
+                            restored=True, persisted_error=persist_err,
+                            partial_failure=False, rolled_back=True,
+                            persist_failed=True)
+                    known = after is not None
+                    return self._pool_failure(
+                        "partial_failure",
+                        "写meta.manual_tag失败且恢复原运行时选择失败：" + persist_err
+                        + ("；" + restore_err if restore_err else ""),
+                        prev_now=prev_now, want=want, old_manual=old_manual,
+                        current=after, current_known=known, switched=True,
+                        restored=False, persisted_error=persist_err,
+                        partial_failure=True, rolled_back=False,
+                        persist_failed=True, restore_error=restore_err)
+
+                runtime = {
+                    "before": prev_now, "target": want, "current": read_now,
+                    "current_known": True, "state": "known",
+                    "switched": True, "switched_state": "true",
+                    "restored": False,
+                }
+                return {"ok": True, "status": "ok",
+                        "mode": "manual" if tag else "auto",
+                        "tag": tag, "now": read_now,
+                        "partial_failure": False,
+                        "runtime": runtime,
+                        "persisted": {"written": True, "manual_tag": tag},
+                        "runtime_switched": True, "runtime_restored": False,
+                        "runtime_now": read_now, "manual_tag": tag}
         except mod.LockError as exc:
             return {"ok": False, "status": "locked", "locked": True, "busy": True,
                     "error": "节点库被占用，未执行切换：" + str(exc)}
@@ -4385,22 +4536,66 @@ class Core:
                 if got[n["tag"]]:
                     n["last_ok"], ok_n = now, ok_n + 1
         meta = dict(meta or {})
+        old_manual = meta.get("manual_tag")
         meta.update({"ok": ok_n, "fail": len(targets) - ok_n, "enabled": len(targets),
                      "total_nodes": len(all_nodes),
                      "tested_at": now, "timeout_ms": int(timeout), "workers": int(workers),
                      "url": url, "elapsed_s": round(time.time() - t0, 1)})
-        # 阶段7-C：测速后自动纠偏——当前出口不通就换最快的可用节点（不重建配置、不重启内核）
+        # 阶段7-C：测速后自动纠偏。heal_exit 只做 selector 切换+GET 读回验证，
+        # 不再独立写盘；meta.manual_tag 与 auto_exit 在本锁内一次性统一保存。
         try:
             heal = mod.heal_exit(nodes=all_nodes)
         except Exception as exc:
-            heal = {"changed": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+            heal = {"ok": False, "status": "error", "changed": False, "verified": False,
+                    "error": "%s: %s" % (type(exc).__name__, exc)}
+        switched = bool(heal.get("changed") is True and heal.get("verified") is not False
+                        and heal.get("to"))
+        if switched:
+            meta["manual_tag"] = heal.get("to")
+        heal["manual_tag_updated"] = switched
         meta["auto_exit"] = heal
-        mod.save_nodes(all_nodes, None, meta)
+        runtime = {
+            "before": heal.get("from"),
+            "target": heal.get("to"),
+            "current": (heal.get("to") if switched else
+                        (heal.get("current") if heal.get("current") else heal.get("from"))),
+            "switched": switched,
+            "restored": False,
+            "current_known": bool(switched or heal.get("current") or heal.get("from")),
+        }
+        try:
+            mod.save_nodes(all_nodes, None, meta)
+        except Exception as exc:
+            persist_err = "%s: %s" % (type(exc).__name__, exc)
+            msg = "节点库保存失败，测速/纠偏结果未持久化：" + persist_err
+            self.log(msg[:300])
+            runtime["state"] = "known" if runtime["current_known"] else "unknown"
+            out = {
+                "ok": False,
+                "status": "partial_failure" if switched else "persist_failed",
+                "partial_failure": switched,
+                "error": msg,
+                "tested": len(targets), "ok_count": ok_n,
+                "fail": len(targets) - ok_n, "elapsed_s": meta["elapsed_s"],
+                "meta": meta, "auto_exit": heal,
+                "runtime": runtime,
+                "persisted": {"written": False, "manual_tag": old_manual,
+                              "error": persist_err},
+            }
+            if switched:
+                out["runtime_switched"] = True
+                out["runtime_now"] = heal.get("to")
+                out["manual_tag"] = old_manual
+            return out
+        runtime["state"] = "known" if runtime["current_known"] else "unknown"
         self.log(f"节点池测速完成ok={ok_n} fail={len(targets) - ok_n} 耗时={meta['elapsed_s']}s")
         if heal.get("log"):
             self.log(heal["log"])
         return {"ok": True, "tested": len(targets), "ok_count": ok_n,
-                "fail": len(targets) - ok_n, "elapsed_s": meta["elapsed_s"], "meta": meta}
+                "fail": len(targets) - ok_n, "elapsed_s": meta["elapsed_s"],
+                "meta": meta, "auto_exit": heal,
+                "runtime": runtime,
+                "persisted": {"written": True, "manual_tag": meta.get("manual_tag")}}
 
     @_locked
     def nodes_add(self, rec):
@@ -4472,12 +4667,40 @@ class Core:
     def nodes_patch(self, tag, patch):
         """改单节点的启用 / 备注；链接与凭据不允许通过接口修改。"""
         mod = self._pool()
-        tag, patch = str(tag or "").strip(), patch or {}
-        keys = [k for k in patch if k in ("enabled", "remark", "note")]
-        if not tag or not keys:
-            return {"ok": False, "error": "缺少tag，或没有可改字段（只支持enabled / remark / note）"}
+        if not isinstance(tag, str):
+            return {"ok": False, "status": "invalid_input",
+                    "error": "节点tag必须是字符串"}
+        tag = tag.strip()
+        if not tag:
+            return {"ok": False, "status": "invalid_input", "error": "缺少tag"}
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", tag):
-            return {"ok": False, "error": "节点tag格式不合法"}
+            return {"ok": False, "status": "invalid_input", "error": "节点tag格式不合法"}
+        if not isinstance(patch, dict):
+            return {"ok": False, "status": "invalid_input",
+                    "error": "patch必须是JSON对象"}
+        allowed = ("enabled", "remark", "note")
+        unknown = [k for k in patch if k not in allowed]
+        if unknown:
+            return {"ok": False, "status": "invalid_input",
+                    "error": "不支持修改字段：" + "、".join(str(k) for k in unknown)}
+        keys = [k for k in allowed if k in patch]
+        if not keys:
+            return {"ok": False, "status": "invalid_input",
+                    "error": "缺少可改字段（只支持enabled / remark / note）"}
+        if "enabled" in patch and type(patch["enabled"]) is not bool:
+            return {"ok": False, "status": "invalid_input",
+                    "error": "enabled必须是布尔值 true/false"}
+        limits = {"remark": 500, "note": 2000}
+        for k in ("remark", "note"):
+            if k not in patch:
+                continue
+            v = patch[k]
+            if not isinstance(v, str):
+                return {"ok": False, "status": "invalid_input",
+                        "error": f"{k}必须是字符串"}
+            if len(v) > limits[k]:
+                return {"ok": False, "status": "invalid_input",
+                        "error": f"{k}长度不能超过{limits[k]}"}
         try:
             with mod.nodes_lock(timeout=5.0):
                 rerr = self._nodes_recovery_error_locked(mod)
@@ -4489,8 +4712,14 @@ class Core:
                     return {"ok": False, "status": "not_found",
                             "error": f"没有tag={tag} 的节点"}
                 for k in keys:
-                    hit[k] = bool(patch[k]) if k == "enabled" else str(patch[k])
-                mod.save_nodes(all_nodes, meta=meta)
+                    hit[k] = patch[k]
+                try:
+                    mod.save_nodes(all_nodes, meta=meta)
+                except Exception as exc:
+                    msg = "写入节点库失败，未修改：" + "%s: %s" % (
+                        type(exc).__name__, exc)
+                    self.log(msg[:300])
+                    return {"ok": False, "status": "persist_failed", "error": msg}
         except mod.LockError as exc:
             return {"ok": False, "status": "locked",
                     "error": "节点库被占用，未修改：" + str(exc)}

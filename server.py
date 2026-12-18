@@ -143,7 +143,7 @@ def dispatch(name, params):
         "nodes.test": lambda: C.nodes_test(),
         "nodes.add": lambda: C.nodes_add(p.get("node") or {}),
         "nodes.delete": lambda: C.nodes_delete(p.get("tag")),
-        "nodes.patch": lambda: C.nodes_patch(p.get("tag"), p.get("patch") or {}),
+        "nodes.patch": lambda: C.nodes_patch(p.get("tag"), p.get("patch")),
         "nodes.update": lambda: C.nodes_update(),
         "pool.build": lambda: C.pool_build(),
         "pool.select": lambda: C.pool_select(p.get("tag")),

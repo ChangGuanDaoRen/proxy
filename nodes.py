@@ -403,7 +403,8 @@ def pick_exit(nodes, manual_tag=_NO_MANUAL):
     3. fallback：都没有 → "auto"（交给 urltest）。
     """
     if manual_tag is _NO_MANUAL:
-        manual_tag = load_meta().get("manual_tag")
+        # 兼容旧接口省略 manual_tag：严格读一次 meta，读取失败向上抛，不伪装成没有手动选择。
+        manual_tag = load_meta_strict().get("manual_tag")
     by_tag = {n.get("tag"): n for n in nodes if n.get("tag")}
     m = by_tag.get(manual_tag) if manual_tag else None
     if m and m.get("enabled") and _delay(m) is not None and not _dead(m):
@@ -431,31 +432,74 @@ def _api_put(path, body):
 def heal_exit(current=None, nodes=None):
     """全量测速后的自动纠偏：当前出口不可用就换成「启用且 last_ok 里最快」的那条。
 
-    只改 clash_api 的 selector 与 meta.manual_tag，**不重建 pool.json、不重启内核**。
-    返回 {"changed", "from", "to", "delay", "log"|"error"}；log 是给面板写日志的一行中文。
+    只切 clash_api selector 并 GET 读回验证，**不写 nodes.json、不调用 set_manual()、
+    不重建 pool.json、不重启内核**；meta.manual_tag 由持有节点库锁的调用方在确认
+    changed=True 且 verified=True 后统一保存。返回完整结果：
+    {"ok", "status", "changed", "verified", "from", "to", "delay", "current", "log"|"error"}。
     """
-    nodes = load_nodes() if nodes is None else nodes
+    if nodes is None:
+        try:
+            nodes = load_nodes_strict()
+        except NodesReadError as exc:
+            msg = "读取节点库失败，跳过自动纠偏：" + str(exc)
+            return {"ok": False, "status": "read_error", "changed": False,
+                    "verified": False, "from": None, "to": None, "error": msg}
     by_tag = {n.get("tag"): n for n in nodes if n.get("tag")}
     if current is None:
         try:
-            current = (_api("/proxies/proxy") or {}).get("now") or ""
+            current = (_api("/proxies/proxy") or {}).get("now")
         except Exception as exc:
-            return {"changed": False, "error": "clash_api 读不到当前出口（%s），跳过自动纠偏" % type(exc).__name__}
+            msg = "clash_api 读不到当前出口（%s），跳过自动纠偏" % type(exc).__name__
+            return {"ok": False, "status": "clash_api_failed", "changed": False,
+                    "verified": False, "from": None, "to": None, "error": msg,
+                    "log": msg}
+        if not isinstance(current, str) or not current.strip():
+            msg = "clash_api 读不到有效的当前出口节点，跳过自动纠偏"
+            return {"ok": False, "status": "clash_api_failed", "changed": False,
+                    "verified": False, "from": None, "to": None, "error": msg,
+                    "log": msg}
     cur = by_tag.get(current)
     if cur and cur.get("enabled") and cur.get("last_ok") and _delay(cur) is not None:
-        return {"changed": False, "from": current, "to": current, "delay": _delay(cur)}
+        return {"ok": True, "status": "unchanged", "changed": False, "verified": True,
+                "from": current, "to": current, "current": current, "delay": _delay(cur)}
     ok = [n for n in nodes if n.get("enabled") and n.get("last_ok") and _delay(n) is not None]
     if not ok:
-        return {"changed": False, "from": current, "to": None,
-                "log": "节点池当前出口 %s 不可用，且没有可用备选" % (current or "未知")}
+        msg = "节点池当前出口 %s 不可用，且没有可用备选" % (current or "未知")
+        return {"ok": True, "status": "no_candidate", "changed": False, "verified": True,
+                "from": current, "to": None, "current": current, "log": msg}
     best = min(ok, key=_delay)
     if best["tag"] == current:
-        return {"changed": False, "from": current, "to": current, "delay": _delay(best)}
-    _api_put("/proxies/proxy", {"name": best["tag"]})
-    set_manual(best["tag"])
-    return {"changed": True, "from": current, "to": best["tag"], "delay": _delay(best),
-            "log": "节点池自动换出口 %s (delay=%dms)，原 %s 不可用" % (
-                best["tag"], _delay(best), current or "未知")}
+        return {"ok": True, "status": "unchanged", "changed": False, "verified": True,
+                "from": current, "to": current, "current": current, "delay": _delay(best)}
+    target = best["tag"]
+    try:
+        _api_put("/proxies/proxy", {"name": target})
+    except Exception as exc:
+        msg = ("自动纠偏切换 %s -> %s 失败：%s: %s" % (
+            current or "未知", target, type(exc).__name__, exc))
+        return {"ok": False, "status": "clash_api_failed", "changed": False,
+                "verified": False, "from": current, "to": target,
+                "delay": _delay(best), "error": msg, "log": msg}
+    try:
+        got = (_api("/proxies/proxy") or {}).get("now")
+    except Exception as exc:
+        msg = ("自动纠偏切换 %s -> %s 后读回失败：%s: %s" % (
+            current or "未知", target, type(exc).__name__, exc))
+        return {"ok": False, "status": "clash_api_failed", "changed": False,
+                "verified": False, "from": current, "to": target,
+                "delay": _delay(best), "error": msg, "log": msg}
+    if got != target:
+        msg = ("自动纠偏切换后读回不一致：期望 %r，实际 %r（原 %s）" % (
+            target, got, current or "未知"))
+        return {"ok": False, "status": "readback_mismatch", "changed": False,
+                "verified": False, "from": current, "to": target, "actual": got,
+                "delay": _delay(best), "error": msg, "log": msg}
+    step = _delay(best)
+    msg = ("节点池自动换出口 %s (delay=%s)，原 %s 不可用" % (
+        target, ("%dms" % step) if step is not None else "未知", current or "未知"))
+    return {"ok": True, "status": "changed", "changed": True, "verified": True,
+            "from": current, "to": target, "current": got,
+            "delay": step, "log": msg}
 
 
 def _picked_meta(nodes, manual_tag=_NO_MANUAL):
@@ -479,7 +523,13 @@ def build_pool(nodes, port=DEFAULT_PORT, clash_api=CLASH_API, manual_tag=_NO_MAN
 
     selector 的 default 由 pick_exit() 三级候选决定（manual → fastest → auto），并把
     选中的 tag / 原因 / 时间写回 nodes.json 的 meta（picked / picked_reason / picked_at）。
+    meta 读取走严格接口：节点库损坏时拒绝写入/回写，不用空 meta 覆盖正式库。
     """
+    meta = None
+    if write_picked or manual_tag is _NO_MANUAL:
+        meta = load_meta_strict(meta_path)
+        if manual_tag is _NO_MANUAL:
+            manual_tag = meta.get("manual_tag")
     outbounds, tags = [], []
     for n in nodes:
         if not n.get("enabled"):
@@ -493,7 +543,6 @@ def build_pool(nodes, port=DEFAULT_PORT, clash_api=CLASH_API, manual_tag=_NO_MAN
     picked, reason = pick_exit(nodes, manual_tag)
     default = picked if (picked == "auto" or picked in tags) else ("auto" if tags else "direct")
     if write_picked:
-        meta = load_meta(meta_path)
         meta.update({"picked": None if default in ("auto", "direct") else default,
                      "picked_reason": reason, "picked_at": _stamp()})
         save_nodes(list(nodes), meta_path, meta=meta)
@@ -532,18 +581,31 @@ def clash_delay(tag, url=DELAY_URL, timeout=5000, api=None):
         return None
 
 
+_TAG_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
 def load_meta(path=None):
-    """读 nodes.json 的 meta；旧纯数组格式或文件缺失时返回空 dict。"""
+    """兼容旧调用者的宽松 meta 读取（只读、展示/过渡用途）。
+
+    文件缺失、解析失败或结构不合法时返回空 dict；**不得用于正式写路径**：
+    写路径（pick_exit/build_pool/save_nodes/commit_library/heal_exit 等）必须使用
+    load_library/load_meta_strict/load_nodes_strict，避免读取失败后以空数据覆盖正式库。
+    """
     try:
         with open(path or NODES_JSON, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return data.get("meta") or {} if isinstance(data, dict) else {}
+        meta = data.get("meta") if isinstance(data, dict) else {}
+        return meta if isinstance(meta, dict) else {}
     except Exception:
         return {}
 
 
 def load_nodes(path=None):
-    """读 nodes.json 的节点数组；兼容纯数组与 {meta,nodes} 两种格式。"""
+    """兼容旧调用者的宽松节点数组读取（只读、展示/过渡用途）。
+
+    兼容纯数组与 {meta,nodes} 格式；读取/解析失败返回 []，**不得用于正式写路径**。
+    写路径必须使用 load_library/load_nodes_strict，读取失败抛 NodesReadError 并拒绝写入。
+    """
     try:
         with open(path or NODES_JSON, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -553,11 +615,54 @@ def load_nodes(path=None):
     return data if isinstance(data, list) else []
 
 
+def _validate_library_structure(nodes, meta, path):
+    """严格校验节点库结构；兼容历史可选字段，但核心字段/类型/重复 tag 必须合法。
+
+    兼容原则：
+    - 顶层纯数组合法（旧版格式），视为 meta={}；
+    - 对象格式缺 meta 视为 {}，缺 nodes 视为 []；meta 字段一旦出现必须原始类型为 dict；
+    - 每个节点必须是 dict，必须包含 tag/enabled/type/server/port/raw_uri；
+    - 历史可选字段（id/remark/source/note/delay_ms/last_test/last_ok/preserve/stale* 等）
+      允许缺失，不强制补齐；但 tag 必须是非空字符串、符合基本格式且不重复；
+      enabled 必须是 JSON 布尔 true/false；
+    - 结构不合法抛 NodesReadError，不返回伪装的空库。
+    """
+    if not isinstance(meta, dict):
+        raise NodesReadError("节点库结构不合法（%s）：meta 必须是对象" % path)
+    seen = set()
+    for idx, n in enumerate(nodes):
+        where = "第 %d 个节点" % (idx + 1)
+        if not isinstance(n, dict):
+            raise NodesReadError("节点库结构不合法（%s）：%s 必须是对象" % (path, where))
+        tag = n.get("tag")
+        if not isinstance(tag, str) or not _TAG_RE.fullmatch(tag):
+            raise NodesReadError(
+                "节点库结构不合法（%s）：%s tag 缺失、类型错误或格式不合法" % (path, where))
+        if tag in seen:
+            raise NodesReadError(
+                "节点库结构不合法（%s）：%s tag 重复（%s）" % (path, where, tag))
+        seen.add(tag)
+        if "enabled" not in n or not isinstance(n.get("enabled"), bool):
+            raise NodesReadError(
+                "节点库结构不合法（%s）：%s enabled 缺失或不是布尔值" % (path, where))
+        for key in ("type", "server", "raw_uri"):
+            v = n.get(key)
+            if not isinstance(v, str) or not v.strip():
+                raise NodesReadError(
+                    "节点库结构不合法（%s）：%s 缺少必要字段 %s 或类型错误" % (
+                        path, where, key))
+        port = n.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise NodesReadError(
+                "节点库结构不合法（%s）：%s port 缺失或不是1-65535的整数" % (path, where))
+
+
 def load_library(path=None):
     """严格读取一次 nodes.json，返回同一次读取的 (nodes, meta) 快照。
 
     读文件失败、JSON 解析失败或结构不合法时抛 NodesReadError，不返回伪装的空列表；
     只有文件确实不存在时按首次安装/空节点库返回 ([], {})。
+    兼容旧版纯数组与 {nodes: [...]} 结构；结构校验见 _validate_library_structure。
     调用方（读取状态或事务）负责先持有节点库锁，保证看到的是同一代提交。
     """
     path = path or NODES_JSON
@@ -571,15 +676,17 @@ def load_library(path=None):
             path, type(exc).__name__, exc)) from exc
     if isinstance(data, dict):
         nodes = data.get("nodes", [])
-        meta = data.get("meta") or {}
+        if "meta" in data:
+            meta = data.get("meta")
+        else:
+            meta = {}
     elif isinstance(data, list):
         nodes, meta = data, {}
     else:
         raise NodesReadError("节点库结构不合法（%s）：顶层必须是对象或数组" % path)
     if not isinstance(nodes, list):
         raise NodesReadError("节点库结构不合法（%s）：nodes 必须是数组" % path)
-    if not isinstance(meta, dict):
-        raise NodesReadError("节点库结构不合法（%s）：meta 必须是对象" % path)
+    _validate_library_structure(nodes, meta, path)
     return list(nodes), dict(meta)
 
 
@@ -697,7 +804,12 @@ def save_nodes(nodes, path=None, meta=None):
     path = path or NODES_JSON
     data = nodes
     if os.path.basename(path).lower() == "nodes.json":
-        data = {"meta": load_meta(path) if meta is None else meta, "nodes": list(nodes)}
+        if meta is None:
+            # 严格读取旧 meta：文件损坏时拒绝写入，不用空 meta 覆盖正式库。
+            meta = load_meta_strict(path)
+        if not isinstance(meta, dict):
+            raise NodesReadError("节点库结构不合法（%s）：meta 必须是对象" % path)
+        data = {"meta": meta, "nodes": list(nodes)}
     _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
 
 
@@ -1032,7 +1144,7 @@ def commit_library(nodes, meta=None, *, nodes_path=None, pool_path=None, active_
     pool_path = pool_path or POOL_JSON
     active_path = active_path or ACTIVE_POOL
     recover_library_commit(nodes_path)
-    meta = dict(meta if meta is not None else load_meta(nodes_path))
+    meta = dict(meta if meta is not None else load_meta_strict(nodes_path))
     manual = meta.get("manual_tag") or None
     pool = build_pool(nodes, port=port, clash_api=clash_api, manual_tag=manual,
                       write_picked=False)

@@ -292,7 +292,8 @@ python -m unittest discover -s tests -v     :: 全部单测（无 sing-box/无 k
 python smoke.py                             :: 冒烟，含「TUN 配置过官方校验」与「网卡残留」检查
 ```
 
-2026-12-18 第三轮复核：本机全量 unittest 626 项（新增启动失败清理责任/节点库锁内一致快照/pool_select 读回与补偿/端口布尔值拒绝/启动日志不泄令牌用例）通过；
-本机运行面板 `smoke.py` 37 项通过；在剥离 `kernels/`、`runtime/`、`config.json` 的干净副本上按 CI 方式拉起 `server.py`（隔离端口 18801）后 `smoke.py` 30 PASS / 0 FAIL（无 kernels 的 7 项按设计跳过）。
+2026-12-18 第四轮复核：本机全量 unittest 654 项（新增 pool_select PUT/GET 异常补偿与 unknown/partial_failure、heal_exit GET 读回与单次持久化、nodes_patch 严格类型、load_library 结构校验与旧格式兼容、启动锁释放后恢复刷新、mtu/规则端口严格整数用例）通过；
+干净无 config.json 副本全量 unittest 654 项通过（8 项因无 kernels/sing-box 条件 skip）；本机运行面板 `smoke.py` 37 项通过；
+在剥离 `kernels/`、`runtime/`、`config.json` 的干净副本上按 CI 方式拉起 `server.py`（隔离端口 18801）后 `smoke.py` 30 PASS / 0 FAIL（无 kernels/runtime 的 4 项按设计 SKIP）。
 
 **仍需真机管理员会话逐条验收**：真机建网卡与路由回落、进程身份创建时间真实查询、clash_api 热切换、引擎崩溃检测的完整步骤见第7节。

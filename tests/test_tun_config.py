@@ -69,6 +69,36 @@ class TestNormalize(unittest.TestCase):
                                      "port": bad_port})
 
 
+    def test_mtu_strict_integer_validation(self):
+        with self.subTest(case="missing default"):
+            self.assertEqual(cb.validate({})["mtu"], 1500)
+            self.assertEqual(cb._tun_defaults({})["mtu"], 1500)
+        for good in (1500, 576, 9000):
+            with self.subTest(mtu=good):
+                self.assertEqual(cb.validate({"mtu": good})["mtu"], good)
+                self.assertEqual(cb._tun_defaults({"mtu": good})["mtu"], good)
+        for bad in (True, False, "1500", 1500.5, 575, 9001, 0, -1):
+            with self.subTest(mtu=bad):
+                with self.assertRaises(cb.ConfigError):
+                    cb.validate({"mtu": bad})
+                with self.assertRaises(cb.ConfigError):
+                    cb._tun_defaults({"mtu": bad})
+
+    def test_api_port_strict_in_tun_defaults_and_rule_port_strict(self):
+        for bad in (True, False, "9091", 9091.0, 0, 65536):
+            with self.subTest(api_port=bad):
+                with self.assertRaises(cb.ConfigError):
+                    cb._tun_defaults({"api_port": bad})
+        tun = cb._tun_defaults({})
+        rs = {"rules": [{"id": "r1", "enabled": True, "action": "proxy",
+                         "port": [True]}], "default_policy": "proxy"}
+        with self.assertRaises(cb.ConfigError):
+            cb.to_route_rules(rs, tun)
+        rs["rules"][0]["port"] = ["443"]
+        with self.assertRaises(cb.ConfigError):
+            cb.to_route_rules(rs, tun)
+
+
 class TestStructure(unittest.TestCase):
     def setUp(self):
         self.cfg = build()

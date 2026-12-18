@@ -49,14 +49,18 @@ def _list(v):
 
 
 def _int_field(cfg, key, default):
-    """整数字段：缺失/空 -> 默认值；给了就必须是整数（0不当作「用默认」）。"""
+    """整数字段：缺失/空 -> 默认值；给了就必须是真正整数。
+
+    明确拒绝 bool、数字字符串和浮点数，不做 int(v) 静默转换/截断；
+    0 不当作「用默认」，交给范围校验拒绝。
+    """
     v = cfg.get(key)
     if v is None or v == "":
         return default
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        raise ConfigError(f"tun.{key}={v!r} 不是整数") from None
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ConfigError(
+            f"tun.{key}={v!r} 必须是整数（不能是布尔值、字符串或浮点数）")
+    return v
 
 
 def _tun_defaults(tun_cfg):
@@ -75,7 +79,7 @@ def _tun_defaults(tun_cfg):
         raise ConfigError("tun.address必须是IPv4网段（IPv6由tun.ipv6单独开启）")
     if iface.network.prefixlen > 30:
         raise ConfigError("tun.address前缀不能大于 /30（TUN需要至少两个可用地址）")
-    return {
+    tun = {
         "enabled": bool(cfg.get("enabled", False)),
         "engine": str(cfg.get("engine") or "sing-box"),
         "address": str(iface),
@@ -103,6 +107,11 @@ def _tun_defaults(tun_cfg):
         "api_port": _int_field(cfg, "api_port", 9091),
         "default_policy": str(cfg.get("default_policy") or "proxy").lower(),
     }
+    if not (1 <= tun["api_port"] <= 65535):
+        raise ConfigError("tun.api_port必须在1-65535")
+    if not (576 <= tun["mtu"] <= 9000):
+        raise ConfigError("tun.mtu必须在576-9000")
+    return tun
 
 
 def normalize_outlet(outlet):
@@ -138,9 +147,9 @@ def validate(tun_cfg):
     tun = _tun_defaults(tun_cfg)
     if tun["udp"] not in ("auto", "block"):
         raise ConfigError(f"tun.udp只能是auto或block，实际 {tun['udp']}")
-    if not (1 <= int(tun["api_port"]) <= 65535):
+    if not (1 <= tun["api_port"] <= 65535):
         raise ConfigError("tun.api_port必须在1-65535")
-    if not (576 <= int(tun["mtu"]) <= 9000):
+    if not (576 <= tun["mtu"] <= 9000):
         raise ConfigError("tun.mtu必须在576-9000")
     if tun["dns_remote_type"] not in ("tls", "udp", "https"):
         raise ConfigError(f"tun.dns_remote_type 只能是 tls、udp、https，实际 {tun['dns_remote_type']}")
@@ -185,7 +194,13 @@ def _rule_fields(rule):
         if vals:
             out[key] = vals
     if _list(rule.get("port")):
-        out["port"] = [int(p) for p in rule["port"]]
+        ports = []
+        for p in _list(rule.get("port")):
+            if isinstance(p, bool) or not isinstance(p, int) or not (1 <= p <= 65535):
+                raise ConfigError(
+                    f"规则port={p!r} 必须是1-65535的整数（不能是布尔值、字符串或浮点数）")
+            ports.append(p)
+        out["port"] = ports
     if _list(rule.get("port_range")):
         out["port_range"] = [str(r).replace("-", ":") for r in rule["port_range"]]
     return out

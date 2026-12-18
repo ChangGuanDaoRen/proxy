@@ -382,7 +382,7 @@ class TestAutoRefresh(PoolCase):
                 super().__init__(*a, **kw)
                 captured["kw"] = dict(kw)
 
-        self.write_formal([_mk(1, tag="")], meta={})
+        self.write_formal([_mk(1, tag="pd-001")], meta={})
         patches = [
             mock.patch.object(N, "_port_in_use", return_value=False),
             mock.patch.object(N, "_pool_ready", return_value=True),
@@ -801,3 +801,96 @@ class TestSourceStatusAndStale(PoolCase):
         with mock.patch.object(N, "fetch_subs_status",
                                return_value=([("good", _uri(1))], [self._status("good", "ok", 1)])):
             self.assertEqual(N.fetch_subs([("good", "u")]), [_uri(1)])
+
+
+class TestStrictLibraryValidation(PoolCase):
+    """load_library 严格结构校验、旧版合法结构兼容、写路径遇损坏库拒绝覆盖。"""
+
+    def _valid(self, tag="pd-001"):
+        return _mk(1, tag=tag)
+
+    def _write_raw(self, data):
+        self.nodes_json.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def test_invalid_top_level_meta_nodes_members_raise_read_error(self):
+        valid = self._valid()
+        cases = [
+            ("meta_list", {"meta": [], "nodes": [valid]}),
+            ("meta_str", {"meta": "bad", "nodes": [valid]}),
+            ("meta_null", {"meta": None, "nodes": [valid]}),
+            ("nodes_str", {"meta": {}, "nodes": "bad"}),
+            ("nodes_dict", {"meta": {}, "nodes": {"a": 1}}),
+            ("member_str", {"meta": {}, "nodes": ["bad"]}),
+            ("member_null", {"meta": {}, "nodes": [None]}),
+            ("member_num", {"meta": {}, "nodes": [123]}),
+        ]
+        for label, data in cases:
+            with self.subTest(case=label):
+                self._write_raw(data)
+                with self.assertRaises(N.NodesReadError, msg=label):
+                    N.load_library(str(self.nodes_json))
+
+    def test_invalid_node_required_fields_tag_enabled_duplicates_raise(self):
+        valid = self._valid()
+        for key in ("tag", "enabled", "type", "server", "port", "raw_uri"):
+            with self.subTest(missing=key):
+                bad = dict(valid)
+                bad.pop(key)
+                self._write_raw({"meta": {}, "nodes": [bad]})
+                with self.assertRaises(N.NodesReadError, msg=key):
+                    N.load_library(str(self.nodes_json))
+        for bad_tag in (123, None, "", "bad tag", "a" * 65):
+            with self.subTest(tag=bad_tag):
+                self._write_raw({"meta": {}, "nodes": [dict(valid, tag=bad_tag)]})
+                with self.assertRaises(N.NodesReadError):
+                    N.load_library(str(self.nodes_json))
+        for bad_enabled in ("true", "false", 0, 1, None, []):
+            with self.subTest(enabled=bad_enabled):
+                self._write_raw({"meta": {}, "nodes": [dict(valid, enabled=bad_enabled)]})
+                with self.assertRaises(N.NodesReadError):
+                    N.load_library(str(self.nodes_json))
+        self._write_raw({"meta": {}, "nodes": [valid, dict(valid)]})
+        with self.assertRaises(N.NodesReadError):
+            N.load_library(str(self.nodes_json))
+
+    def test_legacy_pure_array_and_nodes_only_structures_accepted(self):
+        minimal = {"tag": "old-1", "enabled": True, "type": "vless",
+                   "server": "example.com", "port": 443,
+                   "raw_uri": _uri(1)}
+        self._write_raw([minimal])
+        nodes, meta = N.load_library(str(self.nodes_json))
+        self.assertEqual([n["tag"] for n in nodes], ["old-1"])
+        self.assertEqual(meta, {})
+        full = self._valid("old-2")
+        self._write_raw({"nodes": [full]})
+        nodes, meta = N.load_library(str(self.nodes_json))
+        self.assertEqual([n["tag"] for n in nodes], ["old-2"])
+        self.assertEqual(meta, {})
+        # 可选字段缺失（remark/note/id/source/delay 等）不影响旧版节点读取
+        self.assertNotIn("id", minimal)
+        self.assertNotIn("note", minimal)
+
+    def test_write_interfaces_refuse_corrupt_or_structurally_invalid_library(self):
+        valid = self._valid()
+        # 非 JSON：save_nodes 未显式传 meta 时必须严格读取并拒绝覆盖
+        self.nodes_json.write_text("{not json", encoding="utf-8")
+        before = self.nodes_json.read_bytes()
+        with self.assertRaises(N.NodesReadError):
+            N.save_nodes([valid], str(self.nodes_json))
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+        with mock.patch.object(N, "_api", side_effect=AssertionError("不得调 API")):
+            r = N.heal_exit()
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r["status"], "read_error")
+        self.assertIs(r["changed"], False)
+        with self.assertRaises(N.NodesReadError):
+            N.pick_exit([valid])
+        # 结构非法（meta 为数组）：build_pool/commit_library 拒绝写入且不改正式文件
+        self._write_raw({"meta": [], "nodes": [valid]})
+        before = self.nodes_json.read_bytes()
+        with self.assertRaises(N.NodesReadError):
+            N.build_pool([valid], write_picked=True)
+        self.assertEqual(self.nodes_json.read_bytes(), before)
+        with self.assertRaises(N.NodesReadError):
+            N.commit_library([valid], None, validate=False)
+        self.assertEqual(self.nodes_json.read_bytes(), before)
